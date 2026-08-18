@@ -22,6 +22,16 @@ export type CanonicalRole = "system" | "user" | "assistant";
  * One normalized message.
  * - `id` is REQUIRED: it is the host's message identity and the plugin always
  *   supplies one (synthesizing a stable id when DSH itself has none).
+ * - Synthetic ids (`starry:<sessionId|nosession>:<arrayIndex>`, produced by
+ *   `ensureMessageIds` when the host gives none or an empty one) are POSITIONAL
+ *   PLACEHOLDERS, not durable identities: unique within a single request, and
+ *   stable across repeated requests of the same session only while positions do
+ *   not move. Editing, deleting or reordering the history changes the synthetic
+ *   id of the same logical message, silently and without any error. Therefore a
+ *   synthetic id MUST NOT be used as a cross-request persistent identity —
+ *   never as a cache key, a variable-scope key, or a ledger/persistence primary
+ *   key. Only host-provided ids may back those uses; a host-provided id always
+ *   wins and is never rewritten by the plugin.
  * - `id`/`source` are opaque host bookkeeping: the core must not interpret or
  *   modify them, but MUST pass them through verbatim, so the host can match a
  *   rewritten message back to its own record.

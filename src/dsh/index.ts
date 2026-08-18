@@ -397,6 +397,15 @@ type MessageWithOptionalId = Omit<CanonicalMessage, "id"> & { id?: string };
  * so ids are unique inside one request and stable for the same message across
  * repeated requests of the same session. A host-provided id always wins and is
  * never rewritten, keeping DSH's own identities intact.
+ *
+ * Stability boundary — a synthetic id is a POSITIONAL PLACEHOLDER, not a
+ * durable identity. It only guarantees uniqueness within a single request (and
+ * stability across repeated requests while positions do not move). As soon as
+ * the history is edited, deleted from, or reordered, the same logical message
+ * gets a different synthetic id, and nothing raises an error. So neither side
+ * may use it as a cross-request persistent identity — not as a cache key, not
+ * as a variable-scope key, not as a ledger/persistence primary key. Only
+ * host-provided ids may back those uses.
  */
 function ensureMessageIds(
   messages: MessageWithOptionalId[],
