@@ -1,0 +1,25 @@
+# @starry/dsh-plugin bundle patch — inserted over the profile root.
+# Enables the Starry rewrite middleware with neutral defaults. Users tune
+# defaultCharacterCardId / defaultWorldbookIds / injectRatio via the settings
+# card or the profile patch layer.
+#
+# These are DEFAULTS FOR NEW SESSIONS, not a global injection source: each
+# session carries its own binding (right-click a session → 绑定角色), and
+# editing these values leaves existing sessions untouched.
+#
+# The pre-session-binding keys (characterCardId / worldbookId) are still read
+# and folded into the fields below, so an older profile keeps working.
+#
+# baseUrl / apiKey are intentionally ABSENT. The Starry app writes { port,
+# apiKey } to its discovery file and the adapter picks that up, so hard-coding
+# an endpoint here would only get in the way — and a key in a bundle patch is a
+# key in version control. Set them (both, or neither) via the settings card if
+# discovery cannot reach your installation.
+
+- insert:
+    - id: starry
+      name: '@starry/dsh-plugin'
+      config:
+        defaultCharacterCardId: ''
+        defaultWorldbookIds: []
+        injectRatio: 0.7

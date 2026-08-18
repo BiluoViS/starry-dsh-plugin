@@ -1,0 +1,107 @@
+/**
+ * Endpoint discovery (CONTRACT.md §4-5).
+ *
+ * The Starry app writes `{ port, apiKey }` to a well-known file (0600) when a
+ * logged-in user is running. Any host adapter reads this file instead of
+ * asking the user to configure host/port/key by hand. There is deliberately
+ * NO HTTP endpoint to create or fetch a key — creation lives inside the app;
+ * the host's only interaction is the pending-auth file it may drop to
+ * trigger the app's authorization dialog.
+ */
+import { createHash } from "node:crypto";
+import { existsSync, readFileSync, statSync, writeFileSync, mkdirSync } from "node:fs";
+import { homedir } from "node:os";
+import { join } from "node:path";
+
+export interface DiscoveredEndpoint {
+  port: number;
+  apiKey: string;
+  /** base URL for the rewrite endpoint, e.g. http://127.0.0.1:44777 */
+  baseUrl: string;
+}
+
+export const DEFAULT_PORT = 44777;
+export const API_VERSION = "1";
+export const REWRITE_PATH = "/v1/rewrite";
+
+/** Default discovery-file locations per platform. */
+export function defaultEndpointFilePaths(): string[] {
+  const home = homedir();
+  const candidates: string[] = [];
+  if (process.platform === "win32") {
+    const appData = process.env.APPDATA;
+    if (appData) candidates.push(join(appData, "Starry", "endpoint.json"));
+  } else {
+    candidates.push(join(home, "Library", "Application Support", "Starry", "endpoint.json"));
+  }
+  // fallbacks kept for dev builds / other layouts
+  candidates.push(join(home, ".starry", "endpoint.json"));
+  return candidates;
+}
+
+export interface PendingAuth {
+  pluginId: string;
+  pluginName: string;
+  timestamp: string;
+}
+
+/** Write the pending-auth marker that makes the Starry app show its dialog. */
+export function writePendingAuth(filePath: string, pending: PendingAuth): void {
+  mkdirSync(filePath.replace(/\/[^/]+$/, ""), { recursive: true });
+  writeFileSync(filePath, JSON.stringify(pending, null, 2), { mode: 0o600 });
+}
+
+/**
+ * Read the discovery file with a cheap mtime cache.
+ * Returns null when no file exists (Starry not installed / not running).
+ */
+export class EndpointDiscovery {
+  private readonly filePaths: string[];
+  private cached: DiscoveredEndpoint | null = null;
+  private cachedMtimeMs = -1;
+
+  constructor(filePaths: string[] = defaultEndpointFilePaths()) {
+    this.filePaths = filePaths;
+  }
+
+  /** Path of the first discovery file that exists, or null. */
+  firstExistingPath(): string | null {
+    for (const p of this.filePaths) if (existsSync(p)) return p;
+    return null;
+  }
+
+  /**
+   * Re-read only when the file's mtime changed since the last read.
+   * Cheap enough to call before every request.
+   */
+  discover(): DiscoveredEndpoint | null {
+    for (const p of this.filePaths) {
+      if (!existsSync(p)) continue;
+      try {
+        const st = statSync(p);
+        if (this.cached !== null && st.mtimeMs === this.cachedMtimeMs) return this.cached;
+        const raw = readFileSync(p, "utf8");
+        const parsed = JSON.parse(raw) as { port?: unknown; apiKey?: unknown };
+        if (typeof parsed.port !== "number" || typeof parsed.apiKey !== "string" || parsed.apiKey.length === 0) {
+          // corrupt file: ignore, next request retries
+          return null;
+        }
+        this.cached = {
+          port: parsed.port,
+          apiKey: parsed.apiKey,
+          baseUrl: `http://127.0.0.1:${parsed.port}`,
+        };
+        this.cachedMtimeMs = st.mtimeMs;
+        return this.cached;
+      } catch {
+        return null; // unreadable/corrupt: fail open
+      }
+    }
+    return null;
+  }
+}
+
+/** Stable plugin identity used for pending-auth and authorization lists. */
+export function pluginFingerprint(name: string, version: string): string {
+  return createHash("sha256").update(`${name}@${version}`).digest("hex").slice(0, 12);
+}

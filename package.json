@@ -1,0 +1,69 @@
+{
+  "name": "@starry/dsh-plugin",
+  "version": "0.1.0",
+  "type": "module",
+  "description": "Starry middleware for DeepSeek Harness: rewrite every LLM request through the local Starry service (character cards + worldbook injection)",
+  "main": "lib/dsh/index.js",
+  "types": "lib/dsh/index.d.ts",
+  "exports": {
+    ".": {
+      "types": "./lib/dsh/index.d.ts",
+      "default": "./lib/dsh/index.js"
+    },
+    "./client": {
+      "default": "./client/index.js"
+    },
+    "./client-lib": {
+      "types": "./lib/client/index.d.ts",
+      "default": "./lib/client/index.js"
+    },
+    "./package.json": "./package.json"
+  },
+  "files": [
+    "lib",
+    "client",
+    "scripts",
+    "docs",
+    "AGENTS.md",
+    "CONTRACT.md",
+    "cordis.patch.yml"
+  ],
+  "dsh": {
+    "bundle": {
+      "patch": "./cordis.patch.yml"
+    },
+    "client": {
+      "inject": [
+        "@deepseek-ai/dsh-client-connection",
+        "@deepseek-ai/dsh-client-runtime",
+        "@deepseek-ai/dsh-client-ui-settings",
+        "@deepseek-ai/dsh-client-ui-settings-plugins",
+        "@deepseek-ai/dsh-client-ui-primitives",
+        "@deepseek-ai/dsh-api-remotes"
+      ],
+      "platform": "web"
+    }
+  },
+  "scripts": {
+    "build": "tsc -p tsconfig.json",
+    "test": "node --test test/*.test.mjs",
+    "expose-settings-card": "node scripts/expose-settings-card.mjs",
+    "expose-settings-card:revert": "node scripts/expose-settings-card.mjs --revert",
+    "verify-ui-patch": "node scripts/verify-ui-patch.mjs",
+    "restart-dsh": "bash scripts/restart-dsh.sh"
+  },
+  "dependencies": {
+    "@deepseek-ai/dsh-settings": "^0.1.0-rc.6"
+  },
+  "peerDependencies": {
+    "@deepseek-ai/cordis": ">=0.x",
+    "react": "^18.2.0"
+  },
+  "devDependencies": {
+    "@deepseek-ai/cordis": "latest",
+    "@deepseek-ai/schemastery": "latest",
+    "@types/node": "^22.0.0",
+    "typescript": "^5.0.0"
+  },
+  "license": "MIT"
+}
