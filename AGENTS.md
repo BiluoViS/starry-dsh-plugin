@@ -329,7 +329,7 @@ dsh plugin --profile <name> remove @starry/dsh-plugin
 | 键 | 默认 | 含义 |
 |---|---|---|
 | `defaultCharacterCardId` | `''` | **新**会话默认绑的角色卡 |
-| `defaultWorldbookIds` | `[]` | **新**会话默认绑的世界书，顺序即注入优先级 |
+| `defaultWorldbookIds` | `[]` | **新**会话默认绑的世界书；顺序**不是**书级优先级，只是条目摊平顺序（`insertion_order` 相同时的 tie-break，见 CONTRACT.md §2 / §3.5） |
 | `injectRatio` | `0.7` | 注入预算比例 |
 | `baseUrl` | `''` | Starry 地址。**留空＝自动发现**，只在 Starry 不在本机默认位置时才填 |
 | `apiKey` | `''` | Starry 里生成的 key。同上，留空即自动发现 |

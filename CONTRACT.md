@@ -29,36 +29,35 @@ Content-Type: application/json
   "characterCardId": "ailore-1-6-251015",
   "worldbookIds": ["ailore-1-6-251015", "lore-shared-geo-01"],
   "messages": [
-    { "role": "system", "content": [ { "type": "text", "text": "..." } ] },
-    { "role": "user", "content": [ ... ] },
-    { "role": "assistant", "content": [ ... ] }
+    { "id": "starry:sess-42:0", "role": "system", "content": [ { "type": "text", "text": "..." } ] },
+    { "id": "msg-7f3a", "role": "user", "content": [ ... ] },
+    { "id": "msg-9c1b", "role": "assistant", "content": [ ... ] }
   ],
-  "budget": { "contextWindow": 131072, "currentEstimate": 40000, "injectRatio": 0.7 }
+  "budget": {
+    "contextWindow": 131072, "currentEstimate": 40000, "injectRatio": 0.7,
+    "charsPerToken": 4, "blockOverhead": 4, "messageOverhead": 4
+  }
 }
 ```
 
 - `characterCardId` 可选；空则不注入角色卡。
 - `worldbookIds` 可选，**数组**；空数组或缺失 = 不注入世界书。`characterCardId` 空且 `worldbookIds` 空 = 恒等改写。
-  - **数组顺序即注入优先级**：靠前的世界书先参与装配。多本世界书的条目命中后按此顺序排列；同位置冲突时靠前者优先。
-  - 裁剪（§3.5）在合并后的条目集上进行，靠后的世界书条目先被裁掉。
+  - **数组顺序不构成书级优先级**：它不决定整本世界书的取舍，也不参与分预算 —— 没有「按书切预算」这回事。
+  - 它**仅**是条目的摊平顺序：该顺序落到每个条目的 `sourceOrder` 上，而 `sourceOrder` 在准入比较器里排在倒数第二（见 §3.5），所以数组顺序只在条目 `insertion_order` 相同时作为 tie-break 生效。
+  - **端点壳的硬约束**：必须严格按数组顺序确定性摊平。若用 map/set 迭代加载条目，`sourceOrder` 就会不稳定，同一组输入产出不同的注入顺序，而且不会报错 —— fail-open（§7）会把这种漂移静默掩盖掉。
 - `budget` 可选 [two-way]：见 §3.5。缺失（其他宿主）→ 核心宽松处理，不裁注入。
-- `messages` 是 **DSH 内部形态**（非 wire 形态）：
-  - 元素 = `{ id?, role, content: blocks[], source? }`，`role ∈ system | user | assistant`
+- `messages` 是**中立 / 宿主无关形态**（与 `src/client/types.ts` 头注同一口径：每个宿主适配器都归一化进出这个形态）。它不是任何单一宿主的内部结构；**wire 级展开是宿主适配器的职责，不是契约的职责**。
+  - 元素 = `{ id, role, content: blocks[], source? }`，`role ∈ system | user | assistant`
+  - `id` **必填**：宿主的消息身份。核心不得解释或修改，但**必须原样透传**（见 §3）。DSH 侧由插件保证始终提供 —— 自身缺失时合成稳定 id。
   - 块类型：`text` / `reasoning` / `tool-call` / `tool-result`
   - **工具结果不是独立 `role:"tool"`**，是 user 消息里的 `tool-result` 块（wire 层才展开）
 - 宿主适配层负责：`options.system` 渲染为数组首条 system 消息，`options.messages` 原样追加。
 
-### 2.1 `worldbookId` → `worldbookIds` 迁移 [one-way]
+### 2.1 请求体只接受复数 `worldbookIds` [one-way]
 
-v1 单值 `worldbookId: string` 已被数组取代（原因：一个会话需要绑定多本世界书 —— 角色专属 + 共享设定）。
+请求体**只有**复数 `worldbookIds: string[]`，没有单值字段。已装插件的协议层只发复数形态，也没有任何 caller 在请求体里发单值，所以核心**不需要**为单值请求字段做兼容。契约版本 `X-Starry-Api-Version` 保持 `1`（删掉一个从未被发送的可选字段不构成破坏性变更）。
 
-**核心侧兼容要求**：`/v1/rewrite` 必须同时接受两种形态，取值优先级为
-
-1. `worldbookIds` 存在且非空 → 用它，忽略 `worldbookId`
-2. 否则 `worldbookId` 非空 → 等价于 `worldbookIds: [worldbookId]`
-3. 都空 → 不注入世界书
-
-理由：`X-Starry-Api-Version` 仍为 `1`，未做版本跳跃 —— 字段是**增量可选**的，老插件（只发 `worldbookId`）与新核心、新插件（发 `worldbookIds`）与老核心都不能因此 400。宿主侧 fail-open（§7）会把「核心没读懂新字段」表现为静默不注入，这类故障很难定位，所以兼容责任明确落在核心侧而非靠插件探测。
+**别和「设置键迁移」搞混**：DSH 插件设置里的老键 `characterCardId` / `worldbookId` 依然存在，依然要在读取时折进 `defaultCharacterCardId` / `defaultWorldbookIds`（见 §10 与 `src/dsh/index.ts` 的 `migrateSettings`）。那是宿主侧的**用户设置迁移**，与本节讲的请求体形态是两件事 —— 不要因为本节删掉了单值请求字段，就去动那段迁移逻辑，删了会破坏老用户的设置。
 
 
 ## 3. 核心操作语义（装配引擎的输入模型）
@@ -66,7 +65,7 @@ v1 单值 `worldbookId: string` 已被数组取代（原因：一个会话需要
 - **数组级**：按 `role` 找锚点，插/删/移/重排 message 条目。重排对话内容用 `user` / `assistant` 条目。
 - **system 段落**：system 条目的 text 块可拆分、排序、合并。
 - **规则 [one-way]**：所有 `role:"system"` 条目构成 system 段落组，还原时按序 `\n\n` 拼回 `options.system`（wire 上恒在最前）。想插在对话中间的非 system 内容，**用 `role:"user"`**（角色卡通用惯例：世界书条目 = 用户侧上下文），这是通用语义，不是 DSH 特例。
-- **块内部 opaque**：`tool-call` 的 id/arguments、`tool-result`、`reasoning`、`id`、`source` —— 核心不得解析或修改，原样透传。
+- **块内部 opaque**：`tool-call` 的 id/arguments、`tool-result`、`reasoning`、`id`、`source` —— 核心**不得解释或修改**，但**必须原样透传**。措辞刻意不写成「不得读取」：透传本身就要求核心读到这些字段并带回去，禁止的是「解释它的含义」和「改写它」，不是「看见它」。消息身份（`id`）正是靠这条义务从宿主穿过核心再回到宿主。
 
 ## 3.5 预算与裁剪
 
@@ -76,14 +75,26 @@ v1 单值 `worldbookId: string` 已被数组取代（原因：一个会话需要
 - `contextWindow`：模型上下文窗口（插件从 DSH 拿）
 - `currentEstimate`：DSH 对当前请求的估算（`ctx.tokenMeter.measure`，含 system+tools）
 - `injectRatio`：注入预算比例（插件配置，默认 0.7；用户可调）
+- `charsPerToken` / `blockOverhead` / `messageOverhead`：可选，token 估算常数；缺失时取 DSH 现规则默认值 `4 / 4 / 4`
 
 **核心规则**：
 ```
 可注入额度 = min(0.8 × contextWindow, injectRatio × contextWindow) − currentEstimate − 安全余量(5%)
-注入后估算 ≤ 额度上限；超了按优先级裁剪：世界书条目 → 角色卡段落 → 不注入
+注入后估算 ≤ 额度上限；超了先按粗粒度顺序裁：世界书条目 → 角色卡段落 → 不注入
+（世界书条目内部按下面的完整排序键决定先后）
 ```
 
-- token 估算与 DSH 同规则：`chars/4 + 每块4 + 每消息4`——核心复刻，裁剪即权威，无需事后检查、无需重发
+**世界书条目的准入 / 裁剪排序键（完整链）** —— Dart 核心 `world_info_budget_admission.dart` 的 `_compareWorldInfoBudgetPriority`：
+
+```
+mandatory → ignoreBudget → tier → injectionOrder → sourceOrder → id
+```
+
+- 前四级决定「谁更该留下」；**末两级（`sourceOrder` → `id`）才是多本世界书实际先后的决定者** —— 前面各级全部打平时，先后完全由 `sourceOrder` 定，再由 `id` 兜底保证全序（不留不确定性）。
+- `sourceOrder` 由 `prompt_execution_planner.dart` 赋值为 `1200 + 条目在摊平列表中的下标`；摊平顺序 = 端点壳按 `worldbookIds` 数组顺序加载条目的顺序（见 §2 对端点壳的硬约束）。
+- `injectionOrder` 即条目的 `insertion_order`，**升序**生效（`world_info_matcher.dart` 有测试 `results sorted ascending by insertionOrder`）。
+- **不要声称与 SillyTavern 一致**：Dart 核心里 `entryOrder`（承接 ST 的 `order`）与 `groupWeight`（承接 ST 的 `weight`）**不被任何比较器读取**，真正生效的是升序的 `insertionOrder`；而 ST 的 `order` 是降序。照搬 ST 的直觉会得出相反的先后。
+- token 估算口径**由请求体给定，不写死在核心里**：`budget.charsPerToken` / `budget.blockOverhead` / `budget.messageOverhead`，缺失时取 DSH 现规则默认值 `chars/4 + 每块 4 + 每消息 4`。核心必须与宿主的 token 口径一致 —— 换宿主就要换口径，所以这三个常数是**数据**而不是实现里的字面量。核心按此口径复刻，裁剪即权威，无需事后检查、无需重发
 - 裁剪是**正常输出**（`injected: true/false, trimmed: true/false` 只作日志），不是错误
 - 偏差穿透尾部风险：provider 报溢出 → DSH 自带恢复路径（pruner → compact → retry）兜底，插件不掺和
 

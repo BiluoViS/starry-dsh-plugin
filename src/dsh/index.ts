@@ -117,7 +117,7 @@ const STARRY_SETTINGS_SCHEMA = z.object({
 interface StarrySettings {
   /** Character card a NEW session starts bound to. */
   defaultCharacterCardId: string;
-  /** Worldbooks a NEW session starts bound to, in injection order. */
+  /** Worldbooks a NEW session starts bound to; order = entry flatten order, not a book-level priority. */
   defaultWorldbookIds: string[];
   injectRatio: number;
   /** Manual endpoint override; empty means "use discovery". */
@@ -201,7 +201,7 @@ export const Config = z.object({
 export interface Config {
   /** Character card a NEW session starts bound to. Empty = none. */
   defaultCharacterCardId?: string;
-  /** Worldbooks a NEW session starts bound to, in injection order. */
+  /** Worldbooks a NEW session starts bound to; order = entry flatten order, not a book-level priority. */
   defaultWorldbookIds?: string[];
   /** Injection budget ratio (CONTRACT.md §3.5, §9). Default 0.7. */
   injectRatio?: number;
@@ -379,6 +379,37 @@ export function resolveEndpoint(
   return discovery.discover();
 }
 
+/** A message as DSH hands it over: everything except a guaranteed `id`. */
+type MessageWithOptionalId = Omit<CanonicalMessage, "id"> & { id?: string };
+
+/**
+ * Guarantee an `id` on every canonical message (CONTRACT.md §2).
+ *
+ * `id` is required on the wire, but DSH does not supply one for every message:
+ * the system message we synthesize from `options.system` has none, and entries
+ * in `options.messages` reach us through an unchecked cast, so an id may be
+ * absent or empty. The plugin closes that gap instead of pushing the
+ * optionality back into the contract.
+ *
+ * Synthetic ids are `starry:<session>:<index>` — `<session>` is the DSH session
+ * id (`nosession` when the waterfall gives us none) and `<index>` is the
+ * message's position in the normalized array. The rule is pure and positional,
+ * so ids are unique inside one request and stable for the same message across
+ * repeated requests of the same session. A host-provided id always wins and is
+ * never rewritten, keeping DSH's own identities intact.
+ */
+function ensureMessageIds(
+  messages: MessageWithOptionalId[],
+  sessionId: string | undefined,
+): CanonicalMessage[] {
+  const session = sessionId !== undefined && sessionId.length > 0 ? sessionId : "nosession";
+  return messages.map((message, index) => {
+    const existing = typeof message.id === "string" ? message.id : "";
+    if (existing.length > 0) return { ...message, id: existing };
+    return { ...message, id: `starry:${session}:${index}` };
+  });
+}
+
 async function rewriteOnce(
   options: LlmStreamOptions,
   settings: () => StarrySettings,
@@ -397,11 +428,15 @@ async function rewriteOnce(
   }
 
   // 2. Normalize: options.system becomes the leading system message.
-  const messages: CanonicalMessage[] = [];
+  //    Every entry gets an `id` (required by §2) — see `ensureMessageIds`.
+  const normalized: MessageWithOptionalId[] = [];
   if (options.system !== undefined && options.system.length > 0) {
-    messages.push({ role: "system", content: [{ type: "text", text: options.system }] });
+    normalized.push({ role: "system", content: [{ type: "text", text: options.system }] });
   }
-  if (options.messages !== undefined) messages.push(...(options.messages as CanonicalMessage[]));
+  if (options.messages !== undefined) {
+    normalized.push(...(options.messages as MessageWithOptionalId[]));
+  }
+  const messages: CanonicalMessage[] = ensureMessageIds(normalized, options.sessionId);
 
   // 3. Budget from the host's own meter (CONTRACT.md §3.5). Missing session
   //    or meter → omit budget; the core then trims leniently.

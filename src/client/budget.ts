@@ -1,10 +1,13 @@
 /**
  * Budget math (CONTRACT.md §3.5).
  *
- * The Starry core replicates the host's token heuristic (chars/4 + block
- * overhead + per-message overhead) so its trimming decision is authoritative
- * — no post-hoc check, no resend. This module owns the shared constants and
- * the available-injection-headroom formula.
+ * The Starry core measures with the HOST's token yardstick so its trimming
+ * decision is authoritative — no post-hoc check, no resend. The yardstick is
+ * three constants (chars per token + per-block overhead + per-message
+ * overhead); they travel on the wire as the optional `budget.charsPerToken` /
+ * `budget.blockOverhead` / `budget.messageOverhead` fields precisely because a
+ * different host means a different yardstick. The values below are the DSH
+ * defaults those fields fall back to when a request omits them.
  */
 
 /** Fixed text-density estimate used until exact tokenization is needed. */

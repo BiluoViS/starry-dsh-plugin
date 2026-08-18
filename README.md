@@ -91,9 +91,11 @@ sessions that already exist.
 new session  →  inherits the defaults  →  edit its binding  →  that session only
 ```
 
-- **Multiple worldbooks per session**, ordered: array order is the injection
-  priority (earlier books assemble first and win position conflicts). See
-  CONTRACT.md §2.
+- **Multiple worldbooks per session**, ordered: array order is NOT a book-level
+  priority — it decides neither which book survives nor how the budget is split.
+  It is only the order entries are flattened in, which becomes each entry's
+  `sourceOrder` and therefore acts purely as a tie-break between entries sharing
+  the same `insertion_order`. See CONTRACT.md §2 and §3.5.
 - Clearing a session's binding is remembered as "bound to nothing" — changing the
   defaults later will not silently re-arm it.
 - Bindings are stored per session id in the `starry` settings section, so they
@@ -140,7 +142,7 @@ supplies the defaults the settings card resets to.
 | Key | Default | Meaning |
 |---|---|---|
 | `defaultCharacterCardId` | `''` | Character card a **new** session starts bound to; empty binds nothing |
-| `defaultWorldbookIds` | `[]` | Worldbooks a **new** session starts bound to, in injection order |
+| `defaultWorldbookIds` | `[]` | Worldbooks a **new** session starts bound to; order is the entry flatten order, not a book-level priority |
 | `injectRatio` | `0.7` | Injection budget ratio (headroom = `min(0.8, injectRatio) × window − estimate − 5%`) |
 | `baseUrl` | `''` | Manual endpoint. **Empty means discovery** — only set it when Starry is not where discovery looks |
 | `apiKey` | `''` | Key minted in the Starry app. Same rule: empty means discovery |

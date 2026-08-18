@@ -20,13 +20,17 @@ export type CanonicalRole = "system" | "user" | "assistant";
 
 /**
  * One normalized message.
- * - `id`/`source` are opaque host bookkeeping; the core must not read or modify them.
+ * - `id` is REQUIRED: it is the host's message identity and the plugin always
+ *   supplies one (synthesizing a stable id when DSH itself has none).
+ * - `id`/`source` are opaque host bookkeeping: the core must not interpret or
+ *   modify them, but MUST pass them through verbatim, so the host can match a
+ *   rewritten message back to its own record.
  * - Note: tool results are NOT a standalone `role:"tool"` — they are
  *   `tool-result` blocks inside a `user` message (wire-level expansion is the
  *   host adapter's job, not the contract's).
  */
 export interface CanonicalMessage {
-  id?: string;
+  id: string;
   role: CanonicalRole;
   content: CanonicalBlock[];
   source?: unknown;
@@ -36,28 +40,45 @@ export interface CanonicalMessage {
 export interface RewriteBudget {
   /** Model context window in tokens. */
   contextWindow: number;
-  /** Host's own estimate of the request before injection (chars/4 heuristic). */
+  /** Host's own estimate of the request before injection, in the host's own yardstick (see below). */
   currentEstimate: number;
   /** Injection budget ratio; defaults to 0.7. */
   injectRatio?: number;
+  /**
+   * Characters per token. Default 4 (the DSH rule).
+   *
+   * This and the two overheads below are token-estimation constants that travel
+   * as DATA rather than being baked into the core: the core must measure with
+   * the host's yardstick, and a different host means a different yardstick.
+   */
+  charsPerToken?: number;
+  /** Structural overhead counted per content block. Default 4 (the DSH rule). */
+  blockOverhead?: number;
+  /** Structural overhead counted per message. Default 4 (the DSH rule). */
+  messageOverhead?: number;
 }
 
 export interface RewriteRequest {
   characterCardId?: string;
   /**
-   * Worldbooks to inject, in priority order (CONTRACT.md §2).
+   * Worldbooks to inject (CONTRACT.md §2).
    *
-   * Array order IS the injection priority: earlier books assemble first and win
-   * position conflicts, and trimming (§3.5) drops entries from the tail first.
+   * Array order is NOT a book-level priority: it does not decide which book
+   * survives, and it does not carve the budget up between books.
+   *
+   * It is ONLY the order in which entries are flattened. That flattening order
+   * becomes each entry's `sourceOrder`, which sits second-to-last in the
+   * admission comparator (§3.5), so array order takes effect purely as a
+   * tie-break between entries that share the same `insertion_order`.
+   *
+   * Hard requirement on the endpoint shell: flatten STRICTLY in array order.
+   * Loading entries by iterating a map/set leaves `sourceOrder` unstable, so the
+   * same input can produce different injection orders — and fail-open (§7)
+   * silently hides the drift instead of surfacing an error.
+   *
    * Empty array / absent = no worldbook injection.
    */
   worldbookIds?: string[];
-  /**
-   * @deprecated Superseded by {@link worldbookIds} (CONTRACT.md §2.1). Kept in
-   * the type so a caller pinned to the old shape still typechecks; the core
-   * treats a lone `worldbookId` as a single-element `worldbookIds`.
-   */
-  worldbookId?: string;
   messages: CanonicalMessage[];
   budget?: RewriteBudget;
 }

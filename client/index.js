@@ -607,7 +607,7 @@ window.__ModuleLoader__.load({
               }),
               reactJsxRuntime.jsx(ListField, {
                 label: "默认世界书 ID",
-                hint: "新会话默认绑定的世界书，可多本；顺序即注入优先级（靠前先装配）。改这里不影响已存在的会话。",
+                hint: "新会话默认绑定的世界书，可多本；顺序只决定条目摊平先后，不是书级优先级。改这里不影响已存在的会话。",
                 placeholder: "例如 ailore-1-6-251015",
                 addLabel: "添加世界书",
                 values: draft.defaultWorldbookIds,
@@ -989,7 +989,7 @@ window.__ModuleLoader__.load({
               }),
               reactJsxRuntime.jsx("p", {
                 className: "starry-hint",
-                children: "顺序即注入优先级（靠前先装配）。留空表示该会话不注入世界书。"
+                children: "顺序只决定条目摊平先后，不是书级优先级。留空表示该会话不注入世界书。"
               })
             ]
           }),
