@@ -87,6 +87,14 @@ window.__ModuleLoader__.load({
       /* body */
       ".starry-body{border-top:1px solid var(--dsw-alias-border-l2);margin:0 16px;padding-bottom:8px}",
       ".starry-readonly{color:var(--dsw-alias-label-tertiary);margin:12px 0 0;font-size:12px;line-height:1.5}",
+      /* health status bar: a dot plus one line of plain advice */
+      ".starry-health{align-items:center;gap:8px;margin:12px 0 0;padding:8px 10px;border:1px solid var(--dsw-alias-border-l2);border-radius:8px;display:flex}",
+      ".starry-health-dot{width:8px;height:8px;border-radius:50%;flex:none;background:var(--dsw-alias-label-tertiary)}",
+      ".starry-health.is-ready .starry-health-dot{background:var(--dsw-alias-label-success,#3fa66a)}",
+      ".starry-health.is-warn .starry-health-dot{background:var(--dsw-alias-label-warning,#d08a2a)}",
+      ".starry-health.is-down .starry-health-dot{background:var(--dsw-alias-label-error)}",
+      ".starry-health-text{min-width:0;flex:1;font-size:12px;line-height:1.5}",
+      ".starry-health-note{color:var(--dsw-alias-label-tertiary);margin-left:6px}",
       /* fields */
       ".starry-field{flex-direction:column;gap:6px;padding:12px 0;display:flex}",
       ".starry-field+.starry-field{border-top:1px solid var(--dsw-alias-border-l2)}",
@@ -164,6 +172,68 @@ window.__ModuleLoader__.load({
     }
 
     /**
+     * The service status line.
+     *
+     * Four states, because "no injection happened" has four different causes and
+     * the user can only act on the right one. Resolve itself cannot tell them
+     * apart from here — it fails open and stays quiet, which is correct for a
+     * chat turn and useless as feedback — so the host side probes `/v1/health`
+     * and publishes the reading into this namespace for us to draw.
+     *
+     * `not-signed-in` is the state worth the whole mechanism: the service keeps
+     * running across sign-out precisely so it can say so, instead of going dark
+     * and looking exactly like an app that was never launched.
+     */
+    function HealthBar(props) {
+      var health = props.health;
+      var state = health && typeof health.state === "string" ? health.state : "offline";
+      var tone = "is-down";
+      var text = "Starry 未运行，请启动 Starry 主程序。";
+      var note = "";
+
+      if (state === "ready") {
+        tone = "is-ready";
+        var name = typeof health.displayName === "string" && health.displayName !== ""
+          ? health.displayName
+          : "已登录账号";
+        var cards = Number(health.characterCards) || 0;
+        var books = Number(health.worldbooks) || 0;
+        text = "已连接 · " + name;
+        note = cards + " 张角色卡 / " + books + " 本世界书";
+        // Reachable and signed in, but with nothing to inject: the symptom is
+        // identical to a broken connection, so say which one it is.
+        if (cards === 0 && books === 0) {
+          tone = "is-warn";
+          note = "资料库为空，先导入角色卡或世界书";
+        }
+      } else if (state === "not-signed-in") {
+        tone = "is-warn";
+        text = "Starry 正在运行，请先登录。";
+      } else if (state === "unauthorized") {
+        tone = "is-warn";
+        text = "密钥不匹配，请在 Starry 中重新授权。";
+      }
+
+      return reactJsxRuntime.jsxs("p", {
+        className: "starry-health " + tone,
+        role: "status",
+        children: [
+          reactJsxRuntime.jsx("span", { className: "starry-health-dot", "aria-hidden": true }),
+          reactJsxRuntime.jsxs("span", {
+            className: "starry-health-text",
+            children: [
+              text,
+              note === "" ? null : reactJsxRuntime.jsx("span", {
+                className: "starry-health-note",
+                children: note
+              })
+            ]
+          })
+        ]
+      });
+    }
+
+    /**
      * One labelled control: staged text, an override badge with the reset that
      * clears back to the composition layer, and a hint that turns into the
      * validation message while the draft is not a value the field accepts.
@@ -230,85 +300,6 @@ window.__ModuleLoader__.load({
       });
     }
 
-    /**
-     * The worldbook list: an ordered, add/remove set of ids.
-     *
-     * Ordered because the contract makes array order the injection priority
-     * (CONTRACT.md §2), so the row order the user sees is meaningful and must be
-     * preserved rather than sorted or de-duplicated behind their back.
-     *
-     * Rows are keyed by index deliberately: the value itself is not a stable key
-     * (two rows may be blank while being typed, and an id may be edited into a
-     * duplicate), so an index key is the honest choice here. React reconciles
-     * text inputs by position, which is what row removal already expects.
-     */
-    function ListField(props) {
-      var rows = props.values.length > 0 ? props.values : [""];
-      return reactJsxRuntime.jsxs("div", {
-        className: "starry-field",
-        children: [
-          reactJsxRuntime.jsxs("div", {
-            className: "starry-fhead",
-            children: [
-              reactJsxRuntime.jsx("span", { className: "starry-label", children: props.label }),
-              props.overridden ? reactJsxRuntime.jsxs("span", {
-                className: "starry-badges",
-                children: [
-                  reactJsxRuntime.jsx("span", { className: "starry-badge", children: "已覆盖" }),
-                  reactJsxRuntime.jsx("button", {
-                    type: "button",
-                    className: "starry-reset",
-                    disabled: props.disabled,
-                    onClick: props.onReset,
-                    children: "重置"
-                  })
-                ]
-              }) : null
-            ]
-          }),
-          reactJsxRuntime.jsx("div", {
-            className: "starry-rows",
-            children: rows.map(function (value, index) {
-              return reactJsxRuntime.jsxs("div", {
-                className: "starry-row",
-                children: [
-                  reactJsxRuntime.jsx(Input, {
-                    className: "starry-input",
-                    type: "text",
-                    value: value,
-                    placeholder: props.placeholder || "",
-                    disabled: props.disabled,
-                    "aria-label": props.label + " " + (index + 1),
-                    onChange: function (event) { props.onChangeAt(index, event.target.value); }
-                  }),
-                  reactJsxRuntime.jsx(Button, {
-                    variant: "ghost",
-                    size: "sm",
-                    className: "starry-rowdel",
-                    disabled: props.disabled || (rows.length === 1 && value === ""),
-                    "aria-label": "移除" + props.label + " " + (index + 1),
-                    icon: IconClose !== undefined ? reactJsxRuntime.jsx(IconClose, {}) : null,
-                    onClick: function () { props.onRemoveAt(index); }
-                  })
-                ]
-              }, "row-" + index);
-            })
-          }),
-          reactJsxRuntime.jsx("div", {
-            className: "starry-rowadd",
-            children: reactJsxRuntime.jsx(Button, {
-              variant: "outline",
-              size: "sm",
-              disabled: props.disabled,
-              icon: IconPlus !== undefined ? reactJsxRuntime.jsx(IconPlus, {}) : null,
-              onClick: props.onAdd,
-              children: props.addLabel || "添加"
-            })
-          }),
-          reactJsxRuntime.jsx("p", { className: "starry-hint", children: props.hint })
-        ]
-      });
-    }
 
     /** Read the effective value of one field out of a scope snapshot. */
     function effective(snap, field, fallback) {
@@ -326,36 +317,10 @@ window.__ModuleLoader__.load({
       return Object.prototype.hasOwnProperty.call(user, field);
     }
 
-    /** Seed the draft from what the Host currently serves. */
-    /**
-     * The default worldbook ids as an array, folding the pre-session-binding
-     * single-value key.
-     *
-     * Mirrors the host's read-time migration (see `migrateSettings`): an explicit
-     * new-field value always wins, so once the user edits this card the stale key
-     * stops mattering and a left-over `worldbookId` cannot resurrect itself over
-     * a deliberately emptied list.
-     */
-    function seedWorldbooks(snap) {
-      var modern = effective(snap, "defaultWorldbookIds", undefined);
-      if (Array.isArray(modern) && modern.length > 0) {
-        return modern.filter(function (id) { return typeof id === "string" && id !== ""; });
-      }
-      var legacy = String(effective(snap, "worldbookId", ""));
-      return legacy !== "" ? [legacy] : [];
-    }
 
-    /** The card's character-card default, folding the legacy key the same way. */
-    function seedCard(snap) {
-      var modern = String(effective(snap, "defaultCharacterCardId", ""));
-      if (modern !== "") return modern;
-      return String(effective(snap, "characterCardId", ""));
-    }
 
     function seed(snap) {
       return {
-        defaultCharacterCardId: seedCard(snap),
-        defaultWorldbookIds: seedWorldbooks(snap),
         injectRatio: String(effective(snap, "injectRatio", DEFAULT_INJECT_RATIO)),
         baseUrl: String(effective(snap, "baseUrl", "")),
         apiKey: String(effective(snap, "apiKey", ""))
@@ -404,14 +369,7 @@ window.__ModuleLoader__.load({
 
       // Re-seed whenever the Host view settles and nothing is staged locally.
       var stored = seed(snap);
-      // The list compares by content, not identity: a fresh `seed()` allocates a
-      // new array every render, so an identity check would report dirty forever
-      // and leave Save permanently enabled.
-      var listChanged = draft.defaultWorldbookIds.length !== stored.defaultWorldbookIds.length
-        || draft.defaultWorldbookIds.some(function (id, i) { return id !== stored.defaultWorldbookIds[i]; });
-      var dirty = draft.defaultCharacterCardId !== stored.defaultCharacterCardId
-        || listChanged
-        || draft.injectRatio !== stored.injectRatio
+      var dirty = draft.injectRatio !== stored.injectRatio
         || draft.baseUrl !== stored.baseUrl
         || draft.apiKey !== stored.apiKey
         || Object.keys(cleared).length > 0;
@@ -479,17 +437,11 @@ window.__ModuleLoader__.load({
         var base = snap.base || {};
         var stale = base[field];
         var patch = {};
-        // Reset re-seeds from the composition base, so the draft has to fall back
-        // in the base's own shape: a list field to an array, the ratio to its
-        // numeric default, everything else to empty text.
-        if (field === "defaultWorldbookIds") {
-          patch[field] = Array.isArray(stale)
-            ? stale.filter(function (id) { return typeof id === "string" && id !== ""; })
-            : [];
-        } else {
-          var fallback = field === "injectRatio" ? DEFAULT_INJECT_RATIO : "";
-          patch[field] = String(stale !== undefined && stale !== null ? stale : fallback);
-        }
+        // Reset re-seeds from the composition base, so the draft falls back in the
+        // base's own shape: the ratio to its numeric default, everything else to
+        // empty text.
+        var fallback = field === "injectRatio" ? DEFAULT_INJECT_RATIO : "";
+        patch[field] = String(stale !== undefined && stale !== null ? stale : fallback);
         setDraft(function (prev) { return Object.assign({}, prev, patch); });
       };
 
@@ -500,26 +452,6 @@ window.__ModuleLoader__.load({
 
         var writes = [];
         // A staged clear wins over the draft text for that field.
-        if (cleared.defaultCharacterCardId) writes.push(scope.unset("defaultCharacterCardId"));
-        else if (draft.defaultCharacterCardId !== stored.defaultCharacterCardId) {
-          writes.push(draft.defaultCharacterCardId.trim() === ""
-            ? scope.unset("defaultCharacterCardId")
-            : scope.set("defaultCharacterCardId", draft.defaultCharacterCardId.trim()));
-        }
-
-        // The list is normalized at the write boundary, not while typing: blank
-        // rows exist legitimately mid-edit (the user just pressed ＋), so
-        // trimming them earlier would delete the row under the cursor.
-        var cleanList = draft.defaultWorldbookIds
-          .map(function (id) { return id.trim(); })
-          .filter(function (id) { return id !== ""; });
-        if (cleared.defaultWorldbookIds) writes.push(scope.unset("defaultWorldbookIds"));
-        else if (listChanged) {
-          writes.push(cleanList.length === 0
-            ? scope.unset("defaultWorldbookIds")
-            : scope.set("defaultWorldbookIds", cleanList));
-        }
-
         if (cleared.injectRatio) writes.push(scope.unset("injectRatio"));
         else if (draft.injectRatio !== stored.injectRatio) {
           writes.push(draft.injectRatio.trim() === ""
@@ -589,57 +521,12 @@ window.__ModuleLoader__.load({
           open ? reactJsxRuntime.jsxs("div", {
             className: "starry-body",
             children: [
+              reactJsxRuntime.jsx(HealthBar, { health: snap.value && snap.value.health }),
               !writable ? reactJsxRuntime.jsx("p", {
                 className: "starry-readonly",
                 role: "status",
                 children: "当前部署不接受写入，以下为只读。"
               }) : null,
-              reactJsxRuntime.jsx(Field, {
-                field: "defaultCharacterCardId",
-                label: "默认角色卡 ID",
-                hint: "新会话默认绑定的角色卡（CONTRACT.md §2）。留空表示新会话不绑卡。改这里不影响已存在的会话。",
-                placeholder: "例如 ailore-1-6-251015",
-                value: draft.defaultCharacterCardId,
-                overridden: isOverridden(snap, "defaultCharacterCardId") || Boolean(cleared.defaultCharacterCardId),
-                disabled: disabled,
-                onReset: function () { resetField("defaultCharacterCardId"); },
-                onChange: function (v) { edit({ defaultCharacterCardId: v }); }
-              }),
-              reactJsxRuntime.jsx(ListField, {
-                label: "默认世界书 ID",
-                hint: "新会话默认绑定的世界书，可多本；顺序只决定条目摊平先后，不是书级优先级。改这里不影响已存在的会话。",
-                placeholder: "例如 ailore-1-6-251015",
-                addLabel: "添加世界书",
-                values: draft.defaultWorldbookIds,
-                overridden: isOverridden(snap, "defaultWorldbookIds") || Boolean(cleared.defaultWorldbookIds),
-                disabled: disabled,
-                onReset: function () { resetField("defaultWorldbookIds"); },
-                onAdd: function () {
-                  // An empty model still renders ONE placeholder row, so the
-                  // visible row count is max(len, 1). Appending to the raw array
-                  // would produce a single element — the same number of rows the
-                  // user was already looking at, making ＋ appear to do nothing.
-                  // Grow from what is actually on screen instead.
-                  var visible = draft.defaultWorldbookIds.length > 0
-                    ? draft.defaultWorldbookIds
-                    : [""];
-                  edit({ defaultWorldbookIds: visible.concat([""]) });
-                },
-                onChangeAt: function (index, value) {
-                  // A blank list renders one placeholder row that is not in the
-                  // model yet, so editing it has to grow the array rather than
-                  // write past its end.
-                  var next = draft.defaultWorldbookIds.slice();
-                  if (index >= next.length) next.push(value);
-                  else next[index] = value;
-                  edit({ defaultWorldbookIds: next });
-                },
-                onRemoveAt: function (index) {
-                  var next = draft.defaultWorldbookIds.slice();
-                  next.splice(index, 1);
-                  edit({ defaultWorldbookIds: next });
-                }
-              }),
               reactJsxRuntime.jsx(Field, {
                 field: "injectRatio",
                 label: "注入预算比例",
@@ -736,294 +623,27 @@ window.__ModuleLoader__.load({
       });
     }
 
-    /** Mount the card into the plugin configuration tab. */
-    // #region session binding
     /**
-     * Read/write per-session bindings through the settings namespace.
+     * The module's public surface.
      *
-     * Why settings and not a session event: DSH's RPC method table is hardcoded
-     * host-side (same shape of limitation as the settings whitelist), so a plugin
-     * cannot contribute a `session.append`-style method and the browser has no
-     * way to write the session log. That leaves the settings section as the one
-     * reachable channel.
+     * Settings card only. The per-session binding dialog and its store were
+     * removed in task 9.2: the plugin submits its workspace and the planner
+     * resolves the binding, so a second place to choose a card would be a second
+     * authority -- and when two authorities disagree the symptom is the model
+     * answering as the wrong character, with nothing on screen to explain it.
      *
-     * Why whole-map writes: `scope.set(field, value)` wraps its argument as
-     * `path: [field]`, i.e. it addresses ONE top-level field — it cannot express
-     * the nested `["bindings", sessionId]` path the wire protocol would accept.
-     * So a single-session edit reads the current map, replaces one entry, and
-     * writes `bindings` back whole. The read-modify-write is safe here because
-     * every writer is this one dialog in this one browser tab, and each write
-     * re-seeds from the snapshot the host just accepted.
-     */
-    function createBindingStore(scope) {
-      var readAll = function () {
-        var snap = scope.getSnapshot();
-        var value = (snap && snap.value) || {};
-        var bindings = value.bindings;
-        return bindings !== null && typeof bindings === "object" ? bindings : {};
-      };
-      var normalize = function (binding) {
-        return {
-          characterCardId: binding.characterCardId.trim(),
-          worldbookIds: binding.worldbookIds
-            .map(function (id) { return id.trim(); })
-            .filter(function (id) { return id !== ""; })
-        };
-      };
-      return {
-        /** The binding for one session, or null when it was never bound. */
-        get: function (sessionId) {
-          var row = readAll()[sessionId];
-          if (row === null || typeof row !== "object") return null;
-          return {
-            characterCardId: typeof row.characterCardId === "string" ? row.characterCardId : "",
-            worldbookIds: Array.isArray(row.worldbookIds)
-              ? row.worldbookIds.filter(function (id) { return typeof id === "string" && id !== ""; })
-              : []
-          };
-        },
-        /** The defaults a never-bound session inherits. */
-        getDefaults: function () {
-          var snap = scope.getSnapshot();
-          return {
-            characterCardId: seedCard(snap),
-            worldbookIds: seedWorldbooks(snap)
-          };
-        },
-        /** Persist one session's binding, leaving every other session intact. */
-        set: function (sessionId, binding) {
-          var next = Object.assign({}, readAll());
-          next[sessionId] = normalize(binding);
-          return scope.set("bindings", next);
-        },
-        /** Drop one session's binding, so it falls back to the defaults again. */
-        clear: function (sessionId) {
-          var next = Object.assign({}, readAll());
-          delete next[sessionId];
-          // An empty map is cleared entirely rather than stored as `{}`, so the
-          // settings file does not keep an "overridden" marker for a namespace
-          // the user has effectively reset.
-          return Object.keys(next).length === 0
-            ? scope.unset("bindings")
-            : scope.set("bindings", next);
-        },
-        subscribe: function (listener) { return scope.subscribe(listener); }
-      };
-    }
-
-    /**
-     * The 绑定角色 dialog.
+     * A session id was never a good binding key for a person to work with
+     * either; bindings are configured per workspace in the Starry app.
      *
-     * Chrome comes from the host's own `Modal` / `Input` / `Button`, so it matches
-     * the native 重命名会话 dialog exactly and keeps matching after a theme change
-     * or a restyle by another plugin. Interaction details mirror that dialog too:
-     * autofocus with select-all, Enter to confirm, and a `composing` guard so an
-     * IME candidate confirmation does not submit the form.
-     */
-    function BindRoleDialog(props) {
-      var open = props.open;
-      var initial = props.initial;
-
-      var cardState = react.useState("");
-      var card = cardState[0];
-      var setCard = cardState[1];
-
-      var booksState = react.useState([]);
-      var books = booksState[0];
-      var setBooks = booksState[1];
-
-      var busyState = react.useState(false);
-      var busy = busyState[0];
-      var setBusy = busyState[1];
-
-      var errState = react.useState(null);
-      var err = errState[0];
-      var setErr = errState[1];
-
-      var composingRef = react.useRef(false);
-
-      // Re-seed each time the dialog opens: a dialog reused for another session
-      // must not show the previous session's draft.
-      react.useEffect(function () {
-        if (!open) return;
-        setCard((initial && initial.characterCardId) || "");
-        setBooks(((initial && initial.worldbookIds) || []).slice());
-        setErr(null);
-        setBusy(false);
-      }, [open, initial]);
-
-      var rows = books.length > 0 ? books : [""];
-
-      var confirm = function () {
-        if (busy) return;
-        setBusy(true);
-        setErr(null);
-        Promise.resolve(props.onSubmit({
-          characterCardId: card,
-          worldbookIds: books
-        })).then(function () {
-          setBusy(false);
-          props.onClose();
-        }).catch(function (e) {
-          setBusy(false);
-          setErr((e && e.message) || "保存失败，请重试。");
-        });
-      };
-
-      return reactJsxRuntime.jsxs(primitives.Modal, {
-        open: open,
-        onClose: props.onClose,
-        closeLabel: "关闭",
-        title: "绑定角色",
-        description: props.sessionTitle
-          ? "为「" + props.sessionTitle + "」设置角色卡与世界书。"
-          : "为该会话设置角色卡与世界书。",
-        footer: reactJsxRuntime.jsxs(reactJsxRuntime.Fragment, {
-          children: [
-            reactJsxRuntime.jsx(Button, {
-              variant: "outline",
-              disabled: busy,
-              onClick: props.onClose,
-              children: "取消"
-            }),
-            reactJsxRuntime.jsx(Button, {
-              variant: "primary",
-              disabled: busy,
-              onClick: confirm,
-              children: "绑定"
-            })
-          ]
-        }),
-        children: [
-          reactJsxRuntime.jsxs("div", {
-            className: "starry-dlg-field",
-            children: [
-              reactJsxRuntime.jsx("label", {
-                className: "starry-label",
-                htmlFor: "starry-bind-card",
-                children: "角色卡 ID"
-              }),
-              reactJsxRuntime.jsx(Input, {
-                id: "starry-bind-card",
-                value: card,
-                autoFocus: true,
-                disabled: busy,
-                placeholder: "例如 ailore-1-6-251015",
-                onFocus: function (e) { e.target.select(); },
-                onChange: function (e) { setCard(e.target.value); setErr(null); },
-                onCompositionStart: function () { composingRef.current = true; },
-                onCompositionEnd: function () { composingRef.current = false; },
-                onKeyDown: function (e) {
-                  if (e.key === "Enter" && !composingRef.current) {
-                    e.preventDefault();
-                    confirm();
-                  }
-                }
-              })
-            ]
-          }),
-          reactJsxRuntime.jsxs("div", {
-            className: "starry-dlg-field",
-            children: [
-              reactJsxRuntime.jsx("span", { className: "starry-label", children: "世界书 ID" }),
-              reactJsxRuntime.jsx("div", {
-                className: "starry-rows",
-                children: rows.map(function (value, index) {
-                  return reactJsxRuntime.jsxs("div", {
-                    className: "starry-row",
-                    children: [
-                      reactJsxRuntime.jsx(Input, {
-                        value: value,
-                        disabled: busy,
-                        placeholder: "例如 ailore-1-6-251015",
-                        "aria-label": "世界书 ID " + (index + 1),
-                        onChange: function (e) {
-                          var next = books.slice();
-                          if (index >= next.length) next.push(e.target.value);
-                          else next[index] = e.target.value;
-                          setBooks(next);
-                          setErr(null);
-                        },
-                        onCompositionStart: function () { composingRef.current = true; },
-                        onCompositionEnd: function () { composingRef.current = false; },
-                        onKeyDown: function (e) {
-                          if (e.key === "Enter" && !composingRef.current) {
-                            e.preventDefault();
-                            confirm();
-                          }
-                        }
-                      }),
-                      reactJsxRuntime.jsx(Button, {
-                        variant: "ghost",
-                        size: "sm",
-                        className: "starry-rowdel",
-                        disabled: busy || (rows.length === 1 && value === ""),
-                        "aria-label": "移除世界书 " + (index + 1),
-                        icon: IconClose !== undefined ? reactJsxRuntime.jsx(IconClose, {}) : null,
-                        onClick: function () {
-                          var next = books.slice();
-                          next.splice(index, 1);
-                          setBooks(next);
-                        }
-                      })
-                    ]
-                  }, "bind-row-" + index);
-                })
-              }),
-              reactJsxRuntime.jsx("div", {
-                className: "starry-rowadd",
-                children: reactJsxRuntime.jsx(Button, {
-                  variant: "outline",
-                  size: "sm",
-                  disabled: busy,
-                  icon: IconPlus !== undefined ? reactJsxRuntime.jsx(IconPlus, {}) : null,
-                  // Grow from the visible rows, not the raw model: an empty model
-                  // still shows one placeholder row, so appending to the array
-                  // would yield the same visible count and ＋ would look dead.
-                  onClick: function () {
-                    var visible = books.length > 0 ? books : [""];
-                    setBooks(visible.concat([""]));
-                  },
-                  children: "添加世界书"
-                })
-              }),
-              reactJsxRuntime.jsx("p", {
-                className: "starry-hint",
-                children: "顺序只决定条目摊平先后，不是书级优先级。留空表示该会话不注入世界书。"
-              })
-            ]
-          }),
-          err !== null ? reactJsxRuntime.jsx("div", {
-            className: "starry-dlg-error",
-            role: "alert",
-            children: err
-          }) : null
-        ]
-      });
-    }
-    // #endregion
-
-    /**
-     * The module's public surface, declared BEFORE `apply` so the object identity
-     * is stable: consumers hold a reference to this exact object, and `apply`
-     * fills in `bindings` on it later.
-     *
-     * Assigning to `exports.bindings` would not work — `module.exports` is
-     * reassigned below, so `exports` and the returned object are different
-     * objects and the late write would land on the discarded one.
+     * The host session menu patch in `dsh-client-ui-workspace` is written
+     * defensively (it requires this module in a try/catch and guards on
+     * `BindRoleDialog !== undefined`), so dropping the export leaves it inert
+     * rather than broken.
      */
     var api = {
       name: name,
       inject: inject,
-      apply: apply,
-      /** The 绑定角色 dialog, for the workspace session menu. */
-      BindRoleDialog: BindRoleDialog,
-      /**
-       * The binding store, published by `apply`. Read it lazily (at click time,
-       * not at module scope): a consumer materialized before this plugin's fiber
-       * runs would otherwise capture `undefined` forever.
-       */
-      bindings: undefined
+      apply: apply
     };
 
     function apply(ctx) {
@@ -1034,12 +654,6 @@ window.__ModuleLoader__.load({
           function () { return reactJsxRuntime.jsx(StarryCard, { scope: scope }); }
         );
       });
-      // Published for the workspace UI patch to consume: the host's session menu
-      // has no slot to contribute to, so the integration is a small edit inside
-      // `dsh-client-ui-workspace` that requires this module and renders the
-      // dialog. Keeping the component and the store here means the patch is pure
-      // wiring — no UI, no persistence logic, nothing version-sensitive.
-      api.bindings = createBindingStore(scope);
     }
 
     module.exports = api;

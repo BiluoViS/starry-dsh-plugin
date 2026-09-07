@@ -43,11 +43,7 @@ import type {
   ResolveInjectionsResult,
   ResolvedCard,
 } from "../client/index.js";
-import {
-  isEmptyBinding,
-  resolveBinding,
-} from "./session-binding.js";
-import type { BindableSession, StarryBinding } from "./session-binding.js";
+import type { BindableSession } from "./inject.js";
 import {
   entryToUserMessage,
   flattenText,
@@ -78,17 +74,34 @@ const STARRY_SETTINGS_NAMESPACE = settingsNamespace("starry");
 /**
  * Schema of the Starry settings section (schema defaults → cordis base → user).
  *
- * These are DEFAULTS FOR NEW SESSIONS, not a global injection source: a session
- * copies them into its own binding when it is created, and editing them later
- * leaves existing sessions untouched. Per-session bindings live on the session
- * itself (see `session-binding.ts`).
+ * KEPT FOR READING ONLY. These no longer select anything at run time: since
+ * task 9.1 the plugin submits its workspace and the planner resolves the
+ * binding, so a card named here is not consulted. The fields stay in the
+ * schema so an existing settings file still validates rather than erroring on
+ * unknown keys, and so a value a user typed earlier is visible instead of
+ * silently vanishing.
  *
- * The legacy single-value keys (`characterCardId` / `worldbookId`) are still
- * accepted so an existing configuration keeps working; `migrateSettings`
- * folds them into the new fields. They are marked deprecated rather than
- * removed because a user's `cordis.patch.yml` may still carry them, and a
- * schema that rejects unknown-but-previously-valid keys would fail the whole
- * namespace validation rather than the one stale field.
+ * There is deliberately no importer. Both legacy channels were keyed by
+ * SESSION ID, and a session id cannot be turned into a workspace path -- the
+ * key the gateway binding table uses -- so there is nothing a migration could
+ * correctly write. Checked rather than assumed: on this machine both
+ * cordis.patch.yml copies carry empty defaults, settings.yaml has no starry
+ * namespace at all, and none of the 9 real session logs contains a
+ * `starry/binding` event. Configure the binding in the Starry app instead.
+ *
+ * ACCEPTED BUT UNUSED: `defaultCharacterCardId`, `defaultWorldbookIds`, and the
+ * older singular `characterCardId` / `worldbookId`. All four are declared so an
+ * existing `cordis.patch.yml` still validates -- a schema that rejects
+ * previously-valid keys fails the WHOLE namespace, not just the stale field --
+ * and nothing reads any of them.
+ *
+ * They stopped being read in task 9.2, and the settings card no longer offers
+ * them, because a card chosen here could not take effect: the planner resolves
+ * the binding from the workspace the host submits. Leaving the inputs on screen
+ * would have been worse than removing them -- the user types an id, saves
+ * successfully, sees `overridden`, and nothing happens, which is
+ * indistinguishable from the feature being broken. Bindings are configured per
+ * workspace in the Starry app.
  */
 const STARRY_SETTINGS_SCHEMA = z.object({
   defaultCharacterCardId: z.string().default(""),
@@ -113,21 +126,6 @@ const STARRY_SETTINGS_SCHEMA = z.object({
   baseUrl: z.string().default(""),
   apiKey: z.string().default(""),
   /**
-   * Per-session bindings, keyed by session id.
-   *
-   * Declared in the schema (rather than relying on the settings layer tolerating
-   * undeclared keys) so the shape is validated on write and survives a future
-   * tightening of that tolerance. The browser writes one entry through
-   * `settings.mutate` with `path: ["bindings", sessionId]`, which is the only
-   * host-reachable write channel available to a plugin: the RPC method table is
-   * hardcoded like the settings whitelist, so no `session.append`-style method
-   * can be contributed from here.
-   */
-  bindings: z.dict(z.object({
-    characterCardId: z.string().default(""),
-    worldbookIds: z.array(z.string()).default([]),
-  })).default({}),
-  /**
    * Last health reading, written by this adapter and read by the settings card.
    *
    * Runtime state living in a settings namespace looks odd until you see the
@@ -136,7 +134,7 @@ const STARRY_SETTINGS_SCHEMA = z.object({
    * UI. The settings scope is the only channel both ends already share, so the
    * side that can measure publishes for the side that can render.
    *
-   * Declared in the schema for the same reason `bindings` is: an undeclared key
+   * Declared in the schema rather than relying on tolerance for undeclared
    * would fail namespace validation if the settings layer ever tightens.
    */
   health: z.object({
@@ -156,33 +154,24 @@ const STARRY_SETTINGS_SCHEMA = z.object({
     message: "",
     checkedAt: 0,
   }),
-  /** @deprecated migrated into `defaultCharacterCardId`. */
+  /** @deprecated Accepted so old files validate; nothing reads it. */
   characterCardId: z.string().default(""),
-  /** @deprecated migrated into `defaultWorldbookIds`. */
+  /** @deprecated Accepted so old files validate; nothing reads it. */
   worldbookId: z.string().default(""),
 });
 /** Resolved Starry settings section, after legacy migration. */
 interface StarrySettings {
-  /** Character card a NEW session starts bound to. */
-  defaultCharacterCardId: string;
-  /** Worldbooks a NEW session starts bound to; order = entry flatten order, not a book-level priority. */
-  defaultWorldbookIds: string[];
   injectRatio: number;
   /** Manual endpoint override; empty means "use discovery". */
   baseUrl: string;
   apiKey: string;
-  /** Per-session bindings written by the browser, keyed by session id. */
-  bindings: Record<string, StarryBinding>;
 }
 
 /** The raw section as stored, which may still carry the pre-migration keys. */
 interface StoredStarrySettings {
-  defaultCharacterCardId?: string;
-  defaultWorldbookIds?: string[];
   injectRatio?: number;
   baseUrl?: string;
   apiKey?: string;
-  bindings?: Record<string, { characterCardId?: string; worldbookIds?: string[] }>;
   characterCardId?: string;
   worldbookId?: string;
 }
@@ -198,36 +187,12 @@ interface StoredStarrySettings {
  * back.
  */
 function migrateSettings(stored: StoredStarrySettings): StarrySettings {
-  const legacyCard = stored.characterCardId ?? "";
-  const legacyWorldbook = stored.worldbookId ?? "";
-  const newCard = stored.defaultCharacterCardId ?? "";
-  const newWorldbooks = stored.defaultWorldbookIds;
-
-  const bindings: Record<string, StarryBinding> = {};
-  const storedBindings = stored.bindings;
-  if (storedBindings !== undefined && storedBindings !== null) {
-    for (const [sessionId, raw] of Object.entries(storedBindings)) {
-      if (raw === undefined || raw === null) continue;
-      bindings[sessionId] = {
-        characterCardId: raw.characterCardId ?? "",
-        worldbookIds: Array.isArray(raw.worldbookIds)
-          ? raw.worldbookIds.filter((id) => typeof id === "string" && id.length > 0)
-          : [],
-      };
-    }
-  }
-
   return {
-    defaultCharacterCardId: newCard.length > 0 ? newCard : legacyCard,
-    defaultWorldbookIds: newWorldbooks !== undefined && newWorldbooks.length > 0
-      ? newWorldbooks.filter((id) => id.length > 0)
-      : legacyWorldbook.length > 0 ? [legacyWorldbook] : [],
     injectRatio: stored.injectRatio ?? DEFAULT_INJECT_RATIO,
     // Carried through untouched: no legacy equivalent to fold in, and trimming
     // is left to `resolveEndpoint` so the stored value stays what the user typed.
     baseUrl: stored.baseUrl ?? "",
     apiKey: stored.apiKey ?? "",
-    bindings,
   };
 }
 
@@ -240,9 +205,9 @@ export const Config = z.object({
   baseUrl: z.string().default(""),
   apiKey: z.string().default(""),
   timeoutMs: z.number().min(50).max(5000).default(DEFAULT_TIMEOUT_MS),
-  /** @deprecated migrated into `defaultCharacterCardId`. */
+  /** @deprecated Accepted so old files validate; nothing reads it. */
   characterCardId: z.string().default(""),
-  /** @deprecated migrated into `defaultWorldbookIds`. */
+  /** @deprecated Accepted so old files validate; nothing reads it. */
   worldbookId: z.string().default(""),
 });
 
@@ -269,9 +234,9 @@ export interface Config {
    * card and then works fine.
    */
   timeoutMs?: number;
-  /** @deprecated pre-session-binding key; folded into `defaultCharacterCardId`. */
+  /** @deprecated Accepted so old files validate; nothing reads it. */
   characterCardId?: string;
-  /** @deprecated pre-session-binding key; folded into `defaultWorldbookIds`. */
+  /** @deprecated Accepted so old files validate; nothing reads it. */
   worldbookId?: string;
 }
 
@@ -320,10 +285,11 @@ interface WorkspaceLike {
 /**
  * The slice of a host agent both seams need.
  *
- * `id` is the session id (the agent and its session share one identity), which
- * is what `settings.bindings` is keyed by; `session` is the durable log the
- * binding and the dedupe scan are read from. Taking the session straight off
- * the payload is why this adapter no longer needs the `sessions` service.
+ * `id` is the session id (the agent and its session share one identity), used
+ * to find which workspace this session belongs to. `session` is the durable
+ * log the dedupe scan reads -- read only; the binding is no longer stored
+ * there. Taking the session straight off the payload is why this adapter needs
+ * neither the `sessions` service nor a binding store of its own.
  */
 interface AgentLike {
   id: string;
@@ -724,21 +690,6 @@ export function resolveEndpoint(
 }
 
 /**
- * The binding for this agent.
- *
- * Resolution order, most specific first:
- *  1. the `bindings[agent.id]` entry the browser wrote through `settings.mutate`
- *  2. a `starry/binding` event on the session log (host-side writers)
- *  3. the configured defaults, for a session that was never bound at all
- *
- * Settings win over the log because the settings path is the one the UI can
- * actually reach (the RPC method table is hardcoded, so the browser cannot append
- * a session event), which makes it the authoritative record of user intent.
- *
- * Wrapped in try/catch for the same reason as `buildBudget`: resolving a binding
- * must never be the thing that fails a chat step (CONTRACT.md §7 fail-open).
- */
-/**
  * The workspace this agent's session belongs to, or null.
  *
  * `agent.id` IS the session id (the agent and its session share one identity),
@@ -803,20 +754,6 @@ export function workspaceFields(
   };
 }
 
-function resolveBindingForAgent(agent: AgentLike, settings: StarrySettings): StarryBinding {
-  const defaults: StarryBinding = {
-    characterCardId: settings.defaultCharacterCardId,
-    worldbookIds: settings.defaultWorldbookIds,
-  };
-  try {
-    const fromSettings = settings.bindings[String(agent.id)];
-    if (fromSettings !== undefined) return fromSettings;
-    return resolveBinding(agent.session, defaults);
-  } catch {
-    return defaults;
-  }
-}
-
 /**
  * The budget for this step, from the host's own meter (CONTRACT.md §3.5).
  *
@@ -850,9 +787,6 @@ function buildBudget(
 function isFailure(result: ResolveInjectionsResult | InjectionFailure): result is InjectionFailure {
   return (result as InjectionFailure).kind !== undefined;
 }
-
-/** Re-exported so callers can test a resolved binding without importing two modules. */
-export { isEmptyBinding };
 
 function defaultFirstEndpointPath(): string {
   // mirrors client defaultEndpointFilePaths()[0]
