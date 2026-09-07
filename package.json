@@ -2,7 +2,7 @@
   "name": "@starry/dsh-plugin",
   "version": "0.1.0",
   "type": "module",
-  "description": "Starry middleware for DeepSeek Harness: rewrite every LLM request through the local Starry service (character cards + worldbook injection)",
+  "description": "Starry middleware for DeepSeek Harness: inject character cards and worldbook entries through the host's own durable channels (system prompt + session events)",
   "main": "lib/dsh/index.js",
   "types": "lib/dsh/index.d.ts",
   "exports": {
@@ -46,7 +46,7 @@
   },
   "scripts": {
     "build": "tsc -p tsconfig.json",
-    "test": "node --test test/*.test.mjs",
+    "test": "node --test \"test/*.test.mjs\"",
     "expose-settings-card": "node scripts/expose-settings-card.mjs",
     "expose-settings-card:revert": "node scripts/expose-settings-card.mjs --revert",
     "verify-ui-patch": "node scripts/verify-ui-patch.mjs",

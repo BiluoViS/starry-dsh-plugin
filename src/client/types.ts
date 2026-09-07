@@ -1,53 +1,17 @@
 /**
- * Canonical wire types for the Starry rewrite contract (CONTRACT.md §2).
+ * Canonical wire types for the Starry injection contract (CONTRACT.md §2).
  *
- * Host-agnostic: `messages` is the normalized shape every host adapter
- * converts into and out of. Blocks are opaque to the client — the Starry
- * core may reorder messages and rearrange system text blocks, but must not
- * parse or modify tool-call / tool-result / reasoning internals.
+ * Host-agnostic: nothing here mentions DSH. A host adapter converts its own
+ * session shape into an {@link ResolveInjectionsRequest} and places the returned
+ * content into its own channels.
+ *
+ * Note what is NOT here: there is no message array, and no "rewritten messages"
+ * response. The service answers *what to inject*; it never sees or rewrites the
+ * conversation. That asymmetry is the whole design — see §3.6.
  */
-
-/** Opaque content block. The client never inspects beyond `type`/`text`. */
-export type CanonicalBlock =
-  | { type: "text"; text: string }
-  | { type: "reasoning"; text: string }
-  // opaque: id/name/arguments pass through untouched
-  | { type: "tool-call"; id: string; name: string; arguments: string }
-  // opaque: toolCallId/content/isError pass through untouched
-  | { type: "tool-result"; toolCallId: string; content: unknown; isError?: boolean };
-
-export type CanonicalRole = "system" | "user" | "assistant";
-
-/**
- * One normalized message.
- * - `id` is REQUIRED: it is the host's message identity and the plugin always
- *   supplies one (synthesizing a stable id when DSH itself has none).
- * - Synthetic ids (`starry:<sessionId|nosession>:<arrayIndex>`, produced by
- *   `ensureMessageIds` when the host gives none or an empty one) are POSITIONAL
- *   PLACEHOLDERS, not durable identities: unique within a single request, and
- *   stable across repeated requests of the same session only while positions do
- *   not move. Editing, deleting or reordering the history changes the synthetic
- *   id of the same logical message, silently and without any error. Therefore a
- *   synthetic id MUST NOT be used as a cross-request persistent identity —
- *   never as a cache key, a variable-scope key, or a ledger/persistence primary
- *   key. Only host-provided ids may back those uses; a host-provided id always
- *   wins and is never rewritten by the plugin.
- * - `id`/`source` are opaque host bookkeeping: the core must not interpret or
- *   modify them, but MUST pass them through verbatim, so the host can match a
- *   rewritten message back to its own record.
- * - Note: tool results are NOT a standalone `role:"tool"` — they are
- *   `tool-result` blocks inside a `user` message (wire-level expansion is the
- *   host adapter's job, not the contract's).
- */
-export interface CanonicalMessage {
-  id: string;
-  role: CanonicalRole;
-  content: CanonicalBlock[];
-  source?: unknown;
-}
 
 /** Budget the host hands to the core so it can stay inside the window. */
-export interface RewriteBudget {
+export interface InjectionBudget {
   /** Model context window in tokens. */
   contextWindow: number;
   /** Host's own estimate of the request before injection, in the host's own yardstick (see below). */
@@ -68,10 +32,49 @@ export interface RewriteBudget {
   messageOverhead?: number;
 }
 
-export interface RewriteRequest {
+/**
+ * Request for the injection resolve call (CONTRACT.md §2, §3.6).
+ *
+ * NO history travels. The core answers "what should be injected", and the host
+ * places that content in its own durable channels. On DSH the card text becomes
+ * a system-prompt section and each entry becomes a session event, which is what
+ * makes the injection satisfy the host's model-visible ⟺ logged invariant.
+ */
+export interface ResolveInjectionsRequest {
+  /** Character card to render. Empty/absent = no card in the response. */
+  /**
+   * Absolute directory this step is running in.
+   *
+   * The preferred form: the planner owns binding resolution, so the host says
+   * only where it is and never decides which card applies. Mutually exclusive
+   * with `characterCardId` / `worldbookIds` -- the service REJECTS a request
+   * carrying both rather than picking one, because a precedence rule would be
+   * a second binding authority and the symptom of two authorities disagreeing
+   * is the model answering as the wrong character.
+   *
+   * Send the path as the host knows it. Normalization and longest-segment
+   * matching happen in the planner; a host pre-folding case would lose real
+   * matches on POSIX, where case is significant.
+   */
+  workspacePath?: string;
+  /**
+   * Host-native workspace id, when the host has one. Diagnostics and
+   * recognising a moved workspace only -- never the lookup key. Requires
+   * `workspacePath`; sent alone the service rejects it.
+   */
+  workspaceId?: string;
+  /**
+   * Model for this step, when known. Does NOT replace `budget`: a budget
+   * needs `currentEstimate`, which only the host can measure.
+   */
+  model?: string;
+  /**
+   * @deprecated Prefer `workspacePath`. Naming resources directly makes the
+   * caller the binding authority, which is what 9.1 moved into the planner.
+   */
   characterCardId?: string;
   /**
-   * Worldbooks to inject (CONTRACT.md §2).
+   * Worldbooks to draw entries from.
    *
    * Array order is NOT a book-level priority: it does not decide which book
    * survives, and it does not carve the budget up between books.
@@ -81,29 +84,78 @@ export interface RewriteRequest {
    * admission comparator (§3.5), so array order takes effect purely as a
    * tie-break between entries that share the same `insertion_order`.
    *
-   * Hard requirement on the endpoint shell: flatten STRICTLY in array order.
-   * Loading entries by iterating a map/set leaves `sourceOrder` unstable, so the
-   * same input can produce different injection orders — and fail-open (§7)
-   * silently hides the drift instead of surfacing an error.
+   * Hard requirement on the service: flatten STRICTLY in array order. Loading
+   * entries by iterating a map/set leaves `sourceOrder` unstable, so the same
+   * input can produce different injection orders — and fail-open (§7) silently
+   * hides the drift instead of surfacing an error.
    *
    * Empty array / absent = no worldbook injection.
    */
   worldbookIds?: string[];
-  messages: CanonicalMessage[];
-  budget?: RewriteBudget;
+  /**
+   * The NEW user text of this step — the only thing keyword matching looks at
+   * by default.
+   *
+   * Absent/empty means "no fresh text", so only constant entries can apply.
+   * This replaces the full message array: positions inside the history belong
+   * to the host's own log, so the core never needs to see the conversation.
+   */
+  probe?: string;
+  /**
+   * Entries already injected, as `"<book>:<uid>"` — excluded from the response.
+   *
+   * `uid` is the entry's IDENTITY; `key` is merely the keyword that matched
+   * this time, so the same entry hit through a different keyword would produce
+   * a different token and be injected twice. Constant entries are excluded
+   * too: once an entry is in the durable log, re-injecting it is duplication,
+   * not persistence (CONTRACT.md §3.6).
+   */
+  alreadyInjected?: string[];
+  budget?: InjectionBudget;
 }
 
-export interface RewriteResult {
-  /** Rewritten messages; all system entries belong to the system section group. */
-  messages: CanonicalMessage[];
-  /** True when injection actually happened this call. */
-  injected?: boolean;
-  /** True when injection was trimmed to fit the budget. */
-  trimmed?: boolean;
+/** One worldbook entry the core selected for injection. */
+export interface ResolvedEntry {
+  /** Book the entry came from (`card:embedded` for card-attached entries). */
+  book: string;
+  /**
+   * The entry's identity within its book; half of the dedupe token.
+   *
+   * Always a string, never a number. SillyTavern writes small integers, but
+   * hand-authored books use slugs like `"intro-a"`, so the identity is free-form
+   * text and must be compared as text — parsing it as a number would collapse
+   * distinct entries.
+   */
+  uid: string;
+  /** Model-facing entry text, ready to use verbatim. */
+  content: string;
+  /** The entry's `insertion_order`, ascending (CONTRACT.md §3.5). */
+  insertionOrder: number;
+  /**
+   * The keyword that matched, or absent for a constant entry.
+   *
+   * Presentation only — never an identity. Dedupe keys off `uid` because the
+   * same entry can match through different keywords on different turns.
+   */
+  key?: string;
+}
+
+/** The rendered character card. `systemText` is finished text, not a template to assemble. */
+export interface ResolvedCard {
+  name: string;
+  systemText: string;
+}
+
+/** Response of the resolve call: what to inject, in injection order. */
+export interface ResolveInjectionsResult {
+  /** The card to place in the host's system prompt, or null when none applies. */
+  card: ResolvedCard | null;
+  /** Entries to append, already ordered; may be empty. */
+  entries: ResolvedEntry[];
 }
 
 /** Outcome classification the host adapter uses to decide fail-open behavior. */
-export type RewriteFailureKind =
+export type InjectionFailureKind =
   /** Network error, timeout, or 5xx — silent fail-open. */
   | "unavailable"
   /** 400 schema/version mismatch — fail-open + warn. */
@@ -113,8 +165,58 @@ export type RewriteFailureKind =
   /** 404 unknown card/worldbook — fail-open + warn. */
   | "not-found";
 
-export interface RewriteFailure {
-  kind: RewriteFailureKind;
+export interface InjectionFailure {
+  kind: InjectionFailureKind;
   status?: number;
   message: string;
+}
+
+/**
+ * What the health probe learned about the local service (CONTRACT.md §3.7).
+ *
+ * Four states, because four different things go wrong and each needs different
+ * advice from the user:
+ *
+ *   * `offline`      — nothing answered. Starry is not running.
+ *   * `not-signed-in`— answered, but no account is bound. Log in.
+ *   * `unauthorized` — answered 401. The key no longer matches; re-authorize.
+ *   * `ready`        — serving, as `account`.
+ *
+ * The middle state is only reachable because the service outlives the session.
+ * Were it session-scoped, signing out would look exactly like never launching
+ * the app, and the only advice we could ever give would be "is Starry running?".
+ */
+export type InjectionHealthState =
+  | "ready"
+  | "not-signed-in"
+  | "unauthorized"
+  | "offline";
+
+export interface InjectionHealthAccount {
+  /** Shown so the user can confirm *which* account is connected. */
+  displayName: string;
+  /**
+   * Opaque per-account handle.
+   *
+   * Compared, never parsed: a change means "different account, drop caches".
+   */
+  accountRef: string;
+}
+
+export interface InjectionHealthAssets {
+  characterCards: number;
+  worldbooks: number;
+}
+
+/** A health reading, ready to render. */
+export interface InjectionHealth {
+  state: InjectionHealthState;
+  /** Present only when `state === "ready"`. */
+  account?: InjectionHealthAccount;
+  /** Present only when `state === "ready"`. */
+  assets?: InjectionHealthAssets;
+  /** Diagnostic detail for the non-ready states; never shown as primary copy. */
+  message?: string;
+  /** When the reading was taken, epoch ms. */
+  checkedAt: number;
 }

@@ -1,19 +1,27 @@
 /**
  * @starry/dsh-plugin — DeepSeek Harness adapter.
  *
- * Hangs a listener on DSH's official `llm/stream` waterfall (the one seam
- * every LLM call passes through — agent loop, subagents, no bypass), sends
- * the request to the local Starry service for full-prompt injection and
- * reordering, and restores the rewritten result. Never breaks the request:
- * any failure falls back to the original options (CONTRACT.md §7).
+ * Injects character cards and worldbook entries through DSH's OWN durable
+ * channels, so injected content reaches the model the same way the host's own
+ * context providers do:
  *
- * Seam rules (verified against dsh-llm):
- * - The agent loop consumes `for await (const chunk of stream)` — the
- *   listener MUST return an async generator synchronously, never an async
- *   function (a Promise would break iteration).
- * - `options` is deep-frozen — restore builds a NEW object, never mutates.
- * - Adapter selection happens before the waterfall, so provider/model routing
- *   is untouched; only content is rewritten.
+ * - character card → a `system-prompt/assemble` section, which the loop renders
+ *   into the system prompt and snapshots as `request/header`;
+ * - worldbook entries → messages returned from the `agent/pre-step` waterfall,
+ *   which the loop appends as `user/message` session events before deriving the
+ *   request from the log.
+ *
+ * WHY NOT `llm/stream` (the previous design): rewriting the request there cannot
+ * work on DSH. Cordis' waterfall `next()` discards its arguments, the llm
+ * service's terminal callback closes over the ORIGINAL options, and the
+ * agent-loop invariant requires `options.messages` to equal
+ * `session.deriveMessages()` byte for byte — the host's core rule is
+ * model-visible ⟺ logged. The full argument is in
+ * `docs/session-native-injection.md` §1. Do not reintroduce that seam.
+ *
+ * Failure policy is unchanged (CONTRACT.md §7): timeout / 4xx / 5xx /
+ * network error / a thrown listener → inject nothing and let the step proceed.
+ * The middleware must never break the user's conversation.
  */
 import { dirname, join } from "node:path";
 import z from "@deepseek-ai/schemastery";
@@ -21,38 +29,49 @@ import type { Context } from "@deepseek-ai/cordis";
 import { installSettingsSection, settingsNamespace } from "@deepseek-ai/dsh-settings";
 import {
   DEFAULT_INJECT_RATIO,
+  DEFAULT_TIMEOUT_MS,
   EndpointDiscovery,
-  callRewrite,
+  checkHealth,
   pluginFingerprint,
-  splitSystemMessages,
+  resolveInjections,
   writePendingAuth,
 } from "../client/index.js";
 import type {
-  CanonicalMessage,
-  RewriteFailure,
-  RewriteResult,
-  RewriteBudget,
+  InjectionBudget,
+  InjectionFailure,
+  InjectionHealth,
+  ResolveInjectionsResult,
+  ResolvedCard,
 } from "../client/index.js";
 import {
   isEmptyBinding,
   resolveBinding,
 } from "./session-binding.js";
 import type { BindableSession, StarryBinding } from "./session-binding.js";
+import {
+  entryToUserMessage,
+  flattenText,
+  insertionIndex,
+  sanitizeCardText,
+  scanInjectedKeys,
+} from "./inject.js";
 
 export const name = "starry";
 /**
- * Only the service whose seam this middleware hangs on.
+ * No declared service dependencies.
  *
- * `settings` is deliberately absent: `installSettingsSection` opens its own
- * `ctx.inject(["settings"], ...)` sub-scope, so the namespace is registered
- * without this fiber having to depend on the service.
+ * Both seams are plain event listeners, so nothing has to exist for `apply` to
+ * register them. This is deliberate rather than incidental: cordis leaves a
+ * fiber PENDING FOREVER while a declared service never arrives, and this
+ * deployment exposes neither `tokenMeter` nor `sessions`. A declaration we do
+ * not strictly need is one more way for the plugin to silently never load.
  *
- * `tokenMeter` / `sessions` are absent for a harder reason — this deployment
- * exposes neither, and cordis leaves a fiber PENDING forever while a declared
- * service never arrives, which would stop `apply` from ever running. Budget
- * measurement reads both defensively and degrades when they are missing.
+ * `settings` is absent for the same reason it always was:
+ * `installSettingsSection` opens its own `ctx.inject(["settings"], ...)`
+ * sub-scope. Budget measurement reads its inputs defensively and degrades when
+ * they are missing.
  */
-export const inject = ["llm"];
+export const inject: string[] = [];
 
 /** Settings namespace carrying the Starry middleware configuration. */
 const STARRY_SETTINGS_NAMESPACE = settingsNamespace("starry");
@@ -108,6 +127,35 @@ const STARRY_SETTINGS_SCHEMA = z.object({
     characterCardId: z.string().default(""),
     worldbookIds: z.array(z.string()).default([]),
   })).default({}),
+  /**
+   * Last health reading, written by this adapter and read by the settings card.
+   *
+   * Runtime state living in a settings namespace looks odd until you see the
+   * constraint: the browser bundle has no `fetch` to 127.0.0.1 (it is a web
+   * platform module, and the service is loopback-only), while this side has no
+   * UI. The settings scope is the only channel both ends already share, so the
+   * side that can measure publishes for the side that can render.
+   *
+   * Declared in the schema for the same reason `bindings` is: an undeclared key
+   * would fail namespace validation if the settings layer ever tightens.
+   */
+  health: z.object({
+    state: z.string().default("offline"),
+    displayName: z.string().default(""),
+    accountRef: z.string().default(""),
+    characterCards: z.number().default(0),
+    worldbooks: z.number().default(0),
+    message: z.string().default(""),
+    checkedAt: z.number().default(0),
+  }).default({
+    state: "offline",
+    displayName: "",
+    accountRef: "",
+    characterCards: 0,
+    worldbooks: 0,
+    message: "",
+    checkedAt: 0,
+  }),
   /** @deprecated migrated into `defaultCharacterCardId`. */
   characterCardId: z.string().default(""),
   /** @deprecated migrated into `defaultWorldbookIds`. */
@@ -191,7 +239,7 @@ export const Config = z.object({
   endpointFile: z.string().default(""),
   baseUrl: z.string().default(""),
   apiKey: z.string().default(""),
-  timeoutMs: z.number().min(50).max(5000).default(300),
+  timeoutMs: z.number().min(50).max(5000).default(DEFAULT_TIMEOUT_MS),
   /** @deprecated migrated into `defaultCharacterCardId`. */
   characterCardId: z.string().default(""),
   /** @deprecated migrated into `defaultWorldbookIds`. */
@@ -211,28 +259,20 @@ export interface Config {
   baseUrl?: string;
   /** Manual key fallback (only with baseUrl). */
   apiKey?: string;
-  /** Rewrite call timeout. Default 300ms. */
+  /**
+   * Resolve call timeout, in ms. Default 2000.
+   *
+   * Sized for the cold start, not the steady state: the first request after the
+   * service starts measured 379ms (JIT, asset reads, JSON parse) against 1.9-2.6ms
+   * for every one after it. Lowering this mainly buys silent fail-open on the
+   * first turn of a session, which presents as a character that forgets its own
+   * card and then works fine.
+   */
   timeoutMs?: number;
   /** @deprecated pre-session-binding key; folded into `defaultCharacterCardId`. */
   characterCardId?: string;
   /** @deprecated pre-session-binding key; folded into `defaultWorldbookIds`. */
   worldbookId?: string;
-}
-
-/** The llm/stream request envelope as observed by the waterfall. */
-interface LlmStreamOptions {
-  provider?: string;
-  model?: string;
-  system?: string;
-  messages?: unknown[];
-  tools?: unknown;
-  sessionId?: string;
-  signal?: AbortSignal;
-  [key: string]: unknown;
-}
-
-interface SessionLike {
-  requestContext(): { provider?: string; model?: string; contextWindow?: number } | undefined;
 }
 
 /** A token meter able to price a session like DSH's `ctx.tokenMeter`. */
@@ -245,13 +285,65 @@ interface AdapterCtx {
   on: (event: string, listener: (...args: any[]) => unknown) => unknown;
   logger: { warn: (msg: string) => void; info: (msg: string) => void };
   tokenMeter?: TokenMeterLike;
-  sessions?: { get(id: string): SessionLike | undefined };
+  /**
+   * Used only to publish the health reading.
+   *
+   * Optional because the whole settings service is: `installSettingsSection`
+   * already tolerates its absence and falls back to the composition entry, so a
+   * deployment without settings keeps injecting — it just has no status bar to
+   * render into.
+   */
+  settings?: {
+    update: (ns: unknown, patch: object) => Promise<void>;
+  };
+  /**
+   * Read face of the host's workspaces service, used to turn a session id into
+   * the directory the planner resolves bindings against.
+   *
+   * Optional for the same reason as `tokenMeter`: a deployment that does not
+   * publish it still injects, it just cannot report where it is -- and the
+   * planner's default profile covers that case. Absent is NOT an error.
+   */
+  workspaces?: {
+    list?: { get?: () => { items?: readonly WorkspaceLike[] } | undefined };
+  };
 }
 
-/** `next` from the llm/stream waterfall: an async iterable of chunks. */
-type WaterfallNext = (nextOptions: LlmStreamOptions) => AsyncIterable<unknown>;
+/** The slice of a host Workspace this adapter reads. */
+interface WorkspaceLike {
+  workspaceId?: string;
+  /** Canonical directory path, per the host's own realpath canon. */
+  path?: string;
+  sessionIds?: readonly string[];
+}
+
+/**
+ * The slice of a host agent both seams need.
+ *
+ * `id` is the session id (the agent and its session share one identity), which
+ * is what `settings.bindings` is keyed by; `session` is the durable log the
+ * binding and the dedupe scan are read from. Taking the session straight off
+ * the payload is why this adapter no longer needs the `sessions` service.
+ */
+interface AgentLike {
+  id: string;
+  session: BindableSession & {
+    requestContext?: () => { contextWindow?: number } | undefined;
+  };
+}
 
 const PENDING_WRITE_INTERVAL_MS = 60_000;
+
+/**
+ * How often the health reading is refreshed.
+ *
+ * The status bar is a diagnostic, not a monitor: a minute-stale reading costs
+ * the user nothing, while a tight loop would put steady traffic on the service
+ * for a panel nobody is looking at most of the time. What actually needs to be
+ * prompt — noticing that Starry went away mid-session — is covered by the
+ * re-probe on resolve failure, which fires exactly when it matters.
+ */
+const HEALTH_INTERVAL_MS = 60_000;
 
 export function apply(ctx: Context, config: Config) {
   const adapter = ctx as unknown as AdapterCtx;
@@ -293,25 +385,273 @@ export function apply(ctx: Context, config: Config) {
       });
       adapter.logger.info(`starry: wrote ${pendingPath}; authorize in the Starry app to enable injection`);
     } catch (error) {
-      adapter.logger.warn(`starry: could not write pending-auth: ${error instanceof Error ? error.message : String(error)}`);
+      adapter.logger.warn(`starry: could not write pending-auth: ${message(error)}`);
+    }
+  };
+
+  /**
+   * Publish the current health reading for the settings card to render.
+   *
+   * The browser bundle cannot make this measurement itself: it is a web-platform
+   * module with no route to a loopback port, so the side that can reach the
+   * service publishes for the side that can draw. Failures here are swallowed —
+   * a status bar that cannot update must never disturb injection, which is the
+   * only thing the user actually depends on.
+   */
+  let lastHealthKey = "";
+  const publishHealth = async (health: InjectionHealth): Promise<void> => {
+    const settings = adapter.settings;
+    if (settings === undefined) return;
+    // Skip no-op writes: each one commits the document and wakes every watcher,
+    // and the steady state is the same reading once a minute forever.
+    const key = [
+      health.state,
+      health.account?.displayName ?? "",
+      health.account?.accountRef ?? "",
+      health.assets?.characterCards ?? -1,
+      health.assets?.worldbooks ?? -1,
+      health.message ?? "",
+    ].join("\u0000");
+    if (key === lastHealthKey) return;
+    lastHealthKey = key;
+    try {
+      await settings.update(STARRY_SETTINGS_NAMESPACE, {
+        health: {
+          state: health.state,
+          displayName: health.account?.displayName ?? "",
+          accountRef: health.account?.accountRef ?? "",
+          characterCards: health.assets?.characterCards ?? 0,
+          worldbooks: health.assets?.worldbooks ?? 0,
+          message: health.message ?? "",
+          checkedAt: health.checkedAt,
+        },
+      });
+    } catch (error) {
+      adapter.logger.warn(`starry: could not publish health: ${message(error)}`);
+    }
+  };
+
+  const probeHealth = async (): Promise<void> => {
+    const endpoint = resolveEndpoint(source(), config, discovery, adapter);
+    if (endpoint === null) {
+      // No discovery file and no override: Starry has never published itself
+      // here, which reads to the user exactly like "not running".
+      await publishHealth({
+        state: "offline",
+        message: "no endpoint published",
+        checkedAt: Date.now(),
+      });
+      return;
+    }
+    const health = await checkHealth({
+      baseUrl: endpoint.baseUrl,
+      apiKey: endpoint.apiKey,
+    });
+    await publishHealth(health);
+  };
+
+  /** The call options for this moment, or null when Starry is not reachable (fail-open). */
+  const endpointOrFailOpen = (): { baseUrl: string; apiKey: string; timeoutMs?: number } | null => {
+    const endpoint = resolveEndpoint(source(), config, discovery, adapter);
+    if (endpoint === null) {
+      maybeWritePendingAuth();
+      return null;
+    }
+    return {
+      baseUrl: endpoint.baseUrl,
+      apiKey: endpoint.apiKey,
+      ...config.timeoutMs === undefined ? {} : { timeoutMs: config.timeoutMs },
+    };
+  };
+
+  /**
+   * Report one classified failure, or null when the outcome was a usable plan.
+   *
+   * Centralised so both seams log a failure the same way and neither can
+   * accidentally treat an `InjectionFailure` as a plan (their shapes differ only
+   * by which fields are present).
+   */
+  const planOrNull = (
+    result: ResolveInjectionsResult | InjectionFailure | null,
+    seam: string,
+  ): ResolveInjectionsResult | null => {
+    if (result === null) return null;
+    if (isFailure(result)) {
+      const hint = result.kind === "unauthorized" ? " (key revoked? re-authorize in the Starry app)" : "";
+      adapter.logger.warn(
+        `starry: resolve ${result.kind}${result.status === undefined ? "" : ` (${result.status})`}: `
+        + `${result.message}${hint}; ${seam} proceeds without injection`,
+      );
+      // Re-probe now rather than waiting out the interval: this is the moment
+      // the user is about to notice something is wrong, and a status bar still
+      // showing "connected" from 50 seconds ago would contradict what they see.
+      void probeHealth();
+      return null;
+    }
+    return result;
+  };
+
+  /**
+   * Card text cache, keyed by WORKSPACE, not by card id.
+   *
+   * The host no longer knows which card applies -- the planner resolves that
+   * from the workspace (task 9.1) -- so the workspace is the only key the host
+   * has before the call. Keying by card id would require knowing the answer
+   * first.
+   *
+   * The key must be the workspace and not, say, a single shared slot: two
+   * workspaces normally resolve to different cards, and one cache entry for
+   * both would serve one project's character inside another's session -- the
+   * exact failure that looks like success.
+   *
+   * `system-prompt/assemble` runs on EVERY step, so an uncached card would mean
+   * an HTTP round trip per step inside a synchronous waterfall. Cards are
+   * treated as immutable for v1 (decision D3 in the design note): entries never
+   * expire, and the in-flight promise is shared so N concurrent agents in the
+   * same workspace make one request, not N.
+   *
+   * A failed fetch is NOT cached: caching `null` would make one unlucky moment
+   * (Starry still starting up) disable the card for the rest of the process.
+   */
+  const cardCache = new Map<string, ResolvedCard>();
+  const cardInFlight = new Map<string, Promise<ResolvedCard | null>>();
+
+  const fetchCardForWorkspace = async (
+    agent: AgentLike,
+  ): Promise<ResolvedCard | null> => {
+    const fields = workspaceFields(adapter, agent);
+    const key = cardCacheKey(fields);
+    const cached = cardCache.get(key);
+    if (cached !== undefined) return cached;
+    const inFlight = cardInFlight.get(key);
+    if (inFlight !== undefined) return await inFlight;
+
+    const request = (async (): Promise<ResolvedCard | null> => {
+      const options = endpointOrFailOpen();
+      if (options === null) return null;
+      // No probe and no worldbooks: this call's sole purpose is the card text,
+      // so the service does no entry selection for it.
+      const plan = planOrNull(
+        await resolveInjections(fields, options),
+        "system prompt",
+      );
+      const card = plan?.card ?? null;
+      if (card !== null) cardCache.set(key, card);
+      return card;
+    })();
+    cardInFlight.set(key, request);
+    try {
+      return await request;
+    } finally {
+      cardInFlight.delete(key);
     }
   };
 
   const on = ctx.on as (event: string, listener: (...args: any[]) => unknown) => unknown;
-  on("llm/stream", (options: LlmStreamOptions, next: WaterfallNext) => {
-    return (async function* () {
-      let rewritten: LlmStreamOptions;
-      try {
-        rewritten = await rewriteOnce(options, source, config, adapter, discovery, maybeWritePendingAuth);
-      } catch (error) {
-        // defensive last resort: never break the request
-        adapter.logger.warn(`starry: rewrite threw: ${error instanceof Error ? error.message : String(error)}; passing through`);
-        yield* next(options);
-        return;
+
+  // ---- character card → system prompt ------------------------------------
+  //
+  // A section rather than a message: the card is persona, and the loop already
+  // snapshots a changed system prompt as `request/header` (reason: 'change'),
+  // so switching cards mid-session is recorded without any work here.
+  on("system-prompt/assemble", async (assembly: any, context: any, next: any) => {
+    const result = await next();
+    try {
+      const agent = context?.agent as AgentLike | undefined;
+      // No agent means a diagnostic assembly, not a model request: injecting a
+      // persona into it would misreport what an agent would actually send.
+      if (agent === undefined || result === undefined || result === null) return result;
+      if (!Array.isArray(result.sections)) return result;
+      // No binding decision here: the planner owns it (task 9.1). The host
+      // cannot short-circuit on "no card bound" any more because it does not
+      // know -- it says where it is and reads the answer. A workspace with
+      // nothing bound comes back as card === null, which is the fail-open
+      // branch that already existed for a card that would not load.
+      const card = await fetchCardForWorkspace(agent);
+      if (card === null) return result; // fail-open: no card section this step
+      // MUST sanitise: section text goes through strict `{{variable}}`
+      // interpolation, and a card's `{{char}}` would throw and take the whole
+      // agent's prompt down. See `sanitizeCardText`.
+      const { text, warnings } = sanitizeCardText(card.systemText, card.name);
+      for (const warning of warnings) {
+        adapter.logger.warn(`starry: card "${card.name}": ${warning}`);
       }
-      yield* next(rewritten);
-    })();
+      if (text.trim().length === 0) return result;
+      result.sections.push({ name: "starry:character-card", text });
+      return result;
+    } catch (error) {
+      adapter.logger.warn(`starry: card section threw: ${message(error)}; system prompt unchanged`);
+      return result;
+    }
   });
+
+  // ---- worldbook entries → session events --------------------------------
+  //
+  // Returning them from the pre-step waterfall makes the loop append each one
+  // as a `user/message` with `surfaceOp: 'append'`, so the entries are part of
+  // the log the request is derived from — the sanctioned injection path.
+  on("agent/pre-step", async (payload: any, next: any) => {
+    const decision = await next();
+    try {
+      if (decision?.kind !== "enter" || !Array.isArray(decision.messages)) return decision;
+      const agent = payload?.agent as AgentLike | undefined;
+      if (agent === undefined) return decision;
+      const claimed: unknown[] = Array.isArray(payload?.messages) ? payload.messages : [];
+      // Every step reaches this seam, including tool continuations, whose
+      // claimed batch is empty. Nothing new was said there, and constant
+      // entries are already in the history, so there is nothing to inject.
+      if (claimed.length === 0) return decision;
+
+      // Same as the card seam: no host-side binding decision. Skipping the
+      // call when the host believes nothing is bound would mean a binding
+      // configured in the app never takes effect until the host is restarted.
+
+      const probe = claimed.map(flattenText).join("\n").trim();
+      if (probe.length === 0) return decision;
+
+      const options = endpointOrFailOpen();
+      if (options === null) return decision;
+
+      const budget = buildBudget(adapter, agent, source().injectRatio);
+      const plan = planOrNull(
+        await resolveInjections({
+          ...workspaceFields(adapter, agent),
+          probe,
+          alreadyInjected: [...scanInjectedKeys(agent.session)],
+          ...budget === undefined ? {} : { budget },
+        }, options),
+        "step",
+      );
+      if (plan === null || plan.entries.length === 0) return decision;
+
+      const at = insertionIndex(decision.messages, claimed);
+      const injected = plan.entries.map(entryToUserMessage);
+      const messages = [
+        ...decision.messages.slice(0, at),
+        ...injected,
+        ...decision.messages.slice(at),
+      ];
+      return { kind: "enter", messages };
+    } catch (error) {
+      adapter.logger.warn(`starry: worldbook injection threw: ${message(error)}; step proceeds unchanged`);
+      return decision;
+    }
+  });
+
+  // Health probing: one reading at startup, then on a slow timer. Registered as
+  // a cordis effect so the fiber's teardown clears the interval — the same
+  // reason `apply` must not return a disposer of its own (see below).
+  //
+  // `unref` keeps a background diagnostic from holding the process open at exit.
+  void probeHealth();
+  const healthTimer = setInterval(() => void probeHealth(), HEALTH_INTERVAL_MS);
+  healthTimer.unref?.();
+  const effect = (ctx as unknown as {
+    effect?: (fn: () => () => void) => unknown;
+  }).effect;
+  if (typeof effect === "function") {
+    effect.call(ctx, () => () => clearInterval(healthTimer));
+  }
 
   // NO RETURN VALUE. Cordis treats whatever `apply` returns as the plugin's
   // disposer and runs the fiber's teardown path against it, which retracts
@@ -322,6 +662,11 @@ export function apply(ctx: Context, config: Config) {
   // scope reports the namespace as `unavailable` forever. Listeners and
   // effects are already disposed with the fiber, so there is nothing to
   // return.
+}
+
+/** Flatten any thrown value to a log line. */
+function message(error: unknown): string {
+  return error instanceof Error ? error.message : String(error);
 }
 
 /**
@@ -344,8 +689,7 @@ let warnedPartialOverride = "";
  * A half-filled override (one field of the pair) is not applied: see the schema
  * comment on `baseUrl`/`apiKey`. It is logged rather than passed through,
  * because fail-open would otherwise turn the 401 into a silent no-injection.
- */
-/**
+ *
  * Exported for tests: the precedence between settings, cordis config and the
  * discovery file is a behavioural contract, and the half-pair rule is the kind
  * of thing a later refactor would "simplify" into passing a keyless request
@@ -379,119 +723,11 @@ export function resolveEndpoint(
   return discovery.discover();
 }
 
-/** A message as DSH hands it over: everything except a guaranteed `id`. */
-type MessageWithOptionalId = Omit<CanonicalMessage, "id"> & { id?: string };
-
 /**
- * Guarantee an `id` on every canonical message (CONTRACT.md §2).
- *
- * `id` is required on the wire, but DSH does not supply one for every message:
- * the system message we synthesize from `options.system` has none, and entries
- * in `options.messages` reach us through an unchecked cast, so an id may be
- * absent or empty. The plugin closes that gap instead of pushing the
- * optionality back into the contract.
- *
- * Synthetic ids are `starry:<session>:<index>` — `<session>` is the DSH session
- * id (`nosession` when the waterfall gives us none) and `<index>` is the
- * message's position in the normalized array. The rule is pure and positional,
- * so ids are unique inside one request and stable for the same message across
- * repeated requests of the same session. A host-provided id always wins and is
- * never rewritten, keeping DSH's own identities intact.
- *
- * Stability boundary — a synthetic id is a POSITIONAL PLACEHOLDER, not a
- * durable identity. It only guarantees uniqueness within a single request (and
- * stability across repeated requests while positions do not move). As soon as
- * the history is edited, deleted from, or reordered, the same logical message
- * gets a different synthetic id, and nothing raises an error. So neither side
- * may use it as a cross-request persistent identity — not as a cache key, not
- * as a variable-scope key, not as a ledger/persistence primary key. Only
- * host-provided ids may back those uses.
- */
-function ensureMessageIds(
-  messages: MessageWithOptionalId[],
-  sessionId: string | undefined,
-): CanonicalMessage[] {
-  const session = sessionId !== undefined && sessionId.length > 0 ? sessionId : "nosession";
-  return messages.map((message, index) => {
-    const existing = typeof message.id === "string" ? message.id : "";
-    if (existing.length > 0) return { ...message, id: existing };
-    return { ...message, id: `starry:${session}:${index}` };
-  });
-}
-
-async function rewriteOnce(
-  options: LlmStreamOptions,
-  settings: () => StarrySettings,
-  config: Config,
-  ctx: AdapterCtx,
-  discovery: EndpointDiscovery,
-  maybeWritePendingAuth: () => void,
-): Promise<LlmStreamOptions> {
-  const resolved = settings();
-
-  // 1. Endpoint: settings override, then cordis config, then discovery.
-  const endpoint = resolveEndpoint(resolved, config, discovery, ctx);
-  if (endpoint === null) {
-    maybeWritePendingAuth();
-    return options; // fail-open: Starry not running/installed
-  }
-
-  // 2. Normalize: options.system becomes the leading system message.
-  //    Every entry gets an `id` (required by §2) — see `ensureMessageIds`.
-  const normalized: MessageWithOptionalId[] = [];
-  if (options.system !== undefined && options.system.length > 0) {
-    normalized.push({ role: "system", content: [{ type: "text", text: options.system }] });
-  }
-  if (options.messages !== undefined) {
-    normalized.push(...(options.messages as MessageWithOptionalId[]));
-  }
-  const messages: CanonicalMessage[] = ensureMessageIds(normalized, options.sessionId);
-
-  // 3. Budget from the host's own meter (CONTRACT.md §3.5). Missing session
-  //    or meter → omit budget; the core then trims leniently.
-  const budget: RewriteBudget | undefined = buildBudget(ctx, options, resolved.injectRatio);
-
-  // 3.5 Which card/worldbooks apply: the session's own binding, falling back to
-  //     the configured defaults only for a session that was never bound (see
-  //     `resolveBinding` — a deliberately cleared binding stays cleared).
-  const binding = resolveSessionBinding(ctx, options, resolved);
-
-  // Nothing bound and no defaults → identity rewrite. Skipping the round trip
-  // keeps the seam free for the majority of requests that use no card at all.
-  if (isEmptyBinding(binding)) return options;
-
-  // 4. The rewrite call.
-  const result = await callRewrite(
-    {
-      characterCardId: binding.characterCardId,
-      worldbookIds: binding.worldbookIds,
-      messages,
-      ...(budget !== undefined ? { budget } : {}),
-    },
-    { baseUrl: endpoint.baseUrl, apiKey: endpoint.apiKey, timeoutMs: config.timeoutMs },
-  );
-
-  if (result === null) return options; // not configured — cannot happen here, but fail open
-  if (isFailure(result)) {
-    const hint = result.kind === "unauthorized" ? " (key revoked? re-authorize in the Starry app)" : "";
-    ctx.logger.warn(`starry: rewrite ${result.kind}${result.status !== undefined ? ` (${result.status})` : ""}: ${result.message}${hint}; passing through`);
-    return options;
-  }
-
-  // 5. Restore: system section group → options.system, rest → options.messages.
-  const { system, messages: rest } = splitSystemMessages(result.messages);
-  return {
-    ...options,
-    ...(system.length > 0 ? { system } : {}),
-    messages: rest,
-  };
-}
-
-/**
- * The binding for this request.
+ * The binding for this agent.
  *
  * Resolution order, most specific first:
- *  1. the `bindings[sessionId]` entry the browser wrote through `settings.mutate`
+ *  1. the `bindings[agent.id]` entry the browser wrote through `settings.mutate`
  *  2. a `starry/binding` event on the session log (host-side writers)
  *  3. the configured defaults, for a session that was never bound at all
  *
@@ -499,59 +735,124 @@ async function rewriteOnce(
  * actually reach (the RPC method table is hardcoded, so the browser cannot append
  * a session event), which makes it the authoritative record of user intent.
  *
- * Wrapped in try/catch and tolerant of a missing `sessions` service for the same
- * reason as `buildBudget`: the binding lookup must never be the thing that fails
- * a chat request (CONTRACT.md §7 fail-open).
+ * Wrapped in try/catch for the same reason as `buildBudget`: resolving a binding
+ * must never be the thing that fails a chat step (CONTRACT.md §7 fail-open).
  */
-function resolveSessionBinding(
+/**
+ * The workspace this agent's session belongs to, or null.
+ *
+ * `agent.id` IS the session id (the agent and its session share one identity),
+ * so membership is read off each workspace's `sessionIds`.
+ *
+ * Returns null rather than throwing on every missing piece -- no service, no
+ * snapshot, no match. A session that belongs to no workspace is ordinary (an
+ * ungrouped chat), and the planner answers such a request from the default
+ * profile. Treating it as an error would fail steps that work today.
+ */
+/**
+ * Cache key for a workspace request.
+ *
+ * Distinct workspaces MUST produce distinct keys. The card cache is keyed by
+ * workspace because the host no longer knows which card applies, so a shared
+ * key would serve one project's character inside another project's session --
+ * a failure with no error attached to it.
+ *
+ * Sessions with no workspace share one key: they all resolve through the
+ * planner's default profile, so they genuinely are the same question.
+ */
+export function cardCacheKey(fields: { workspacePath?: string }): string {
+  return fields.workspacePath ?? "<no-workspace>";
+}
+
+export function workspaceForAgent(ctx: AdapterCtx, agent: AgentLike): WorkspaceLike | null {
+  try {
+    const items = ctx.workspaces?.list?.get?.()?.items;
+    if (!Array.isArray(items)) return null;
+    const sessionId = String(agent.id);
+    for (const workspace of items) {
+      const ids = workspace?.sessionIds;
+      if (!Array.isArray(ids)) continue;
+      if (ids.some((id) => String(id) === sessionId)) return workspace;
+    }
+    return null;
+  } catch {
+    // Resolving where we are must never be the thing that fails a chat step
+    // (CONTRACT.md 7, fail-open), same rule as buildBudget.
+    return null;
+  }
+}
+
+/**
+ * The workspace fields for a resolve request.
+ *
+ * Omits `workspaceId` when there is no path: the service rejects an id on its
+ * own, because the id is not the lookup key and accepting it would resolve
+ * nothing while looking like a configured binding.
+ */
+export function workspaceFields(
   ctx: AdapterCtx,
-  options: LlmStreamOptions,
-  settings: StarrySettings,
-): StarryBinding {
+  agent: AgentLike,
+): { workspacePath?: string; workspaceId?: string } {
+  const workspace = workspaceForAgent(ctx, agent);
+  const path = workspace?.path;
+  if (typeof path !== "string" || path.trim().length === 0) return {};
+  const id = workspace?.workspaceId;
+  return {
+    workspacePath: path,
+    ...typeof id === "string" && id.length > 0 ? { workspaceId: id } : {},
+  };
+}
+
+function resolveBindingForAgent(agent: AgentLike, settings: StarrySettings): StarryBinding {
   const defaults: StarryBinding = {
     characterCardId: settings.defaultCharacterCardId,
     worldbookIds: settings.defaultWorldbookIds,
   };
   try {
-    const sessionId = options.sessionId;
-    if (sessionId === undefined) return defaults;
-
-    const fromSettings = settings.bindings[sessionId];
+    const fromSettings = settings.bindings[String(agent.id)];
     if (fromSettings !== undefined) return fromSettings;
-
-    if (ctx.sessions === undefined) return defaults;
-    const session = ctx.sessions.get(sessionId);
-    return resolveBinding(session as unknown as BindableSession | undefined, defaults);
+    return resolveBinding(agent.session, defaults);
   } catch {
     return defaults;
   }
 }
 
+/**
+ * The budget for this step, from the host's own meter (CONTRACT.md §3.5).
+ *
+ * Both inputs are optional at runtime: this deployment publishes no
+ * `tokenMeter`, and a session has no `request/context` before its first
+ * request. A missing input means "omit budget", and the core then trims
+ * leniently — never a failed step.
+ */
 function buildBudget(
   ctx: AdapterCtx,
-  options: LlmStreamOptions,
+  agent: AgentLike,
   injectRatio: number | undefined,
-): RewriteBudget | undefined {
+): InjectionBudget | undefined {
   try {
-    if (options.sessionId === undefined || ctx.sessions === undefined || ctx.tokenMeter === undefined) return undefined;
-    const session = ctx.sessions.get(options.sessionId);
-    const contextWindow = session?.requestContext()?.contextWindow;
+    if (ctx.tokenMeter === undefined) return undefined;
+    const contextWindow = agent.session.requestContext?.()?.contextWindow;
     if (contextWindow === undefined) return undefined;
-    const measured = ctx.tokenMeter.measure(session);
+    const measured = ctx.tokenMeter.measure(agent.session);
     if (measured === undefined) return undefined;
     return {
       contextWindow,
       currentEstimate: measured.totalTokens,
-      ...(injectRatio !== undefined ? { injectRatio } : { injectRatio: DEFAULT_INJECT_RATIO }),
+      injectRatio: injectRatio ?? DEFAULT_INJECT_RATIO,
     };
   } catch {
-    return undefined; // never fail the request over budget plumbing
+    return undefined; // never fail the step over budget plumbing
   }
 }
 
-function isFailure(result: RewriteResult | RewriteFailure): result is RewriteFailure {
-  return (result as RewriteFailure).kind !== undefined;
+/** Distinguish a classified failure from a usable result. */
+function isFailure(result: ResolveInjectionsResult | InjectionFailure): result is InjectionFailure {
+  return (result as InjectionFailure).kind !== undefined;
 }
+
+/** Re-exported so callers can test a resolved binding without importing two modules. */
+export { isEmptyBinding };
 
 function defaultFirstEndpointPath(): string {
   // mirrors client defaultEndpointFilePaths()[0]
