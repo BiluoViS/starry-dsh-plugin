@@ -1,0 +1,352 @@
+/**
+ * Task 9.3: injection still reaches the model after the binding source changed.
+ *
+ * This is the one claim in group 9 that source inspection cannot settle. 9.1 moved
+ * binding resolution out of the host and 9.2 deleted the host's own binding store,
+ * so "does a card still arrive at the model" became a question about a running
+ * system: the host says where it is, a separate process decides what applies, and
+ * the answer has to land in the two places the loop actually reads.
+ *
+ * So this drives the PRODUCTION seams. `apply` registers them on `ctx.on`, and a
+ * stand-in ctx captures the two listeners and invokes them -- the same functions
+ * the host runs, not a reimplementation. That matters specifically here: these
+ * seams live inside the `apply` closure, which is exactly why two earlier
+ * mutations (a host-side short circuit on the card seam, a smuggled card id in the
+ * worldbook request) survived the entire suite. Nothing reached them.
+ *
+ * The planner is real too. `bin/serve.dart` runs over the Kalabiyuu fixtures --
+ * one card, three worldbooks, 22 entries -- with a real bindings file, and the
+ * seams reach it over loopback HTTP through a discovery file, as in production. A
+ * mocked `resolveInjections` would have agreed with itself while proving nothing
+ * about the wire, the auth header or the request shape the planner accepts.
+ *
+ * Three things were discovered by running it rather than assumed, and each would
+ * have been invisible to a mock:
+ *   - the service authenticates with `Authorization: Bearer`, not the custom
+ *     header the client's own docs made me expect;
+ *   - the carrier had no bindings source at all, so every workspace-form request
+ *     answered `noBinding` -- correct for a carrier that serves none, but it made
+ *     the path the host now uses exclusively unexercisable outside the app;
+ *   - asking for one book returns no entries even for a matching probe, because
+ *     the always-on entries live in the other two. A narrower request is not a
+ *     smaller answer; it is a different question.
+ */
+import { test, before, after } from "node:test";
+import assert from "node:assert/strict";
+import { spawn } from "node:child_process";
+import { mkdtempSync, rmSync, writeFileSync, existsSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+
+import { apply } from "../lib/dsh/index.js";
+
+const PORT = 44905;
+const API_KEY = "k-93-seams";
+const SERVICE_DIR = "D:\\Starry-1.07\\starry_injection_service";
+const DART = "D:\\flutter\\bin\\dart.bat";
+
+/**
+ * The bound workspace, and the session that claims to be in it.
+ *
+ * Written to the bindings file in lower case while the host reports the original
+ * case, so the normalisation the planner performs is part of what passes here
+ * rather than something asserted separately.
+ */
+const WORKSPACE_PATH = "D:\\Starry-1.07\\_hook_probe";
+const BOUND_SESSION = "sess-bound";
+const UNBOUND_SESSION = "sess-unbound";
+
+let service;
+let scratch = "";
+
+/** Captured production listeners, keyed by the event they registered for. */
+const seams = new Map();
+const warnings = [];
+
+/** Minimal ctx: enough for `apply` to install its seams, nothing more. */
+function makeCtx() {
+  return {
+    on(event, listener) {
+      seams.set(event, listener);
+      return () => {};
+    },
+    // installSettingsSection opens its own ctx.inject(["settings"], ...). With no
+    // settings service the section never mounts and the composition entry stays
+    // the source -- the headless case.
+    inject: () => {},
+    logger: {
+      info: () => {},
+      warn: (line) => warnings.push(line),
+      error: (line) => warnings.push(line),
+      debug: () => {},
+    },
+    effect: (fn) => fn(),
+    // The host maps a session to a workspace through this service; the plugin
+    // submits only the path it finds here. One session is in the bound workspace
+    // and one is in a workspace nothing is bound to.
+    workspaces: {
+      list: {
+        get: () => ({
+          items: [
+            {
+              workspaceId: "ws-probe",
+              path: WORKSPACE_PATH,
+              sessionIds: [BOUND_SESSION],
+            },
+            {
+              workspaceId: "ws-other",
+              path: "D:\\somewhere\\else",
+              sessionIds: [UNBOUND_SESSION],
+            },
+          ],
+        }),
+      },
+    },
+    // No tokenMeter on purpose: AdapterCtx marks it optional, and its absence
+    // must not stop injection.
+  };
+}
+
+before(async () => {
+  scratch = mkdtempSync(join(tmpdir(), "starry-93-"));
+  const discoveryFile = join(scratch, "endpoint.json");
+  const bindingsFile = join(scratch, "bindings.json");
+
+  // All three books, because the always-on entries are spread across them.
+  // Lower-cased path: the host will report the original case.
+  writeFileSync(
+    bindingsFile,
+    JSON.stringify({
+      workspaces: {
+        "d:\\starry-1.07\\_hook_probe": {
+          card: "michele-lee",
+          worldbooks: [
+            "klbq-worldview-core",
+            "klbq-factions",
+            "klbq-collapse",
+          ],
+        },
+      },
+    }),
+    "utf8",
+  );
+
+  service = spawn(
+    DART,
+    [
+      "run",
+      "bin/serve.dart",
+      "--binding",
+      "test/fixtures/binding.json",
+      "--bindings",
+      bindingsFile,
+      "--port",
+      String(PORT),
+      "--api-key",
+      API_KEY,
+      "--publish-discovery=true",
+      "--discovery-file",
+      discoveryFile,
+    ],
+    // `shell: true` because a .bat is not a PE image and Windows spawn refuses it
+    // with EINVAL otherwise.
+    { cwd: SERVICE_DIR, stdio: "ignore", windowsHide: true, shell: true },
+  );
+
+  const deadline = Date.now() + 120_000;
+  let ready = false;
+  while (Date.now() < deadline) {
+    if (existsSync(discoveryFile)) {
+      try {
+        const response = await fetch(`http://127.0.0.1:${PORT}/v1/health`, {
+          headers: {
+            Authorization: `Bearer ${API_KEY}`,
+            "X-Starry-Api-Version": "1",
+          },
+        });
+        if (response.ok) {
+          const health = await response.json();
+          // Asserted rather than trusted: a suite that passed against an empty
+          // inventory would prove nothing about injection, and an empty inventory
+          // is the state this project sat in for a long time.
+          assert.equal(health.assets.worldbooks, 3, "expected 3 real worldbooks");
+          assert.equal(health.assets.characterCards, 1);
+          ready = true;
+          break;
+        }
+      } catch {
+        // not listening yet
+      }
+    }
+    await new Promise((resolve) => setTimeout(resolve, 500));
+  }
+  assert.ok(ready, "injection service did not become ready");
+
+  apply(makeCtx(), { endpointFile: discoveryFile, injectRatio: 0.7 });
+
+  assert.ok(seams.has("system-prompt/assemble"), "card seam did not register");
+  assert.ok(seams.has("agent/pre-step"), "worldbook seam did not register");
+});
+
+after(() => {
+  service?.kill();
+  if (scratch && existsSync(scratch)) {
+    rmSync(scratch, { recursive: true, force: true });
+  }
+});
+
+/**
+ * A session whose log is empty: nothing injected yet.
+ *
+ * Deliberately no `append`: BindableSession declares none, so the log is
+ * read-only from the plugin's side -- enforced by the compiler, which is why 9.2
+ * dropped the test that also asserted it.
+ */
+/**
+ * A host message.
+ *
+ * content is a BLOCK ARRAY, not a string. lattenText counts only
+ * {type:'text'} blocks on purpose, so worldbook keywords cannot fire on tool
+ * results or reasoning -- i.e. on the model's own output. Passing a bare string
+ * yields an empty probe and the seam then correctly injects nothing, which is how
+ * this test first failed.
+ */
+function userMessage(text) {
+  return { role: "user", content: [{ type: "text", text }] };
+}
+function makeAgent(id = BOUND_SESSION) {
+  return {
+    id,
+    session: {
+      // events is load-bearing: scanInjectedKeys iterates it to build the
+      // alreadyInjected set, so a session without it makes the seam THROW and
+      // fail open -- which looks identical to "no entries matched" unless you
+      // read the warning. That is how this test failed twice. Empty array means
+      // nothing has been injected into this session yet.
+      events: [],
+      read: () => ({ messages: [] }),
+    },
+  };
+}
+
+test("a bound workspace gets its persona section", async () => {
+  const seam = seams.get("system-prompt/assemble");
+  const base = { sections: [{ name: "host:base", text: "you are a tool" }] };
+
+  const result = await seam({}, { agent: makeAgent() }, async () => base);
+
+  // The host decides nothing about bindings now, so a section appearing here
+  // means the whole round trip worked: path submitted, path normalised, binding
+  // matched, card loaded and rendered, section returned.
+  const starry = result.sections.filter(
+    (section) => section.name === "starry:character-card",
+  );
+  assert.equal(
+    starry.length,
+    1,
+    `expected one card section, got ${JSON.stringify(result.sections.map((s) => s.name))}; warnings: ${JSON.stringify(warnings)}`,
+  );
+
+  // The real fixture card, not a placeholder.
+  assert.match(starry[0].text, /米雪儿/);
+
+  // Injection adds; it never replaces what the host assembled.
+  assert.ok(result.sections.some((section) => section.name === "host:base"));
+});
+
+test("an unbound workspace gets no section, and no error", async () => {
+  const seam = seams.get("system-prompt/assemble");
+  const base = { sections: [{ name: "host:base", text: "x" }] };
+
+  const result = await seam(
+    {},
+    { agent: makeAgent(UNBOUND_SESSION) },
+    async () => base,
+  );
+
+  // `noBinding` is a legitimate answer, distinct from a failure: the step
+  // proceeds with the host's own prompt untouched.
+  assert.deepEqual(
+    result.sections.map((section) => section.name),
+    ["host:base"],
+  );
+});
+
+test("a diagnostic assembly with no agent is left untouched", async () => {
+  const seam = seams.get("system-prompt/assemble");
+  const base = { sections: [{ name: "host:base", text: "x" }] };
+
+  const result = await seam({}, {}, async () => base);
+
+  // No agent means this is not a model request; injecting a persona would
+  // misreport what an agent would actually send.
+  assert.deepEqual(
+    result.sections.map((section) => section.name),
+    ["host:base"],
+  );
+});
+
+test("worldbook entries reach the step for a bound workspace", async () => {
+  const seam = seams.get("agent/pre-step");
+  const claimed = [userMessage("崩溃症是什么？")];
+  const decision = { kind: "enter", messages: [...claimed] };
+
+  const result = await seam(
+    { agent: makeAgent(), messages: claimed },
+    async () => decision,
+  );
+
+  assert.equal(result.kind, "enter");
+  assert.ok(
+    result.messages.length > claimed.length,
+    `nothing was injected; warnings: ${JSON.stringify(warnings)}`,
+  );
+
+  // Injected before the claimed batch, so the entries are context the user's
+  // message is read against rather than a reply to it.
+  const injected = result.messages.slice(0, result.messages.length - claimed.length);
+  assert.ok(injected.length >= 1);
+
+  // The claimed message survives intact and stays last.
+  const last = result.messages[result.messages.length - 1];
+  assert.equal(last.content[0].text, "崩溃症是什么？");
+});
+
+test("an unbound workspace injects no entries", async () => {
+  const seam = seams.get("agent/pre-step");
+  const claimed = [userMessage("崩溃症是什么？")];
+  const decision = { kind: "enter", messages: [...claimed] };
+
+  const result = await seam(
+    { agent: makeAgent(UNBOUND_SESSION), messages: claimed },
+    async () => decision,
+  );
+
+  assert.equal(result.messages.length, claimed.length);
+});
+
+test("a tool continuation claims nothing and injects nothing", async () => {
+  const seam = seams.get("agent/pre-step");
+  const decision = {
+    kind: "enter",
+    messages: [userMessage("prior")],
+  };
+
+  // Every step reaches this seam, including tool continuations, whose claimed
+  // batch is empty. Nothing new was said, so there is nothing to match.
+  const result = await seam({ agent: makeAgent(), messages: [] }, async () => decision);
+
+  assert.deepEqual(result, decision);
+});
+
+test("a non-enter decision is passed through", async () => {
+  const seam = seams.get("agent/pre-step");
+  const decision = { kind: "halt" };
+
+  const result = await seam(
+    { agent: makeAgent(), messages: [userMessage("崩溃症")] },
+    async () => decision,
+  );
+
+  assert.deepEqual(result, decision);
+});
