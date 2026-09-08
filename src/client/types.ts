@@ -178,13 +178,13 @@ export interface InjectionFailure {
  * advice from the user:
  *
  *   * `offline`      — nothing answered. Starry is not running.
- *   * `not-signed-in`— answered, but no account is bound. Log in.
+ *   * `not-signed-in`— answered, but nothing is bound to serve from.
  *   * `unauthorized` — answered 401. The key no longer matches; re-authorize.
- *   * `ready`        — serving, as `account`.
+ *   * `ready`        — serving. `account` names who, when signed in.
  *
- * The middle state is only reachable because the service outlives the session.
- * Were it session-scoped, signing out would look exactly like never launching
- * the app, and the only advice we could ever give would be "is Starry running?".
+ * The middle state is only reachable because the service outlives the session,
+ * and since the device library became permanent it no longer means "signed out":
+ * a signed-out app with cards answers `ready`, with no account named.
  */
 export type InjectionHealthState =
   | "ready"
