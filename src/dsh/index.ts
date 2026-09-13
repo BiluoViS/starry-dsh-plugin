@@ -15,9 +15,9 @@
  * work on DSH. Cordis' waterfall `next()` discards its arguments, the llm
  * service's terminal callback closes over the ORIGINAL options, and the
  * agent-loop invariant requires `options.messages` to equal
- * `session.deriveMessages()` byte for byte — the host's core rule is
- * model-visible ⟺ logged. The full argument is in
- * `docs/session-native-injection.md` §1. Do not reintroduce that seam.
+ * `session.deriveMessages()` byte for byte — the host's model-visible ⟺ logged
+ * rule. Do not reintroduce that seam.
+
  *
  * Failure policy is unchanged (CONTRACT.md §7): timeout / 4xx / 5xx /
  * network error / a thrown listener → inject nothing and let the step proceed.
@@ -69,43 +69,15 @@ export const name = "starry";
  */
 export const inject: string[] = [];
 
-/** Settings namespace carrying the Starry middleware configuration. */
+/** Settings namespace carrying endpoint, budget, and health configuration. */
 const STARRY_SETTINGS_NAMESPACE = settingsNamespace("starry");
 /**
  * Schema of the Starry settings section (schema defaults → cordis base → user).
  *
- * KEPT FOR READING ONLY. These no longer select anything at run time: since
- * task 9.1 the plugin submits its workspace and the planner resolves the
- * binding, so a card named here is not consulted. The fields stay in the
- * schema so an existing settings file still validates rather than erroring on
- * unknown keys, and so a value a user typed earlier is visible instead of
- * silently vanishing.
- *
- * There is deliberately no importer. Both legacy channels were keyed by
- * SESSION ID, and a session id cannot be turned into a workspace path -- the
- * key the gateway binding table uses -- so there is nothing a migration could
- * correctly write. Checked rather than assumed: on this machine both
- * cordis.patch.yml copies carry empty defaults, settings.yaml has no starry
- * namespace at all, and none of the 9 real session logs contains a
- * `starry/binding` event. Configure the binding in the Starry app instead.
- *
- * ACCEPTED BUT UNUSED: `defaultCharacterCardId`, `defaultWorldbookIds`, and the
- * older singular `characterCardId` / `worldbookId`. All four are declared so an
- * existing `cordis.patch.yml` still validates -- a schema that rejects
- * previously-valid keys fails the WHOLE namespace, not just the stale field --
- * and nothing reads any of them.
- *
- * They stopped being read in task 9.2, and the settings card no longer offers
- * them, because a card chosen here could not take effect: the planner resolves
- * the binding from the workspace the host submits. Leaving the inputs on screen
- * would have been worse than removing them -- the user types an id, saves
- * successfully, sees `overridden`, and nothing happens, which is
- * indistinguishable from the feature being broken. Bindings are configured per
- * workspace in the Starry app.
+ * Bindings deliberately do not exist here. The host submits workspace context and
+ * the Starry Gateway is the sole binding authority.
  */
 const STARRY_SETTINGS_SCHEMA = z.object({
-  defaultCharacterCardId: z.string().default(""),
-  defaultWorldbookIds: z.array(z.string()).default([]),
   injectRatio: z.number().min(0).max(1).default(DEFAULT_INJECT_RATIO),
   /**
    * Manual endpoint override. Normally BOTH SHOULD STAY EMPTY: the Starry app
@@ -154,12 +126,8 @@ const STARRY_SETTINGS_SCHEMA = z.object({
     message: "",
     checkedAt: 0,
   }),
-  /** @deprecated Accepted so old files validate; nothing reads it. */
-  characterCardId: z.string().default(""),
-  /** @deprecated Accepted so old files validate; nothing reads it. */
-  worldbookId: z.string().default(""),
 });
-/** Resolved Starry settings section, after legacy migration. */
+/** Runtime settings read from either the composition entry or live settings. */
 interface StarrySettings {
   injectRatio: number;
   /** Manual endpoint override; empty means "use discovery". */
@@ -167,30 +135,15 @@ interface StarrySettings {
   apiKey: string;
 }
 
-/** The raw section as stored, which may still carry the pre-migration keys. */
 interface StoredStarrySettings {
   injectRatio?: number;
   baseUrl?: string;
   apiKey?: string;
-  characterCardId?: string;
-  worldbookId?: string;
 }
 
-/**
- * Fold the legacy single-value keys into the per-session default fields.
- *
- * An explicit new-field value always wins: once the user edits the settings
- * card (or writes the new keys by hand) the stale keys stop mattering, so a
- * left-over `characterCardId` cannot resurrect itself over a deliberate empty
- * default. Migration is read-time only — nothing is written back, so a
- * downgrade keeps working and the user's file is never rewritten behind their
- * back.
- */
-function migrateSettings(stored: StoredStarrySettings): StarrySettings {
+function resolveSettings(stored: StoredStarrySettings): StarrySettings {
   return {
     injectRatio: stored.injectRatio ?? DEFAULT_INJECT_RATIO,
-    // Carried through untouched: no legacy equivalent to fold in, and trimming
-    // is left to `resolveEndpoint` so the stored value stays what the user typed.
     baseUrl: stored.baseUrl ?? "",
     apiKey: stored.apiKey ?? "",
   };
@@ -198,24 +151,14 @@ function migrateSettings(stored: StoredStarrySettings): StarrySettings {
 
 /** Plugin config schema shown by Cordis tooling / validation. */
 export const Config = z.object({
-  defaultCharacterCardId: z.string().default(""),
-  defaultWorldbookIds: z.array(z.string()).default([]),
   injectRatio: z.number().min(0).max(1).default(DEFAULT_INJECT_RATIO),
   endpointFile: z.string().default(""),
   baseUrl: z.string().default(""),
   apiKey: z.string().default(""),
   timeoutMs: z.number().min(50).max(5000).default(DEFAULT_TIMEOUT_MS),
-  /** @deprecated Accepted so old files validate; nothing reads it. */
-  characterCardId: z.string().default(""),
-  /** @deprecated Accepted so old files validate; nothing reads it. */
-  worldbookId: z.string().default(""),
 });
 
 export interface Config {
-  /** Character card a NEW session starts bound to. Empty = none. */
-  defaultCharacterCardId?: string;
-  /** Worldbooks a NEW session starts bound to; order = entry flatten order, not a book-level priority. */
-  defaultWorldbookIds?: string[];
   /** Injection budget ratio (CONTRACT.md §3.5, §9). Default 0.7. */
   injectRatio?: number;
   /** Override discovery-file path (defaults per platform). */
@@ -234,10 +177,6 @@ export interface Config {
    * card and then works fine.
    */
   timeoutMs?: number;
-  /** @deprecated Accepted so old files validate; nothing reads it. */
-  characterCardId?: string;
-  /** @deprecated Accepted so old files validate; nothing reads it. */
-  worldbookId?: string;
 }
 
 /** A token meter able to price a session like DSH's `ctx.tokenMeter`. */
@@ -317,17 +256,14 @@ export function apply(ctx: Context, config: Config) {
   // Runtime configuration lives in the `starry` settings namespace
   // (schema defaults → this cordis entry as base → user settings). The
   // settings section, when mounted, becomes the live source.
-  // The cordis entry is the composition `base` the settings card resets to, so
-  // it goes through the same legacy migration as the stored section: a profile
-  // that still says `characterCardId` keeps working and shows up as the default.
-  const entry: StarrySettings = migrateSettings(config);
+  // The cordis entry is the composition `base` the settings card resets to,
+  // and live settings override it without changing binding authority.
+  const entry: StarrySettings = resolveSettings(config);
   let readSection: () => StarrySettings = () => entry;
   installSettingsSection(ctx, STARRY_SETTINGS_NAMESPACE, STARRY_SETTINGS_SCHEMA, entry, {
     setSource: (current) => {
-      // The live section may still carry the pre-migration keys, so every read
-      // is migrated rather than trusting the stored shape.
       const live = current as () => StoredStarrySettings;
-      readSection = () => migrateSettings(live());
+      readSection = () => resolveSettings(live());
     },
     onChange: () => {},
   });

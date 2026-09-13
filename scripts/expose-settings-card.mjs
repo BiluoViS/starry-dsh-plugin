@@ -18,8 +18,8 @@
  * offers no configuration seam for it, and one npm package cannot alter
  * another's source through supported means — hence this opt-in patch.
  *
- * The middleware itself does NOT need this. `llm/stream` rewriting works with or
- * without the patch, and every value is configurable from
+ * The middleware itself does NOT need this. Injection works with or without the
+ * patch, and every value is configurable from
  * `~/.dsh/profiles/<name>/cordis.patch.yml`. This only buys the GUI.
  *
  * PROPERTIES

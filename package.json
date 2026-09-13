@@ -49,7 +49,6 @@
     "test": "node --test \"test/*.test.mjs\"",
     "expose-settings-card": "node scripts/expose-settings-card.mjs",
     "expose-settings-card:revert": "node scripts/expose-settings-card.mjs --revert",
-    "verify-ui-patch": "node scripts/verify-ui-patch.mjs",
     "restart-dsh": "bash scripts/restart-dsh.sh"
   },
   "dependencies": {

@@ -14,12 +14,9 @@ import { resolveEndpoint } from "../lib/dsh/index.js";
 /** Minimal settings section; only the endpoint pair matters here. */
 function settings(baseUrl = "", apiKey = "") {
   return {
-    defaultCharacterCardId: "",
-    defaultWorldbookIds: [],
     injectRatio: 0.7,
     baseUrl,
     apiKey,
-    bindings: {},
   };
 }
 

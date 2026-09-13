@@ -3,9 +3,9 @@
  *
  * Contributes one card to the settings "Plugin configuration" tab through the
  * official `settings.plugin.item` slot, editing the `starry` settings
- * namespace (characterCardId / worldbookId / injectRatio) that the host side
- * registers and reads. Written as a plain CJS module for DSH's
- * `window.__ModuleLoader__`; no build step.
+ * namespace (`injectRatio`, `baseUrl`, and `apiKey`) that the host side
+ * registers and reads. Binding selection belongs exclusively to Starry Gateway.
+ * Written as a plain CJS module for DSH's `window.__ModuleLoader__`; no build step.
  *
  * CARD CHROME: the slot's container is a `<ul>` of cards, so the entry MUST
  * render an `<li>` wearing the same disclosure chrome as the cards shipped by
@@ -48,8 +48,6 @@ window.__ModuleLoader__.load({
     var primitives = require("@deepseek-ai/dsh-client-ui-primitives");
     var Input = primitives.Input;
     var Button = primitives.Button;
-    var IconPlus = primitives.IconPlusOutline16;
-    var IconClose = primitives.IconCloseOutline16;
 
     var name = "starry-client";
     /**
@@ -98,16 +96,6 @@ window.__ModuleLoader__.load({
       /* fields */
       ".starry-field{flex-direction:column;gap:6px;padding:12px 0;display:flex}",
       ".starry-field+.starry-field{border-top:1px solid var(--dsw-alias-border-l2)}",
-      /* worldbook rows: input grows, delete button keeps its intrinsic width */
-      ".starry-rows{flex-direction:column;gap:6px;display:flex}",
-      ".starry-row{align-items:center;gap:6px;display:flex}",
-      ".starry-row>span:first-child{flex:1 1 auto;min-width:0}",
-      ".starry-rowdel{flex:0 0 auto}",
-      ".starry-rowadd{margin-top:2px}",
-      /* bind-role dialog: Modal owns the card chrome, we only stack the fields */
-      ".starry-dlg-field{flex-direction:column;gap:6px;display:flex}",
-      ".starry-dlg-field+.starry-dlg-field{margin-top:14px}",
-      ".starry-dlg-error{color:var(--dsw-alias-label-error,#e5484d);margin-top:10px;font-size:12px}",
       ".starry-fhead{align-items:center;gap:8px;display:flex}",
       ".starry-label{min-width:0;color:var(--dsw-alias-label-primary);flex:1;font-size:13px;font-weight:500;line-height:1.5}",
       ".starry-badges{align-items:center;gap:8px;display:inline-flex}",
@@ -626,19 +614,9 @@ window.__ModuleLoader__.load({
     /**
      * The module's public surface.
      *
-     * Settings card only. The per-session binding dialog and its store were
-     * removed in task 9.2: the plugin submits its workspace and the planner
-     * resolves the binding, so a second place to choose a card would be a second
-     * authority -- and when two authorities disagree the symptom is the model
-     * answering as the wrong character, with nothing on screen to explain it.
-     *
-     * A session id was never a good binding key for a person to work with
-     * either; bindings are configured per workspace in the Starry app.
-     *
-     * The host session menu patch in `dsh-client-ui-workspace` is written
-     * defensively (it requires this module in a try/catch and guards on
-     * `BindRoleDialog !== undefined`), so dropping the export leaves it inert
-     * rather than broken.
+     * Settings and health card only. Resource bindings are configured in the
+     * Starry app and resolved by Gateway from workspace context; this browser
+     * module deliberately exports no session-binding API or dialog.
      */
     var api = {
       name: name,

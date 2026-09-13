@@ -34,11 +34,9 @@ function requestBodies() {
 }
 
 test("no resolve request body names a card or worldbook id", () => {
-  // Scoped to request BODIES on purpose. The two @deprecated schema keys must
-  // survive so an existing settings file keeps validating; an earlier version of
-  // this guard banned the identifier outright and failed on exactly those keys,
-  // which would have pressured me into deleting something load-bearing to make a
-  // test pass. What must never come back is either key inside a call.
+  // Scoped to request bodies because the host-agnostic client protocol still
+  // supports explicit resource IDs for non-DSH callers. The DSH adapter itself
+  // must never put either resource selector into a resolve call.
   const bodies = requestBodies();
   assert.ok(bodies.length >= 1, "expected at least one resolveInjections call");
   for (const body of bodies) {
@@ -78,8 +76,6 @@ test("every resolve request carries the workspace", () => {
       `fields is assigned from something other than the workspace: ${value}`,
     );
   }
-  {
-  }
 });
 
 test("the settings section no longer exposes per-session bindings", () => {
@@ -111,33 +107,17 @@ test("the legacy binding module is gone, not merely unused", () => {
   );
 });
 
-test("the binding settings keys are accepted but never consumed", () => {
-  // The deliberate asymmetry, asserted rather than trusted to memory.
-  //
-  // Kept in the SCHEMA: a user's cordis.patch.yml may still carry any of these,
-  // and a schema that rejects a previously-valid key fails the WHOLE namespace
-  // rather than the one stale field.
-  for (const key of ["defaultCharacterCardId", "characterCardId"]) {
-    assert.ok(
-      new RegExp(`${key}: z\\.string\\(\\)`).test(code),
-      `${key} left the schema; an existing settings file would now fail validation`,
-    );
-  }
-  assert.ok(
-    /defaultWorldbookIds: z\.array\(z\.string\(\)\)/.test(code),
-    "defaultWorldbookIds left the schema",
-  );
-
-  // Not consumed anywhere: no runtime read, and not present in the resolved
-  // shape. A value here cannot influence a binding, which is why the settings
-  // card no longer offers it -- an input that saves successfully and changes
-  // nothing is indistinguishable from a broken feature.
-  const declaration = /(z\.string\(\)|z\.array\(|\?:|: string|@deprecated|\* )/;
-  for (const line of code.split("\n")) {
-    if (!/default(CharacterCardId|WorldbookIds)|(?<![A-Za-z])(characterCardId|worldbookId)\b/.test(line)) continue;
-    assert.ok(
-      declaration.test(line),
-      `a binding settings key is being consumed at run time: ${line.trim()}`,
+test("binding keys are absent from the DSH settings contract", () => {
+  for (const key of [
+    "defaultCharacterCardId",
+    "defaultWorldbookIds",
+    "characterCardId",
+    "worldbookId",
+  ]) {
+    assert.equal(
+      new RegExp(`(?<![A-Za-z])${key}\\b`).test(code),
+      false,
+      `${key} is still accepted by the DSH config or settings schema`,
     );
   }
 });
