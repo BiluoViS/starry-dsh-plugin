@@ -154,25 +154,27 @@ test("the first matching workspace wins deterministically", () => {
   }
 });
 
-test("the cache key separates workspaces", () => {
-  // The load-bearing invariant of the card cache. A shared key would serve one
-  // project's character inside another project's session, with no error
-  // anywhere -- so this asserts distinctness directly rather than trusting
-  // that different paths went in.
+test("the cache key separates workspaces and models", () => {
+  // Both dimensions are load-bearing. Sharing across workspaces serves one
+  // project's card in another project; sharing across models reuses a plan made
+  // for a different current-step model.
   const keys = new Set([
-    cardCacheKey({ workspacePath: "D:\\\\ProjA" }),
-    cardCacheKey({ workspacePath: "D:\\\\ProjB" }),
-    cardCacheKey({}),
+    cardCacheKey({ workspacePath: "D:\\\\ProjA" }, "model-a"),
+    cardCacheKey({ workspacePath: "D:\\\\ProjB" }, "model-a"),
+    cardCacheKey({ workspacePath: "D:\\\\ProjA" }, "model-b"),
+    cardCacheKey({}, "model-a"),
   ]);
-  assert.equal(keys.size, 3);
+  assert.equal(keys.size, 4);
 });
 
-test("the cache key is the workspace path itself", () => {
-  assert.equal(cardCacheKey({ workspacePath: "D:\\\\Proj" }), "D:\\\\Proj");
+test("the cache key is stable for the same workspace and model", () => {
+  assert.equal(
+    cardCacheKey({ workspacePath: "D:\\\\Proj" }, "model-a"),
+    cardCacheKey({ workspacePath: "D:\\\\Proj" }, "model-a"),
+  );
 });
 
-test("workspaceless sessions share one key", () => {
-  // They all resolve through the planner's default profile, so they are the
-  // same question and should not each pay for their own round trip.
-  assert.equal(cardCacheKey({}), cardCacheKey({ workspacePath: undefined }));
+test("workspaceless sessions share one key only for the same model", () => {
+  assert.equal(cardCacheKey({}, "model-a"), cardCacheKey({ workspacePath: undefined }, "model-a"));
+  assert.notEqual(cardCacheKey({}, "model-a"), cardCacheKey({}, "model-b"));
 });

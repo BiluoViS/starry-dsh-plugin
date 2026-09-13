@@ -33,17 +33,18 @@
  */
 import { test, before, after } from "node:test";
 import assert from "node:assert/strict";
-import { spawn } from "node:child_process";
+import { spawn, spawnSync } from "node:child_process";
 import { mkdtempSync, rmSync, writeFileSync, existsSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
 import { apply } from "../lib/dsh/index.js";
+import { RESOLVE_INJECTIONS_PATH } from "../lib/client/index.js";
 
 const PORT = 44905;
 const API_KEY = "k-93-seams";
 const SERVICE_DIR = "D:\\Starry-1.07\\starry_injection_service";
-const DART = "D:\\flutter\\bin\\dart.bat";
+const DART = "D:\\flutter\\bin\\cache\\dart-sdk\\bin\\dart.exe";
 
 /**
  * The bound workspace, and the session that claims to be in it.
@@ -55,9 +56,12 @@ const DART = "D:\\flutter\\bin\\dart.bat";
 const WORKSPACE_PATH = "D:\\Starry-1.07\\_hook_probe";
 const BOUND_SESSION = "sess-bound";
 const UNBOUND_SESSION = "sess-unbound";
+const CURRENT_STEP_MODEL = "deepseek-v3-current-step";
 
 let service;
 let scratch = "";
+const originalFetch = globalThis.fetch;
+const resolveRequests = [];
 
 /** Captured production listeners, keyed by the event they registered for. */
 const seams = new Map();
@@ -82,8 +86,8 @@ function makeCtx() {
     },
     effect: (fn) => fn(),
     // The host maps a session to a workspace through this service; the plugin
-    // submits only the path it finds here. One session is in the bound workspace
-    // and one is in a workspace nothing is bound to.
+    // submits the path it finds here together with the current-step model. One
+    // session is in the bound workspace and one is in an unbound workspace.
     workspaces: {
       list: {
         get: () => ({
@@ -131,6 +135,7 @@ before(async () => {
     "utf8",
   );
 
+  const serviceOutput = [];
   service = spawn(
     DART,
     [
@@ -148,14 +153,17 @@ before(async () => {
       "--discovery-file",
       discoveryFile,
     ],
-    // `shell: true` because a .bat is not a PE image and Windows spawn refuses it
-    // with EINVAL otherwise.
-    { cwd: SERVICE_DIR, stdio: "ignore", windowsHide: true, shell: true },
+    { cwd: SERVICE_DIR, stdio: ["ignore", "pipe", "pipe"], windowsHide: true },
   );
+
+  service.stdout.on("data", (chunk) => serviceOutput.push(chunk.toString()));
+  service.stderr.on("data", (chunk) => serviceOutput.push(chunk.toString()));
+  service.on("error", (error) => serviceOutput.push(error.stack ?? String(error)));
 
   const deadline = Date.now() + 120_000;
   let ready = false;
   while (Date.now() < deadline) {
+    if (service.exitCode !== null) break;
     if (existsSync(discoveryFile)) {
       try {
         const response = await fetch(`http://127.0.0.1:${PORT}/v1/health`, {
@@ -180,7 +188,18 @@ before(async () => {
     }
     await new Promise((resolve) => setTimeout(resolve, 500));
   }
-  assert.ok(ready, "injection service did not become ready");
+  assert.ok(
+    ready,
+    `injection service did not become ready; output: ${serviceOutput.join("")}`,
+  );
+
+  globalThis.fetch = async (input, init) => {
+    const url = typeof input === "string" ? input : input.url;
+    if (url.endsWith(RESOLVE_INJECTIONS_PATH) && typeof init?.body === "string") {
+      resolveRequests.push(JSON.parse(init.body));
+    }
+    return await originalFetch(input, init);
+  };
 
   apply(makeCtx(), { endpointFile: discoveryFile, injectRatio: 0.7 });
 
@@ -189,7 +208,13 @@ before(async () => {
 });
 
 after(() => {
-  service?.kill();
+  globalThis.fetch = originalFetch;
+  if (service?.pid !== undefined) {
+    spawnSync("taskkill", ["/PID", String(service.pid), "/T", "/F"], {
+      windowsHide: true,
+      stdio: "ignore",
+    });
+  }
   if (scratch && existsSync(scratch)) {
     rmSync(scratch, { recursive: true, force: true });
   }
@@ -229,11 +254,18 @@ function makeAgent(id = BOUND_SESSION) {
   };
 }
 
-test("a bound workspace gets its persona section", async () => {
+async function assembleStep(agent, model = CURRENT_STEP_MODEL) {
   const seam = seams.get("system-prompt/assemble");
-  const base = { sections: [{ name: "host:base", text: "you are a tool" }] };
+  const base = {
+    sections: [{ name: "host:base", text: "you are a tool" }],
+    variables: { model },
+  };
+  return await seam({}, { agent }, async () => base);
+}
 
-  const result = await seam({}, { agent: makeAgent() }, async () => base);
+test("a bound workspace gets its persona section from the current-step model", async () => {
+  const agent = makeAgent();
+  const result = await assembleStep(agent);
 
   // The host decides nothing about bindings now, so a section appearing here
   // means the whole round trip worked: path submitted, path normalised, binding
@@ -252,17 +284,16 @@ test("a bound workspace gets its persona section", async () => {
 
   // Injection adds; it never replaces what the host assembled.
   assert.ok(result.sections.some((section) => section.name === "host:base"));
+  assert.equal(
+    resolveRequests.at(-1)?.model,
+    CURRENT_STEP_MODEL,
+    JSON.stringify(resolveRequests),
+  );
 });
 
 test("an unbound workspace gets no section, and no error", async () => {
-  const seam = seams.get("system-prompt/assemble");
-  const base = { sections: [{ name: "host:base", text: "x" }] };
-
-  const result = await seam(
-    {},
-    { agent: makeAgent(UNBOUND_SESSION) },
-    async () => base,
-  );
+  const agent = makeAgent(UNBOUND_SESSION);
+  const result = await assembleStep(agent);
 
   // `noBinding` is a legitimate answer, distinct from a failure: the step
   // proceeds with the host's own prompt untouched.
@@ -286,13 +317,15 @@ test("a diagnostic assembly with no agent is left untouched", async () => {
   );
 });
 
-test("worldbook entries reach the step for a bound workspace", async () => {
+test("worldbook entries use the same current-step model as the card", async () => {
+  const agent = makeAgent();
+  await assembleStep(agent);
   const seam = seams.get("agent/pre-step");
   const claimed = [userMessage("崩溃症是什么？")];
   const decision = { kind: "enter", messages: [...claimed] };
 
   const result = await seam(
-    { agent: makeAgent(), messages: claimed },
+    { agent, messages: claimed },
     async () => decision,
   );
 
@@ -310,15 +343,66 @@ test("worldbook entries reach the step for a bound workspace", async () => {
   // The claimed message survives intact and stays last.
   const last = result.messages[result.messages.length - 1];
   assert.equal(last.content[0].text, "崩溃症是什么？");
+  assert.equal(
+    resolveRequests.at(-1)?.model,
+    CURRENT_STEP_MODEL,
+    JSON.stringify(resolveRequests),
+  );
+});
+
+test("the same workspace is resolved again when the current-step model changes", async () => {
+  const agent = makeAgent();
+  const firstModel = "deepseek-cache-a";
+  const secondModel = "deepseek-cache-b";
+  const before = resolveRequests.length;
+
+  await assembleStep(agent, firstModel);
+  await assembleStep(agent, secondModel);
+
+  const cardRequests = resolveRequests.slice(before).filter((request) => request.probe === undefined);
+  assert.deepEqual(
+    cardRequests.map((request) => request.model),
+    [firstModel, secondModel],
+    JSON.stringify(resolveRequests),
+  );
+});
+
+test("a missing assembly model fails open and does not issue a request", async () => {
+  const seam = seams.get("system-prompt/assemble");
+  const agent = makeAgent();
+  const before = resolveRequests.length;
+  const base = { sections: [{ name: "host:base", text: "x" }], variables: {} };
+
+  const result = await seam({}, { agent }, async () => base);
+
+  assert.deepEqual(result.sections.map((section) => section.name), ["host:base"]);
+  assert.equal(resolveRequests.length, before);
+});
+
+test("a consumed model snapshot is not reused by a later pre-step", async () => {
+  const agent = makeAgent();
+  await assembleStep(agent);
+  const seam = seams.get("agent/pre-step");
+  const claimed = [userMessage("崩溃症是什么？")];
+  const decision = { kind: "enter", messages: [...claimed] };
+
+  await seam({ agent, messages: claimed }, async () => decision);
+  const afterFirstStep = resolveRequests.length;
+  const second = await seam({ agent, messages: claimed }, async () => decision);
+
+  assert.deepEqual(second, decision);
+  assert.equal(resolveRequests.length, afterFirstStep);
 });
 
 test("an unbound workspace injects no entries", async () => {
+  const agent = makeAgent(UNBOUND_SESSION);
+  await assembleStep(agent);
   const seam = seams.get("agent/pre-step");
   const claimed = [userMessage("崩溃症是什么？")];
   const decision = { kind: "enter", messages: [...claimed] };
 
   const result = await seam(
-    { agent: makeAgent(UNBOUND_SESSION), messages: claimed },
+    { agent, messages: claimed },
     async () => decision,
   );
 

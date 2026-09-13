@@ -394,12 +394,13 @@ export function apply(ctx: Context, config: Config) {
   };
 
   /**
-   * Card text cache, keyed by WORKSPACE, not by card id.
+   * Card text cache, keyed by WORKSPACE AND CURRENT-STEP MODEL, not by card id.
    *
    * The host no longer knows which card applies -- the planner resolves that
-   * from the workspace (task 9.1) -- so the workspace is the only key the host
-   * has before the call. Keying by card id would require knowing the answer
-   * first.
+   * from the workspace (task 9.1) -- so workspace plus the authoritative model
+   * snapshot are the request identity available before the call. Keying by card
+   * id would require knowing the answer first; omitting model would reuse a plan
+   * across different current-step model identities.
    *
    * The key must be the workspace and not, say, a single shared slot: two
    * workspaces normally resolve to different cards, and one cache entry for
@@ -420,9 +421,10 @@ export function apply(ctx: Context, config: Config) {
 
   const fetchCardForWorkspace = async (
     agent: AgentLike,
+    model: string,
   ): Promise<ResolvedCard | null> => {
     const fields = workspaceFields(adapter, agent);
-    const key = cardCacheKey(fields);
+    const key = cardCacheKey(fields, model);
     const cached = cardCache.get(key);
     if (cached !== undefined) return cached;
     const inFlight = cardInFlight.get(key);
@@ -434,7 +436,7 @@ export function apply(ctx: Context, config: Config) {
       // No probe and no worldbooks: this call's sole purpose is the card text,
       // so the service does no entry selection for it.
       const plan = planOrNull(
-        await resolveInjections(fields, options),
+        await resolveInjections({ ...fields, model }, options),
         "system prompt",
       );
       const card = plan?.card ?? null;
@@ -448,6 +450,11 @@ export function apply(ctx: Context, config: Config) {
       cardInFlight.delete(key);
     }
   };
+
+  // Carries the host's assembly-time model snapshot to the immediately
+  // following pre-step seam. It is deleted in that seam's finally block, so it
+  // never becomes a previous-step fallback or a second authority.
+  const stepModels = new WeakMap<AgentLike, string>();
 
   const on = ctx.on as (event: string, listener: (...args: any[]) => unknown) => unknown;
 
@@ -464,12 +471,20 @@ export function apply(ctx: Context, config: Config) {
       // persona into it would misreport what an agent would actually send.
       if (agent === undefined || result === undefined || result === null) return result;
       if (!Array.isArray(result.sections)) return result;
+      const model = typeof result.variables?.model === "string"
+        ? result.variables.model.trim()
+        : "";
+      // Model selection is captured by the host at prompt assembly. Without
+      // that authoritative current-step value, fail open rather than guessing a
+      // default or reusing a previous request's context.
+      if (model.length === 0) return result;
+      stepModels.set(agent, model);
       // No binding decision here: the planner owns it (task 9.1). The host
       // cannot short-circuit on "no card bound" any more because it does not
       // know -- it says where it is and reads the answer. A workspace with
       // nothing bound comes back as card === null, which is the fail-open
       // branch that already existed for a card that would not load.
-      const card = await fetchCardForWorkspace(agent);
+      const card = await fetchCardForWorkspace(agent, model);
       if (card === null) return result; // fail-open: no card section this step
       // MUST sanitise: section text goes through strict `{{variable}}`
       // interpolation, and a card's `{{char}}` would throw and take the whole
@@ -493,50 +508,62 @@ export function apply(ctx: Context, config: Config) {
   // as a `user/message` with `surfaceOp: 'append'`, so the entries are part of
   // the log the request is derived from — the sanctioned injection path.
   on("agent/pre-step", async (payload: any, next: any) => {
-    const decision = await next();
+    const agent = payload?.agent as AgentLike | undefined;
     try {
-      if (decision?.kind !== "enter" || !Array.isArray(decision.messages)) return decision;
-      const agent = payload?.agent as AgentLike | undefined;
-      if (agent === undefined) return decision;
-      const claimed: unknown[] = Array.isArray(payload?.messages) ? payload.messages : [];
-      // Every step reaches this seam, including tool continuations, whose
-      // claimed batch is empty. Nothing new was said there, and constant
-      // entries are already in the history, so there is nothing to inject.
-      if (claimed.length === 0) return decision;
+      // Keep host errors host errors: `next()` is deliberately outside Starry's
+      // fail-open catch, exactly as before this model bridge existed.
+      const decision = await next();
+      try {
+        if (decision?.kind !== "enter" || !Array.isArray(decision.messages)) return decision;
+        if (agent === undefined) return decision;
+        const model = stepModels.get(agent);
+        // The only trusted producer is this step's prompt assembly. Never guess
+        // a default and never fall back to session.requestContext(), which is
+        // populated later and can describe the previous step.
+        if (model === undefined) return decision;
+        const claimed: unknown[] = Array.isArray(payload?.messages) ? payload.messages : [];
+        // Every step reaches this seam, including tool continuations, whose
+        // claimed batch is empty. Nothing new was said there, and constant
+        // entries are already in the history, so there is nothing to inject.
+        if (claimed.length === 0) return decision;
 
-      // Same as the card seam: no host-side binding decision. Skipping the
-      // call when the host believes nothing is bound would mean a binding
-      // configured in the app never takes effect until the host is restarted.
+        // Same as the card seam: no host-side binding decision. Skipping the
+        // call when the host believes nothing is bound would mean a binding
+        // configured in the app never takes effect until the host is restarted.
 
-      const probe = claimed.map(flattenText).join("\n").trim();
-      if (probe.length === 0) return decision;
+        const probe = claimed.map(flattenText).join("\n").trim();
+        if (probe.length === 0) return decision;
 
-      const options = endpointOrFailOpen();
-      if (options === null) return decision;
+        const options = endpointOrFailOpen();
+        if (options === null) return decision;
 
-      const budget = buildBudget(adapter, agent, source().injectRatio);
-      const plan = planOrNull(
-        await resolveInjections({
-          ...workspaceFields(adapter, agent),
-          probe,
-          alreadyInjected: [...scanInjectedKeys(agent.session)],
-          ...budget === undefined ? {} : { budget },
-        }, options),
-        "step",
-      );
-      if (plan === null || plan.entries.length === 0) return decision;
+        const budget = buildBudget(adapter, agent, source().injectRatio);
+        const plan = planOrNull(
+          await resolveInjections({
+            ...workspaceFields(adapter, agent),
+            model,
+            probe,
+            alreadyInjected: [...scanInjectedKeys(agent.session)],
+            ...budget === undefined ? {} : { budget },
+          }, options),
+          "step",
+        );
+        if (plan === null || plan.entries.length === 0) return decision;
 
-      const at = insertionIndex(decision.messages, claimed);
-      const injected = plan.entries.map(entryToUserMessage);
-      const messages = [
-        ...decision.messages.slice(0, at),
-        ...injected,
-        ...decision.messages.slice(at),
-      ];
-      return { kind: "enter", messages };
-    } catch (error) {
-      adapter.logger.warn(`starry: worldbook injection threw: ${message(error)}; step proceeds unchanged`);
-      return decision;
+        const at = insertionIndex(decision.messages, claimed);
+        const injected = plan.entries.map(entryToUserMessage);
+        const messages = [
+          ...decision.messages.slice(0, at),
+          ...injected,
+          ...decision.messages.slice(at),
+        ];
+        return { kind: "enter", messages };
+      } catch (error) {
+        adapter.logger.warn(`starry: worldbook injection threw: ${message(error)}; step proceeds unchanged`);
+        return decision;
+      }
+    } finally {
+      if (agent !== undefined) stepModels.delete(agent);
     }
   });
 
@@ -647,8 +674,11 @@ export function resolveEndpoint(
  * Sessions with no workspace share one key: they all resolve through the
  * planner's default profile, so they genuinely are the same question.
  */
-export function cardCacheKey(fields: { workspacePath?: string }): string {
-  return fields.workspacePath ?? "<no-workspace>";
+export function cardCacheKey(
+  fields: { workspacePath?: string },
+  model: string,
+): string {
+  return JSON.stringify([fields.workspacePath ?? "<no-workspace>", model]);
 }
 
 export function workspaceForAgent(ctx: AdapterCtx, agent: AgentLike): WorkspaceLike | null {

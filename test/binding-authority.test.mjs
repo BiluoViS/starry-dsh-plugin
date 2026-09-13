@@ -53,17 +53,21 @@ test("no resolve request body names a card or worldbook id", () => {
   }
 });
 
-test("every resolve request carries the workspace", () => {
+test("every resolve request carries the workspace and current-step model", () => {
   const bodies = requestBodies();
   assert.ok(bodies.length >= 1, "expected at least one resolveInjections call");
   for (const body of bodies) {
-    // Two legitimate spellings: inline, or a `fields` local the card seam has to
-    // materialize anyway because the cache key is derived from it. Accepting the
-    // local is not a loophole -- `fields` is only ever assigned from
-    // workspaceFields, which the next assertion pins.
+    // Two legitimate workspace spellings: inline, or a spread from a local
+    // derived from workspaceFields. The current-step model must be explicit in
+    // both request bodies; omitting it silently violates task 9.1.
     assert.ok(
-      body.includes("workspaceFields(adapter, agent)") || body.trim() === "fields",
+      body.includes("workspaceFields(adapter, agent)") || body.includes("...fields"),
       `a resolveInjections call does not carry the workspace: ${body.trim()}`,
+    );
+    assert.match(
+      body,
+      /(?<![A-Za-z])model\b/,
+      `a resolveInjections call does not carry the current-step model: ${body.trim()}`,
     );
   }
   // The one place `fields` may come from.
