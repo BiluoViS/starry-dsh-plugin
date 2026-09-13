@@ -16,13 +16,27 @@ import { join } from "node:path";
 export interface DiscoveredEndpoint {
   port: number;
   apiKey: string;
-  /** base URL for the rewrite endpoint, e.g. http://127.0.0.1:44777 */
+  /** base URL for the injection endpoint, e.g. http://127.0.0.1:44777 */
   baseUrl: string;
 }
 
 export const DEFAULT_PORT = 44777;
 export const API_VERSION = "1";
-export const REWRITE_PATH = "/v1/rewrite";
+/**
+ * The one and only endpoint: resolve what to inject (CONTRACT.md §3.6).
+ *
+ * The host asks what to inject and places the content in its own durable
+ * channels; nothing is rewritten in flight.
+ */
+export const RESOLVE_INJECTIONS_PATH = "/v1/injections:resolve";
+
+/**
+ * Liveness and session state (CONTRACT.md §3.7).
+ *
+ * Answers 200 even when signed out — "no account bound" is a business state in
+ * the body, not a transport failure. See `checkHealth`.
+ */
+export const HEALTH_PATH = "/v1/health";
 
 /** Default discovery-file locations per platform. */
 export function defaultEndpointFilePaths(): string[] {

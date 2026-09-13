@@ -3,22 +3,25 @@
  *
  * Shared by every TypeScript host adapter (@starry/dsh-plugin today,
  * @starry/opencode-plugin next). Hosts implement only their own seam
- * (which hook intercepts the request) and the request-shape conversion;
- * everything else — endpoint discovery, the rewrite call, fail-open
- * classification, budget math, system-section restore — lives here.
+ * (which extension point supplies the content) and the request-shape
+ * conversion; everything else — endpoint discovery, the resolve call, fail-open
+ * classification, budget math — lives here.
  */
 export {
   DEFAULT_PORT,
   API_VERSION,
-  REWRITE_PATH,
+  RESOLVE_INJECTIONS_PATH,
+  HEALTH_PATH,
   defaultEndpointFilePaths,
   writePendingAuth,
   pluginFingerprint,
   EndpointDiscovery,
 } from "./discovery.js";
 export type { DiscoveredEndpoint, PendingAuth } from "./discovery.js";
-export { callRewrite } from "./rewrite.js";
-export type { RewriteCallOptions } from "./rewrite.js";
+export { resolveInjections, DEFAULT_TIMEOUT_MS } from "./resolve-injections.js";
+export type { InjectionCallOptions } from "./resolve-injections.js";
+export { checkHealth, DEFAULT_HEALTH_TIMEOUT_MS } from "./health.js";
+export type { HealthCheckOptions } from "./health.js";
 export {
   CHARS_PER_TOKEN,
   BLOCK_OVERHEAD,
@@ -29,15 +32,16 @@ export {
   estimateTextTokens,
   availableInjectionTokens,
 } from "./budget.js";
-export { splitSystemMessages } from "./restore.js";
-export type { RestoredMessages } from "./restore.js";
 export type {
-  CanonicalBlock,
-  CanonicalRole,
-  CanonicalMessage,
-  RewriteBudget,
-  RewriteRequest,
-  RewriteResult,
-  RewriteFailureKind,
-  RewriteFailure,
+  InjectionBudget,
+  ResolveInjectionsRequest,
+  ResolveInjectionsResult,
+  ResolvedEntry,
+  ResolvedCard,
+  InjectionFailureKind,
+  InjectionFailure,
+  InjectionHealth,
+  InjectionHealthState,
+  InjectionHealthAccount,
+  InjectionHealthAssets,
 } from "./types.js";

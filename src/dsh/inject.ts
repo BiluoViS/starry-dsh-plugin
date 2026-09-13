@@ -7,9 +7,8 @@
  * or an HTTP round trip. The two waterfall listeners in `index.ts` do only
  * plumbing on top of these.
  *
- * Architecture context (see `docs/session-native-injection.md`): worldbook
- * entries enter the model as `user/message` SESSION EVENTS and the character
- * card enters as a system-prompt SECTION. Both are durable, which is what
+ * Worldbook entries enter the model as `user/message` SESSION EVENTS and the
+ * character card enters as a system-prompt SECTION. Both are durable, which is what
  * satisfies DSH's model-visible ⟺ logged invariant — and also why dedupe
  * matters: content that is already in the log must never be injected twice.
  */
