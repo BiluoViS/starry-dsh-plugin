@@ -112,8 +112,29 @@ export interface ResolveInjectionsRequest {
    */
   alreadyInjected?: string[];
   budget?: InjectionBudget;
+  recall?: InjectionRecall;
 }
 
+/**
+ * Per-request override of the book-level lexical-recall knobs (CONTRACT.md 3.7).
+ *
+ * The service already parsed and honoured these; the plugin simply had no way to
+ * express them, so the contract's promise that a host may tune recall centrally
+ * was unreachable from the only host there is. Omitted fields fall back to the
+ * book-level values.
+ *
+ * There is deliberately no `enabled` flag: recall always runs, because it fixes
+ * Chinese keyword matching rather than adding an optional feature. The service
+ * REJECTS a stale `enabled` with 400 instead of ignoring it -- silently
+ * accepting it would let a host believe recall was off while entries kept being
+ * injected.
+ */
+export interface InjectionRecall {
+  /** Drops near-zero-score noise. Must be >= 0. */
+  minScore?: number;
+  /** Caps how many recall-only entries one turn may add. Must be >= 0. */
+  maxCandidates?: number;
+}
 /** One worldbook entry the core selected for injection. */
 export interface ResolvedEntry {
   /** Book the entry came from (`card:embedded` for card-attached entries). */
@@ -146,12 +167,30 @@ export interface ResolvedCard {
   systemText: string;
 }
 
+/**
+ * Why a resolve produced what it produced (CONTRACT.md 6).
+ *
+ * An empty result has two very different causes, and only the host can tell the
+ * user which: nothing is bound to this workspace (a configuration state), or
+ * something is bound and no entry matched this turn (normal operation).
+ */
+export type ResolveOutcome = "noBinding" | "resolved";
+
 /** Response of the resolve call: what to inject, in injection order. */
 export interface ResolveInjectionsResult {
   /** The card to place in the host's system prompt, or null when none applies. */
   card: ResolvedCard | null;
   /** Entries to append, already ordered; may be empty. */
   entries: ResolvedEntry[];
+  /**
+   * Optional so an older service that predates the field still parses; treat an
+   * absent value as unknown rather than as "resolved", which would assert a
+   * configuration state nobody reported.
+   *
+   * Diagnostics only. Never branch injection on this -- what to inject is still
+   * decided by `card` and `entries` alone.
+   */
+  outcome?: ResolveOutcome;
 }
 
 /** Outcome classification the host adapter uses to decide fail-open behavior. */

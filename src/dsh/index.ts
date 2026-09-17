@@ -23,6 +23,7 @@
  * network error / a thrown listener → inject nothing and let the step proceed.
  * The middleware must never break the user's conversation.
  */
+import { homedir } from "node:os";
 import { dirname, join } from "node:path";
 import z from "@deepseek-ai/schemastery";
 import type { Context } from "@deepseek-ai/cordis";
@@ -32,6 +33,7 @@ import {
   DEFAULT_TIMEOUT_MS,
   EndpointDiscovery,
   checkHealth,
+  defaultEndpointFilePaths,
   pluginFingerprint,
   resolveInjections,
   writePendingAuth,
@@ -754,9 +756,19 @@ function isFailure(result: ResolveInjectionsResult | InjectionFailure): result i
   return (result as InjectionFailure).kind !== undefined;
 }
 
+/**
+ * Where to drop pending-auth when no discovery file exists yet.
+ *
+ * Calls the client helper rather than restating its first candidate. The copy
+ * this replaces had already drifted: it knew only win32 and a macOS path, so on
+ * Linux it wrote the marker under ~/Library, where the app never looks -- and
+ * the authorization dialog would simply never appear.
+ */
 function defaultFirstEndpointPath(): string {
-  // mirrors client defaultEndpointFilePaths()[0]
-  return process.platform === "win32"
-    ? join(process.env.APPDATA ?? "", "Starry", "endpoint.json")
-    : join(process.env.HOME ?? "", "Library", "Application Support", "Starry", "endpoint.json");
+  const [first] = defaultEndpointFilePaths();
+  // The list is only ever empty on win32 with APPDATA unset. Falling back to
+  // ~/.starry rather than "" keeps this a real directory to write beside: an
+  // empty string would resolve pending-auth.json to the process cwd, which the
+  // app never reads, reproducing the silent-no-dialog bug on a third platform.
+  return first ?? join(homedir(), ".starry", "endpoint.json");
 }

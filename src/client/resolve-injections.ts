@@ -177,7 +177,21 @@ export async function resolveInjections(
         message: "resolve response was not resolve-shaped",
       };
     }
-    return { card: body.card ?? null, entries: body.entries };
+    // `outcome` is forwarded, not dropped. The service sends it precisely so a
+    // host can distinguish "nothing is bound here" from "bound, nothing matched",
+    // and this client IS that host -- discarding it at the boundary destroyed the
+    // only reason the field exists. Unknown values are treated as absent rather
+    // than passed through, so a future enum member cannot reach the settings card
+    // as raw text.
+    const outcome =
+      body.outcome === "noBinding" || body.outcome === "resolved"
+        ? body.outcome
+        : undefined;
+    return {
+      card: body.card ?? null,
+      entries: body.entries,
+      ...(outcome === undefined ? {} : { outcome }),
+    };
   } catch {
     return { kind: "bad-request", status: 200, message: "resolve response was not valid JSON" };
   }

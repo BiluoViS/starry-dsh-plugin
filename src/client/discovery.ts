@@ -38,13 +38,33 @@ export const RESOLVE_INJECTIONS_PATH = "/v1/injections:resolve";
  */
 export const HEALTH_PATH = "/v1/health";
 
-/** Default discovery-file locations per platform. */
+/**
+ * Default discovery-file locations per platform.
+ *
+ * Must stay in step with the writer, `EndpointDiscoveryFile` in
+ * starry_injection_service: a path this list does not contain is a path the
+ * plugin cannot see, and because both seams fail open the symptom is not an
+ * error but a character that silently arrives without its card.
+ *
+ * Linux is listed explicitly. It used to fall into the darwin branch, so the
+ * only candidates were the macOS Application Support path and the ~/.starry
+ * fallback -- while the app writes under XDG. The two sets did not intersect,
+ * which made discovery on Linux always return null.
+ */
 export function defaultEndpointFilePaths(): string[] {
   const home = homedir();
   const candidates: string[] = [];
   if (process.platform === "win32") {
     const appData = process.env.APPDATA;
     if (appData) candidates.push(join(appData, "Starry", "endpoint.json"));
+  } else if (process.platform === "linux") {
+    // XDG first, exactly as the writer resolves it: $XDG_CONFIG_HOME/Starry
+    // when set and non-blank, otherwise ~/.config/Starry.
+    const configHome = process.env.XDG_CONFIG_HOME;
+    if (configHome && configHome.trim() !== "") {
+      candidates.push(join(configHome, "Starry", "endpoint.json"));
+    }
+    candidates.push(join(home, ".config", "Starry", "endpoint.json"));
   } else {
     candidates.push(join(home, "Library", "Application Support", "Starry", "endpoint.json"));
   }

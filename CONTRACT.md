@@ -297,6 +297,7 @@ Starry 主程序启动时（**不要求已登录**，理由见 §4.1）：
 ```
 macOS:   ~/Library/Application Support/Starry/endpoint.json
 Windows: %APPDATA%\Starry\endpoint.json
+Linux:   $XDG_CONFIG_HOME/Starry/endpoint.json（未设置或为空白则 ~/.config/Starry/endpoint.json）
 
 { "port": 44777, "apiKey": "sk-starry-xxxx" }
 ```
@@ -306,6 +307,7 @@ Windows: %APPDATA%\Starry\endpoint.json
 - 原子写（先写 `<path>.tmp` 再 rename），避免调用方读到半个文件。
 - 退出时只在文件仍指向自己这个实例（port + key 都匹配）才清理。**别人接管了就别删** —— 一个正在退出的进程不该让所有宿主都看不见那个健康的实例。
 - 端口被占用直接失败，不抢占、不杀进程。
+- Linux 路径此前**只在服务端定义、契约未记录**，插件侧误把 Linux 归入 darwin 分支，两边候选集合不相交，导致 Linux 上发现恒为 null；而两处接缝都 fail-open，用户看不到报错，只看到角色「忘了自己是谁」。契约补齐此项后两侧以本表为准。
 
 - key 撤销：app 内一键撤销 → 换新 key 重写发现文件；插件请求 401 → fail-open + 日志提示，下次探测自动换新。
 
@@ -347,7 +349,8 @@ app 侧记录授权清单（pluginId ↔ 时间），UI 可查、可一键撤销
   "entries": [
     { "book": "klbq-collapse", "uid": "3", "content": "…",
       "insertionOrder": -1, "key": "崩溃症" }
-  ]
+  ],
+  "outcome": "resolved"
 }
 ```
 
@@ -362,6 +365,7 @@ app 侧记录授权清单（pluginId ↔ 时间），UI 可查、可一键撤销
 - 卡内嵌世界书（ST 的 `character_book`）的 `book` 值恒为 `card:embedded`。它随卡隐式绑定，宿主永远不会在 `worldbookIds` 里点名它；漏加载会静默丢掉作者认为与角色不可分割的那部分设定。它排在 `worldbookIds` 之前，因此平手时优先于共享书。
 - `key` 是**本次命中的关键词，可以缺省** —— 常驻条目没有命中任何关键词，故不带该字段。它是展示用信息，**永远不是身份**；去重一律用 `uid`（同一条目下一轮可能由另一个关键词命中）。
 - `insertionOrder` 是条目的 canonical `insertion_order`，**升序**生效，**可以为负**（ST 的 `order` 在入站层取反）。
+- `outcome` 为 `"noBinding" | "resolved"`，回答「为什么是空的」。`entries` 为空有两种完全不同的成因：**该工作区什么都没绑**（配置状态，值得在诊断行里说出来），或**绑了但本轮没有条目命中**（正常运作）。缺少该字段时宿主报「无注入」说不清是哪一种 —— 一个从未配置过的绑定看起来和一个正常工作的一模一样，而宿主正是唯一能把这句话说给用户听的一侧。`card` 为 `null` 且 `entries` 为空时尤其需要它。宿主**不得**据此分支注入逻辑：它只用于状态展示与诊断，注入与否仍只看 `card` / `entries`。
 - **预算准入是整条保留或整条丢弃**，正文永不被截断，因此响应里**没有** `trimmed` 字段。一个结构上恒为 `false` 的标志比没有标志更糟：宿主会据此分支，并信任一个核心并不提供的保证。将来若真做部分准入，需要单独的显式形态（原长 / 保留长），而不是一个布尔。
 - **去重语义（硬约束）**：`alreadyInjected` 里出现过的条目**不得**再出现在 `entries` 中；**常驻条目（constant）同样受此约束**。宿主保证首步注入之后的每一步都带上完整排除集，因此常驻条目只在首次进入历史，之后不再重复 —— 这是 durable 注入架构（内容进会话日志、不随请求消失）的必然要求。
 - **去重时机（硬约束）**：排除必须发生在匹配与预算准入**之后**。若先剔掉排除集再跑预算，被排除条目原本占的额度会让出位置给一条本该被裁掉的条目，同一句话的注入结果会随历史长度漂移。
