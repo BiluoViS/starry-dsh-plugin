@@ -259,3 +259,61 @@ export interface InjectionHealth {
   /** When the reading was taken, epoch ms. */
   checkedAt: number;
 }
+
+/**
+ * One asset a profile binds (CONTRACT.md 7).
+ *
+ * `locator` is carried whole rather than as a bare id: the same character id
+ * can exist in both the device library and an account library, so "use whichever
+ * library is open" is precisely the path that quietly serves the wrong card.
+ */
+export interface BindingAsset {
+  locator: string;
+  role: string;
+  resourceType?: string;
+  resourceId?: string;
+}
+
+/** A named set of assets that can be attached to workspace paths. */
+export interface BindingProfile {
+  id: string;
+  name: string;
+  /** Whether this profile answers workspaces matching no explicit binding. */
+  isDefault: boolean;
+  assets: BindingAsset[];
+}
+
+/** One workspace path bound to a profile. */
+export interface WorkspaceBinding {
+  /** The normalization key matching compares against; not for display. */
+  normalizedPath: string;
+  profileId: string;
+  /**
+   * The path as the user typed it. Shown instead of `normalizedPath` because
+   * the key is case-folded on Windows and stripped of trailing separators --
+   * showing that back would look like the app had mangled their path.
+   */
+  displayPath?: string;
+  workspaceId?: string;
+}
+
+/**
+ * The read-only bindings view served on the loopback port.
+ *
+ * Read-only is structural, not a policy note: there is exactly one writer of
+ * bindings -- the Flutter control plane -- and the endpoint offers no way to
+ * become a second one. A host that wants a binding changed goes to the control
+ * plane that owns it.
+ */
+export interface BindingsView {
+  profiles: BindingProfile[];
+  workspaces: WorkspaceBinding[];
+  /**
+   * Wire values of the libraries currently open.
+   *
+   * A binding whose locator names a library absent from this list is the
+   * `library_unavailable` case: correctly configured, temporarily unusable.
+   * Carried so a diagnostics row can say *why* without probing.
+   */
+  openLibraries: string[];
+}

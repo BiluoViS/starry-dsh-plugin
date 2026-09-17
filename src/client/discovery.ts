@@ -39,6 +39,16 @@ export const RESOLVE_INJECTIONS_PATH = "/v1/injections:resolve";
 export const HEALTH_PATH = "/v1/health";
 
 /**
+ * The read-only bindings view (CONTRACT.md 7).
+ *
+ * Read-only by construction: there is one writer of bindings, the Flutter
+ * control plane, and this endpoint deliberately offers no way to become a
+ * second one. Used to show which card and books a workspace resolves to, so
+ * "no injection" can be explained instead of merely observed.
+ */
+export const BINDINGS_PATH = "/v1/bindings";
+
+/**
  * Default discovery-file locations per platform.
  *
  * Must stay in step with the writer, `EndpointDiscoveryFile` in

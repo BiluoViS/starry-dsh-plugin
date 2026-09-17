@@ -12,6 +12,7 @@ export {
   API_VERSION,
   RESOLVE_INJECTIONS_PATH,
   HEALTH_PATH,
+  BINDINGS_PATH,
   defaultEndpointFilePaths,
   writePendingAuth,
   pluginFingerprint,
@@ -22,6 +23,16 @@ export { resolveInjections, DEFAULT_TIMEOUT_MS } from "./resolve-injections.js";
 export type { InjectionCallOptions } from "./resolve-injections.js";
 export { checkHealth, DEFAULT_HEALTH_TIMEOUT_MS } from "./health.js";
 export type { HealthCheckOptions } from "./health.js";
+export {
+  fetchBindings,
+  isBindingsFailure,
+  DEFAULT_BINDINGS_TIMEOUT_MS,
+} from "./bindings.js";
+export type {
+  BindingsFetchOptions,
+  BindingsFailure,
+  BindingsFailureKind,
+} from "./bindings.js";
 export {
   CHARS_PER_TOKEN,
   BLOCK_OVERHEAD,
@@ -44,4 +55,10 @@ export type {
   InjectionHealthState,
   InjectionHealthAccount,
   InjectionHealthAssets,
+  ResolveOutcome,
+  InjectionRecall,
+  BindingsView,
+  BindingProfile,
+  BindingAsset,
+  WorkspaceBinding,
 } from "./types.js";

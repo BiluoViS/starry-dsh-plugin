@@ -33,6 +33,8 @@ import {
   DEFAULT_TIMEOUT_MS,
   EndpointDiscovery,
   checkHealth,
+  fetchBindings,
+  isBindingsFailure,
   defaultEndpointFilePaths,
   pluginFingerprint,
   resolveInjections,
@@ -128,7 +130,62 @@ const STARRY_SETTINGS_SCHEMA = z.object({
     message: "",
     checkedAt: 0,
   }),
+  /**
+   * What the current workspace resolves to, published for the settings card.
+   *
+   * Health answers "can I reach Starry"; this answers the question right after
+   * it -- "is anything actually bound here". A healthy service that injects
+   * nothing is indistinguishable from a broken one without this, so the card
+   * could only report a problem it could not explain.
+   *
+   * Flattened to scalars rather than nesting the wire view: the card only needs
+   * to render a line, and a settings document is a poor place to mirror a
+   * structure whose shape belongs to the protocol.
+   */
+  bindings: z.object({
+    /** `resolved` | `noBinding` | `unknown` -- never a wire enum verbatim. */
+    state: z.string().default("unknown"),
+    /** Name of the profile serving this workspace, when one does. */
+    profileName: z.string().default(""),
+    /** Whether the serving profile is the catch-all rather than an explicit bind. */
+    isDefault: z.boolean().default(false),
+    cards: z.number().default(0),
+    worldbooks: z.number().default(0),
+    /**
+     * Assets whose library is closed: configured correctly, unusable right now.
+     * Separated because the advice is "open the library", not "bind something".
+     */
+    unavailable: z.number().default(0),
+    message: z.string().default(""),
+    checkedAt: z.number().default(0),
+  }).default({
+    state: "unknown",
+    profileName: "",
+    isDefault: false,
+    cards: 0,
+    worldbooks: 0,
+    unavailable: 0,
+    message: "",
+    checkedAt: 0,
+  }),
 });
+/**
+ * One bindings reading, before it is flattened into the settings document.
+ *
+ * `state` is this adapter's own vocabulary, not the wire enum: `unknown`
+ * means "could not ask", which has no wire counterpart because the wire only
+ * speaks when the question got through.
+ */
+interface BindingsReading {
+  state: "resolved" | "noBinding" | "unknown";
+  profileName?: string;
+  isDefault?: boolean;
+  cards?: number;
+  worldbooks?: number;
+  unavailable?: number;
+  message?: string;
+  checkedAt: number;
+}
 /** Runtime settings read from either the composition entry or live settings. */
 interface StarrySettings {
   injectRatio: number;
@@ -352,6 +409,110 @@ export function apply(ctx: Context, config: Config) {
       apiKey: endpoint.apiKey,
     });
     await publishHealth(health);
+    // Only ask what is bound once the service answered at all: on an offline
+    // endpoint the bindings read would fail the same way and overwrite a
+    // specific reason ("no endpoint published") with a vaguer one.
+    if (health.state === "ready") {
+      await probeBindings(endpoint);
+    } else {
+      await publishBindings({
+        state: "unknown",
+        message: `service ${health.state}`,
+        checkedAt: Date.now(),
+      });
+    }
+  };
+
+  /**
+   * Publish what the current workspace resolves to.
+   *
+   * Deliberately does NOT re-implement path matching. `normalizedPath` is
+   * case-folded and separator-stripped by the side that owns the binding
+   * database, so comparing a raw host path against it here would be a second
+   * normalizer -- and the two would disagree on exactly the inputs that matter
+   * (a drive-letter case difference, a trailing separator). Instead this reports
+   * the default profile plus the total counts, which is what the card can state
+   * truthfully without owning normalization.
+   */
+  let lastBindingsKey = "";
+  const publishBindings = async (reading: BindingsReading): Promise<void> => {
+    const settings = adapter.settings;
+    if (settings === undefined) return;
+    const key = [
+      reading.state,
+      reading.profileName ?? "",
+      reading.isDefault ?? false,
+      reading.cards ?? -1,
+      reading.worldbooks ?? -1,
+      reading.unavailable ?? -1,
+      reading.message ?? "",
+    ].join("\u0000");
+    if (key === lastBindingsKey) return;
+    lastBindingsKey = key;
+    try {
+      await settings.update(STARRY_SETTINGS_NAMESPACE, {
+        bindings: {
+          state: reading.state,
+          profileName: reading.profileName ?? "",
+          isDefault: reading.isDefault ?? false,
+          cards: reading.cards ?? 0,
+          worldbooks: reading.worldbooks ?? 0,
+          unavailable: reading.unavailable ?? 0,
+          message: reading.message ?? "",
+          checkedAt: reading.checkedAt,
+        },
+      });
+    } catch (error) {
+      adapter.logger.warn(`starry: could not publish bindings: ${message(error)}`);
+    }
+  };
+
+  const probeBindings = async (endpoint: { baseUrl: string; apiKey: string }): Promise<void> => {
+    const view = await fetchBindings({
+      baseUrl: endpoint.baseUrl,
+      apiKey: endpoint.apiKey,
+    });
+    const checkedAt = Date.now();
+    if (isBindingsFailure(view)) {
+      await publishBindings({
+        state: "unknown",
+        ...(view.message === undefined ? {} : { message: view.message }),
+        checkedAt,
+      });
+      return;
+    }
+
+    // The catch-all is what an unbound workspace actually gets, so it is the
+    // honest thing to name when this side cannot match paths. Derived before the
+    // emptiness check so the guard and the value are the same expression:
+    // `profiles.length === 0` does not narrow `profiles[0]`, and asserting
+    // it away would be the same shortcut that hid the endpoint-path bug.
+    const serving = view.profiles.find((profile) => profile.isDefault) ?? view.profiles[0];
+    if (serving === undefined) {
+      // Reachable and answering, with nothing configured. Distinct from
+      // `unknown`: the advice is "bind a card", not "check the connection".
+      await publishBindings({ state: "noBinding", checkedAt });
+      return;
+    }
+
+    const open = new Set(view.openLibraries);
+    const assets = serving.assets;
+    await publishBindings({
+      state: "resolved",
+      profileName: serving.name,
+      isDefault: serving.isDefault,
+      cards: assets.filter((asset) => asset.role === "card").length,
+      worldbooks: assets.filter((asset) => asset.role === "worldbook").length,
+      // A locator naming a closed library is configured correctly but unusable
+      // now; counted separately because the fix is to open the library.
+      unavailable: assets.filter((asset) => {
+        const library = libraryOfLocator(asset.locator);
+        // An unparseable locator is not "closed" -- it is broken, and counting
+        // it here would send the user to open a library that does not exist.
+        return library !== null && !open.has(library);
+      }).length,
+      checkedAt,
+    });
   };
 
   /** The call options for this moment, or null when Starry is not reachable (fail-open). */
@@ -771,4 +932,26 @@ function defaultFirstEndpointPath(): string {
   // empty string would resolve pending-auth.json to the process cwd, which the
   // app never reads, reproducing the silent-no-dialog bug on a third platform.
   return first ?? join(homedir(), ".starry", "endpoint.json");
+}
+
+/**
+ * The library segment of a locator, or null when it does not parse.
+ *
+ * A locator is `<library>#<type>/<id>` and the library ITSELF may contain a
+ * `#` (`account#<hash>`), so the split must come from the right of the type
+ * separator rather than the first `#`. Splitting on the first one reports every
+ * account-library asset as unavailable, because `account` alone never appears
+ * in `openLibraries` -- the wire value is `account#<hash>`.
+ *
+ * Mirrors `libraryOfLocator` in starry_injection_service. Duplicated rather
+ * than derived because the locator grammar is part of the wire contract, not of
+ * either implementation; if the grammar changes, both sides change.
+ */
+export function libraryOfLocator(locator: string): string | null {
+  const slash = locator.lastIndexOf("/");
+  if (slash <= 0) return null;
+  const head = locator.slice(0, slash);
+  const hash = head.lastIndexOf("#");
+  if (hash <= 0) return null;
+  return head.slice(0, hash);
 }

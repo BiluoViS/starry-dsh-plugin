@@ -23,15 +23,16 @@ Starry 不碰真实 LLM 调用、不存对话内容。
 |---|---|---|
 | POST | `/v1/injections:resolve` | 返回**注入计划**（角色卡文本 + 世界书条目），宿主自己把内容落进会话日志与系统提示词 |
 | GET | `/v1/health` | 返回服务与登录状态，供宿主渲染状态条（见 §1.1） |
+| GET | `/v1/bindings` | 返回**只读**绑定视图（档案、工作区绑定、已打开的库），供宿主说明「为什么没有注入」（见 §1.2）
 
-请求头（两个端点相同）：
+请求头（三个端点相同）：
 
 ```
 POST http://127.0.0.1:<port>/v1/injections:resolve
 Host: 127.0.0.1                     # 回环校验，防 DNS rebinding
 Authorization: Bearer <starry-platform-key>
 X-Starry-Api-Version: 1             # 契约版本；不匹配 → 400
-Content-Type: application/json      # 仅 resolve 需要；health 无请求体
+Content-Type: application/json      # 仅 resolve 需要；health / bindings 无请求体
 ```
 
 `<port>` 来自发现文件（见 §4），默认 44777。
@@ -68,6 +69,34 @@ Content-Type: application/json      # 仅 resolve 需要；health 无请求体
 **为什么需要这个端点**：resolve 全链路 fail-open（§7），失败时静默放行、只留一行没人看的日志。用户看到的是角色突然忘了自己是谁，而无从判断是没开 app、没登录，还是 key 过期。这四种情形的处置完全不同，所以单独开一个端点把它们区分开。
 
 **探测由插件服务端执行**：浏览器侧是 web 平台模块，够不到回环端口；服务端能测但没有 UI。两边唯一已共享的通道是 `starry` settings namespace，所以能测的一侧把读数发布给能画的一侧。频率为启动一次 + 60s 定时 + **resolve 失败后立即重探**（那正是用户即将察觉异常的时刻，状态条不该还停在 50 秒前的「已连接」）。
+
+### 1.2 `GET /v1/bindings`：只读绑定视图
+
+回答 health 之后的下一个问题。health 说「能不能连上 Starry」，本端点说「这个工作区到底绑了什么、现在能不能服务」。缺了它，设置卡只能报告一个「服务健康但什么都没注入」的状态 —— 那看起来像 Starry 的 bug，实际上多半只是没绑卡。
+
+```json
+200
+{
+  "profiles": [
+    { "id": "p1", "name": "Default", "isDefault": true,
+      "assets": [ { "locator": "local#character/card-1", "role": "card",
+                    "resourceType": "character", "resourceId": "card-1" } ] }
+  ],
+  "workspaces": [
+    { "normalizedPath": "d:\\proj", "profileId": "p1", "displayPath": "D:\\Proj\\" }
+  ],
+  "openLibraries": ["local"]
+}
+```
+
+- **只读是结构性的，不是策略说明**。绑定只有一个写入方 —— 拥有安装级数据库的 Flutter 控制面。本端点刻意不提供任何写入面：所有写动词回 **405**（`allow: GET`），且不存在 `/v1/bindings:save` 之类的兄弟路径（回 404）。理由具体而非理论：插件自带的 `settings.bindings` 侧文件已经与自己的会话日志竞争过一次，其文档记下了后果（fork 不跟随、删除留孤儿、两个写入方对「哪个是当前」各执一词）。在这一层再开一个写入面会复现同样的形状，而这里的分歧表现为**加载了错误的角色卡**，不是一条报错。
+- `locator` **整条保留**，不拆成裸 id。同一个 character id 可以同时存在于设备库和账号库，「用当前打开的那个库」正是会静默服务错卡的路径；把库留在值里，才能把「绑定指向一个已关闭的库」**报告**出来而不是悄悄重定向。
+- `resourceType` / `resourceId` 是**可选**的解码结果，locator 无法解析时服务端省略它们。消费方不得据此过滤条目 —— 一条指向无法解析 locator 的绑定，恰恰是最值得显示给用户的那条。
+- `normalizedPath` 是匹配键，**不用于展示**；展示用 `displayPath`。键在 Windows 上做了大小写折叠并去掉了尾部分隔符，把它回显给用户会显得像 app 弄坏了他的路径。
+- **消费方不要自己实现路径匹配**。归一化规则归拥有绑定数据库的那一侧所有；在客户端复制一份就等于有了第二个归一化器，而两者恰好会在最要紧的输入上分歧（盘符大小写、尾部分隔符）。
+- `openLibraries` 用**库的 wire 值**，账号库形如 `account#<hash>`，**不是**裸 `account`。因此从 locator 取库名必须**从类型分隔符右侧**回退查找 `#`（`<library>#<type>/<id>`，而库本身可含 `#`）；按第一个 `#` 切分会把所有账号库资产误判为「库已关闭」，从而提示用户去打开一个本来就开着的库。
+- 一条 locator 命名了不在 `openLibraries` 里的库，即 `library_unavailable`：**配置正确，暂时不可用**，处置建议是「打开该库」而不是「去绑一个」。
+- 「什么都没绑」与「问不到」必须区分。两者都渲染成空面板，但建议相反（去绑卡 / 去查连接）。把它们合成一个，就复现了 §6 的 `outcome` 专门要消除的那种含混。
 
 ## 2. 请求体 [one-way]
 
