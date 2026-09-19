@@ -10,6 +10,9 @@
 - 世界书条目必须作为带 `source.kind = "starry"` 的 `user/message` 会话事件进入宿主日志；角色卡必须进入 `starry:character-card` section。
 - 所有注入失败均 fail-open：不注入，但不得阻断正常对话。
 - 对话内容不离开本机；插件不读取 LLM key。
+- **服务端在 `D:\Starry-1.07\starry_injection_service`(Dart),与本仓是协议两端。**
+  改协议必须两侧一起改,并实际跑一次端到端注入 —— 两侧各自单测全绿也可能契约
+  对不上。服务端那侧的约束见它自己的 `AGENTS.md`。
 - `src/client/types.ts` 是宿主无关协议。显式 `characterCardId/worldbookIds` 只服务非 DSH 调用方，不得重新接回 DSH 配置或 session storage。
 
 禁止恢复：
