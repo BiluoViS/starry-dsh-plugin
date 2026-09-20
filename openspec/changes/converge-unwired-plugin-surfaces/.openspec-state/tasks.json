@@ -1,7 +1,7 @@
 {
   "version": 4,
-  "tasksRevision": "3bf509976e61e4ab282941b8ef8ab2fa14a88154e14317ac5c7d3173f34a1a34",
-  "reconciledAt": "2026-09-20T02:50:46.764Z",
+  "tasksRevision": "c57bcecdd0286a240ca93acf5957b814533bc176807b21af36ee8886be59d57e",
+  "reconciledAt": "2026-09-20T03:17:53.504Z",
   "tasks": {
     "task_846bd5ef9e4208aa0b856caf": {
       "id": "task_846bd5ef9e4208aa0b856caf",
@@ -42,13 +42,26 @@
       ],
       "ordinal": 2,
       "description": "1.2 Re-read `src/client/types.ts:115,119-135` and confirm the DSH adapter still never populates `recall`",
-      "sourceClaim": "pending",
+      "sourceClaim": "in_progress",
       "sourceFingerprint": "3b8ae658a7dde40a7615c8d2fd039a89694c33e02918e52b614a30a8e2dedf4b",
-      "state": "pending",
-      "evidence": [],
+      "state": "verified",
+      "evidence": [
+        {
+          "id": "87c13bde-ce4e-44e4-8194-28f070d403e3",
+          "kind": "analysis",
+          "source": "executed",
+          "summary": "Confirmed at HEAD 9658062 (before this change): src/client/types.ts:115 declares recall?: InjectionRecall and :132-137 defines InjectionRecall{minScore,maxCandidates}, but rg over src/dsh/index.ts, src/dsh/inject.ts and src/client/resolve-injections.ts returns ZERO matches for 'recall' -- exit 1, no match. The DSH adapter never populated it, so the type promised data the DSH path never sent. Finding confirmed before being fixed.",
+          "command": "rg -n \"recall\" src/dsh/index.ts src/dsh/inject.ts src/client/resolve-injections.ts",
+          "workingDirectory": ".",
+          "workingDirectoryScope": "workspace",
+          "exitCode": 1,
+          "commitHash": "9658062",
+          "recordedAt": "2026-09-20T03:17:33.984Z"
+        }
+      ],
       "evidenceCorrections": [],
       "reconciliation": "matched",
-      "updatedAt": "2026-09-20T02:48:43.498Z"
+      "updatedAt": "2026-09-20T03:17:53.504Z"
     },
     "task_00d578f0926c98c3a893de38": {
       "id": "task_00d578f0926c98c3a893de38",

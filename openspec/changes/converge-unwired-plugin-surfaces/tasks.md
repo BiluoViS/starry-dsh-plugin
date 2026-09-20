@@ -1,7 +1,7 @@
 ## 1. Re-establish the evidence
 
 - [~] 1.1 Re-search for `.outcome` and confirm the only matches remain `src/client/resolve-injections.ts:186-193`, with no consumer anywhere
-- [ ] 1.2 Re-read `src/client/types.ts:115,119-135` and confirm the DSH adapter still never populates `recall`
+- [~] 1.2 Re-read `src/client/types.ts:115,119-135` and confirm the DSH adapter still never populates `recall`
 - [ ] 1.3 Diff `src/client/discovery.ts:64-84` against `lib/client/discovery.js:53-76` and record exactly how they differ
 - [ ] 1.4 Diff `src/dsh/index.ts:928-935` against `lib/dsh/index.js:760-767` for `defaultFirstEndpointPath` and record the difference
 - [ ] 1.5 Determine which load routes reach the source and which reach the compiled copy, so the real-world effect of 1.3-1.4 is known rather than assumed
