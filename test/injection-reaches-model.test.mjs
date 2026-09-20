@@ -423,6 +423,108 @@ test("a tool continuation claims nothing and injects nothing", async () => {
   assert.deepEqual(result, decision);
 });
 
+/**
+ * The two wired boundary fields, driven through the production seams against the
+ * real service -- the only place that can show they actually travel.
+ */
+test("the recall override reaches the service on the worldbook call only", async () => {
+  // A fresh apply with the knobs set, so this pins what the seam SENDS rather
+  // than what a helper returns in isolation.
+  const localSeams = new Map();
+  const ctx = makeCtx();
+  ctx.on = (event, listener) => {
+    localSeams.set(event, listener);
+    return () => {};
+  };
+  apply(ctx, {
+    endpointFile: join(scratch, "endpoint.json"),
+    injectRatio: 0.7,
+    recallMinScore: 0.3,
+    recallMaxCandidates: 2,
+  });
+
+  const agent = makeAgent();
+  const cardSeam = localSeams.get("system-prompt/assemble");
+  await cardSeam({}, { agent }, async () => ({
+    sections: [{ name: "host:base", text: "x" }],
+    variables: { model: CURRENT_STEP_MODEL },
+  }));
+
+  // The card call selects no entries, so tuning recall there would be noise.
+  const cardRequest = resolveRequests.at(-1);
+  assert.equal(cardRequest?.probe, undefined);
+  assert.equal(cardRequest?.recall, undefined);
+
+  const claimed = [userMessage("宕╂簝鐥囨槸浠€涔堬紵")];
+  const decision = { kind: "enter", messages: [...claimed] };
+  const result = await localSeams.get("agent/pre-step")(
+    { agent, messages: claimed },
+    async () => decision,
+  );
+
+  // The service ACCEPTED it: a rejected body would come back 400 and the seam
+  // would fail open with nothing injected.
+  assert.ok(
+    result.messages.length > claimed.length,
+    `recall override was not accepted; warnings: ${JSON.stringify(warnings)}`,
+  );
+  assert.deepEqual(resolveRequests.at(-1)?.recall, { minScore: 0.3, maxCandidates: 2 });
+});
+
+test("no recall knobs means no recall field on the wire", async () => {
+  // The default `apply` from `before` has no knobs set. An absent field lets each
+  // book keep its own recallPolicy; sending one the user never chose would
+  // override an author who deliberately tuned a book.
+  const agent = makeAgent();
+  await assembleStep(agent);
+  const claimed = [userMessage("宕╂簝鐥囨槸浠€涔堬紵")];
+  const decision = { kind: "enter", messages: [...claimed] };
+
+  await seams.get("agent/pre-step")({ agent, messages: claimed }, async () => decision);
+
+  const request = resolveRequests.at(-1);
+  assert.ok(request !== undefined);
+  assert.equal(request.probe !== undefined, true, "expected the worldbook call");
+  assert.equal("recall" in request, false, JSON.stringify(request));
+});
+
+test("an unbound workspace stays fail-open while outcome is consumed", async () => {
+  // The service answers `noBinding` for this workspace and `resolved` with zero
+  // entries for a bound one that matched nothing. Both look identical on screen,
+  // and the host is the only side that can tell the user which it was.
+  //
+  // What is pinned here is the property the seam is judged on: reading `outcome`
+  // must not change the conversation. AGENTS.md section 1 makes fail-open
+  // unconditional, and a diagnostic is exactly the kind of addition that quietly
+  // introduces a throwing path -- `publishBindings` is therefore not awaited and
+  // swallows its own failures. Here the settings service is absent entirely,
+  // which is the headless case and the harshest version of that test.
+  const agent = makeAgent(UNBOUND_SESSION);
+  await assembleStep(agent);
+  const claimed = [userMessage("宕╂簝鐥囨槸浠€涔堬紵")];
+  const decision = { kind: "enter", messages: [...claimed] };
+  const before = warnings.length;
+
+  const result = await seams.get("agent/pre-step")(
+    { agent, messages: claimed },
+    async () => decision,
+  );
+
+  // Unchanged conversation: no entries added, nothing dropped, still `enter`.
+  assert.equal(result.kind, "enter");
+  assert.equal(result.messages.length, claimed.length);
+  assert.equal(result.messages[0].content[0].text, "宕╂簝鐥囨槸浠€涔堬紵");
+
+  // And no injection failure was logged: `noBinding` is a legitimate answer, not
+  // an error, so consuming it must not start reporting one.
+  const added = warnings.slice(before);
+  assert.deepEqual(
+    added.filter((line) => line.includes("threw")),
+    [],
+    JSON.stringify(added),
+  );
+});
+
 test("a non-enter decision is passed through", async () => {
   const seam = seams.get("agent/pre-step");
   const decision = { kind: "halt" };

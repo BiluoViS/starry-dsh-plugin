@@ -44,6 +44,7 @@ import type {
   InjectionBudget,
   InjectionFailure,
   InjectionHealth,
+  InjectionRecall,
   ResolveInjectionsResult,
   ResolvedCard,
 } from "../client/index.js";
@@ -101,6 +102,24 @@ const STARRY_SETTINGS_SCHEMA = z.object({
    */
   baseUrl: z.string().default(""),
   apiKey: z.string().default(""),
+  /**
+   * Lexical-recall reach, forwarded to the service per request.
+   *
+   * The service already parses and honours these; the plugin simply had no way
+   * to express them, so the CONTRACT.md promise that a host may tune recall
+   * centrally was unreachable from the only host there is.
+   *
+   * Both default to -1 meaning "say nothing", because 0 is a MEANINGFUL value
+   * on the wire: minScore 0 keeps near-zero noise, and maxCandidates 0 stops
+   * recall-only entries entirely. Defaulting to 0 would silently impose a
+   * policy the user never chose and override each book's own recallPolicy.
+   *
+   * There is deliberately no enabled flag: recall always runs, because it fixes
+   * Chinese keyword matching rather than adding an optional feature, and the
+   * service rejects a stale one with 400 instead of ignoring it.
+   */
+  recallMinScore: z.number().min(-1).default(-1),
+  recallMaxCandidates: z.number().min(-1).default(-1),
   /**
    * Last health reading, written by this adapter and read by the settings card.
    *
@@ -189,6 +208,8 @@ interface BindingsReading {
 /** Runtime settings read from either the composition entry or live settings. */
 interface StarrySettings {
   injectRatio: number;
+  recallMinScore: number;
+  recallMaxCandidates: number;
   /** Manual endpoint override; empty means "use discovery". */
   baseUrl: string;
   apiKey: string;
@@ -196,6 +217,8 @@ interface StarrySettings {
 
 interface StoredStarrySettings {
   injectRatio?: number;
+  recallMinScore?: number;
+  recallMaxCandidates?: number;
   baseUrl?: string;
   apiKey?: string;
 }
@@ -203,6 +226,8 @@ interface StoredStarrySettings {
 function resolveSettings(stored: StoredStarrySettings): StarrySettings {
   return {
     injectRatio: stored.injectRatio ?? DEFAULT_INJECT_RATIO,
+    recallMinScore: stored.recallMinScore ?? -1,
+    recallMaxCandidates: stored.recallMaxCandidates ?? -1,
     baseUrl: stored.baseUrl ?? "",
     apiKey: stored.apiKey ?? "",
   };
@@ -700,7 +725,11 @@ export function apply(ctx: Context, config: Config) {
         const options = endpointOrFailOpen();
         if (options === null) return decision;
 
-        const budget = buildBudget(adapter, agent, source().injectRatio);
+        const active = source();
+        const budget = buildBudget(adapter, agent, active.injectRatio);
+        // Recall tuning belongs on this call only: it governs which worldbook
+        // entries are selected, and the card call does no entry selection.
+        const recall = recallFields(active);
         const plan = planOrNull(
           await resolveInjections({
             ...workspaceFields(adapter, agent),
@@ -708,10 +737,30 @@ export function apply(ctx: Context, config: Config) {
             probe,
             alreadyInjected: [...scanInjectedKeys(agent.session)],
             ...budget === undefined ? {} : { budget },
+            ...recall === undefined ? {} : { recall },
           }, options),
           "step",
         );
-        if (plan === null || plan.entries.length === 0) return decision;
+        if (plan === null) return decision;
+        // `outcome` is the service's answer to "why is this empty", and the host
+        // is the only side that can say it to the user. An empty result has two
+        // causes that look identical on screen -- nothing is bound to this
+        // workspace, or something is bound and no entry matched this turn -- so
+        // without this the settings card could report a problem it could not
+        // explain. Measured against the real service: a bound workspace with no
+        // match answers `resolved` with zero entries, an unbound one answers
+        // `noBinding` with zero entries.
+        //
+        // Diagnostics only. The injection decision below still reads `entries`
+        // alone, which CONTRACT.md requires: branching injection on this field
+        // would act on a configuration state rather than on what the service
+        // actually selected. Not awaited, and `publishBindings` swallows its own
+        // failures, so a diagnostic can never become a path that blocks a
+        // conversation (AGENTS.md section 1, fail-open).
+        if (plan.outcome === "noBinding") {
+          void publishBindings({ state: "noBinding", checkedAt: Date.now() });
+        }
+        if (plan.entries.length === 0) return decision;
 
         const at = insertionIndex(decision.messages, claimed);
         const injected = plan.entries.map(entryToUserMessage);
@@ -754,6 +803,44 @@ export function apply(ctx: Context, config: Config) {
   // scope reports the namespace as `unavailable` forever. Listeners and
   // effects are already disposed with the fiber, so there is nothing to
   // return.
+}
+
+/**
+ * The per-request recall override, or undefined when the host states no policy.
+ *
+ * Omitted entirely unless a knob was actually set: an absent field falls back to
+ * each book's own recallPolicy, which is the correct default. Sending a value
+ * the user never chose would override an author who deliberately tuned a book.
+ *
+ * -1 is this adapter's "unset" marker and never reaches the wire. It cannot be
+ * 0, which is a real setting the service honours (maxCandidates 0 stops
+ * recall-only entries; minScore 0 keeps everything).
+ *
+ * Exported for the test that pins exactly which combinations travel.
+ */
+export function recallFields(settings: {
+  recallMinScore?: number;
+  recallMaxCandidates?: number;
+}): InjectionRecall | undefined {
+  const recall: InjectionRecall = {};
+  const minScore = settings.recallMinScore;
+  const maxCandidates = settings.recallMaxCandidates;
+  // Negative means unset. Non-finite is a corrupt settings file rather than a
+  // policy, and forwarding NaN would draw a 400 the fail-open path would then
+  // swallow -- the user would see no injection with nothing explaining why.
+  if (typeof minScore === "number" && Number.isFinite(minScore) && minScore >= 0) {
+    recall.minScore = minScore;
+  }
+  if (
+    typeof maxCandidates === "number"
+    && Number.isFinite(maxCandidates)
+    && maxCandidates >= 0
+  ) {
+    // The service requires an integer count; round rather than reject so a
+    // hand-edited 3.0 in YAML still works.
+    recall.maxCandidates = Math.round(maxCandidates);
+  }
+  return Object.keys(recall).length === 0 ? undefined : recall;
 }
 
 /** Flatten any thrown value to a log line. */
