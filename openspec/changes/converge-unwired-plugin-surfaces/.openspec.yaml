@@ -1,0 +1,4 @@
+schema: spec-driven
+created: 2026-09-20
+goal: Make every surface the plugin declares or produces either wired or gone,
+  with one source of truth per path
