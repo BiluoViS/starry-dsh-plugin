@@ -1,0 +1,668 @@
+{
+  "version": 4,
+  "tasksRevision": "3bf509976e61e4ab282941b8ef8ab2fa14a88154e14317ac5c7d3173f34a1a34",
+  "reconciledAt": "2026-09-20T02:50:46.764Z",
+  "tasks": {
+    "task_846bd5ef9e4208aa0b856caf": {
+      "id": "task_846bd5ef9e4208aa0b856caf",
+      "taskKey": "1.1",
+      "file": "openspec/changes/converge-unwired-plugin-surfaces/tasks.md",
+      "sectionPath": [
+        "1. Re-establish the evidence"
+      ],
+      "ordinal": 1,
+      "description": "1.1 Re-search for `.outcome` and confirm the only matches remain `src/client/resolve-injections.ts:186-193`, with no consumer anywhere",
+      "sourceClaim": "in_progress",
+      "sourceFingerprint": "bd65ecd585c63ea1d6020a93aca5531e40bbd6da7f11a15d27f111169d2a1483",
+      "state": "verified",
+      "evidence": [
+        {
+          "id": "769d41f8-7421-49d6-a83f-056f35920a6e",
+          "kind": "analysis",
+          "source": "executed",
+          "summary": "rg -n \"outcome\" over src/ test/ client/ CONTRACT.md at HEAD 9658062: only src/client/resolve-injections.ts:180-193 handles it (parse + forward) plus the declaration at src/client/types.ts:193. No consumer reads the resolve result's outcome; src/dsh/index.ts never references it. Finding confirmed unchanged.",
+          "command": "rg -n \"outcome\" src test client CONTRACT.md",
+          "workingDirectory": ".",
+          "workingDirectoryScope": "workspace",
+          "exitCode": 0,
+          "commitHash": "9658062",
+          "recordedAt": "2026-09-20T02:50:05.530Z"
+        }
+      ],
+      "evidenceCorrections": [],
+      "reconciliation": "matched",
+      "updatedAt": "2026-09-20T02:50:46.764Z"
+    },
+    "task_b4ea7cdf5ce9d01eb4464c9e": {
+      "id": "task_b4ea7cdf5ce9d01eb4464c9e",
+      "taskKey": "1.2",
+      "file": "openspec/changes/converge-unwired-plugin-surfaces/tasks.md",
+      "sectionPath": [
+        "1. Re-establish the evidence"
+      ],
+      "ordinal": 2,
+      "description": "1.2 Re-read `src/client/types.ts:115,119-135` and confirm the DSH adapter still never populates `recall`",
+      "sourceClaim": "pending",
+      "sourceFingerprint": "3b8ae658a7dde40a7615c8d2fd039a89694c33e02918e52b614a30a8e2dedf4b",
+      "state": "pending",
+      "evidence": [],
+      "evidenceCorrections": [],
+      "reconciliation": "matched",
+      "updatedAt": "2026-09-20T02:48:43.498Z"
+    },
+    "task_00d578f0926c98c3a893de38": {
+      "id": "task_00d578f0926c98c3a893de38",
+      "taskKey": "1.3",
+      "file": "openspec/changes/converge-unwired-plugin-surfaces/tasks.md",
+      "sectionPath": [
+        "1. Re-establish the evidence"
+      ],
+      "ordinal": 3,
+      "description": "1.3 Diff `src/client/discovery.ts:64-84` against `lib/client/discovery.js:53-76` and record exactly how they differ",
+      "sourceClaim": "pending",
+      "sourceFingerprint": "d93495b300432242fdd06f78707b0897dd1e83fbe2c26d72527b8cc311c3dff2",
+      "state": "pending",
+      "evidence": [],
+      "evidenceCorrections": [],
+      "reconciliation": "matched",
+      "updatedAt": "2026-09-20T02:48:43.498Z"
+    },
+    "task_6692b97d175eceb30bf86fb1": {
+      "id": "task_6692b97d175eceb30bf86fb1",
+      "taskKey": "1.4",
+      "file": "openspec/changes/converge-unwired-plugin-surfaces/tasks.md",
+      "sectionPath": [
+        "1. Re-establish the evidence"
+      ],
+      "ordinal": 4,
+      "description": "1.4 Diff `src/dsh/index.ts:928-935` against `lib/dsh/index.js:760-767` for `defaultFirstEndpointPath` and record the difference",
+      "sourceClaim": "pending",
+      "sourceFingerprint": "6d67622ca47fb8d3359341b13b3f536afccc6fbeb18d611164e4dd1af941ca41",
+      "state": "pending",
+      "evidence": [],
+      "evidenceCorrections": [],
+      "reconciliation": "matched",
+      "updatedAt": "2026-09-20T02:48:43.498Z"
+    },
+    "task_6f57c83ca4bb4c1b6e574cb6": {
+      "id": "task_6f57c83ca4bb4c1b6e574cb6",
+      "taskKey": "1.5",
+      "file": "openspec/changes/converge-unwired-plugin-surfaces/tasks.md",
+      "sectionPath": [
+        "1. Re-establish the evidence"
+      ],
+      "ordinal": 5,
+      "description": "1.5 Determine which load routes reach the source and which reach the compiled copy, so the real-world effect of 1.3-1.4 is known rather than assumed",
+      "sourceClaim": "pending",
+      "sourceFingerprint": "e262e34426c242656b36e9255757d8d18ceb95fbd2586dc8e1a2484f2a67e7e1",
+      "state": "pending",
+      "evidence": [],
+      "evidenceCorrections": [],
+      "reconciliation": "matched",
+      "updatedAt": "2026-09-20T02:48:43.498Z"
+    },
+    "task_116a57cfc713c6b9bea6279b": {
+      "id": "task_116a57cfc713c6b9bea6279b",
+      "taskKey": "1.6",
+      "file": "openspec/changes/converge-unwired-plugin-surfaces/tasks.md",
+      "sectionPath": [
+        "1. Re-establish the evidence"
+      ],
+      "ordinal": 6,
+      "description": "1.6 Record the baseline: `tsc --noEmit` at zero diagnostics, suite at 108 cases",
+      "sourceClaim": "pending",
+      "sourceFingerprint": "9ace2343289914bdd6adb90ab9f8bc14a458ae9ae4722dc9a72c6a3722a1e33a",
+      "state": "pending",
+      "evidence": [],
+      "evidenceCorrections": [],
+      "reconciliation": "matched",
+      "updatedAt": "2026-09-20T02:48:43.498Z"
+    },
+    "task_1692b6bcd0dea6d27fc1a220": {
+      "id": "task_1692b6bcd0dea6d27fc1a220",
+      "taskKey": "2.1",
+      "file": "openspec/changes/converge-unwired-plugin-surfaces/tasks.md",
+      "sectionPath": [
+        "2. Establish the external picture before deciding anything"
+      ],
+      "ordinal": 7,
+      "description": "2.1 For `outcome`: determine whether any external DSH consumer reads it. Absence of an internal consumer is evidence about this repository only",
+      "sourceClaim": "pending",
+      "sourceFingerprint": "0015bff2775ff8397ff6bdef1bc3f56a8813255beead7fd69d399dd06c82ec59",
+      "state": "pending",
+      "evidence": [],
+      "evidenceCorrections": [],
+      "reconciliation": "matched",
+      "updatedAt": "2026-09-20T02:48:43.498Z"
+    },
+    "task_df84fcbecbd6b45eba042a5d": {
+      "id": "task_df84fcbecbd6b45eba042a5d",
+      "taskKey": "2.2",
+      "file": "openspec/changes/converge-unwired-plugin-surfaces/tasks.md",
+      "sectionPath": [
+        "2. Establish the external picture before deciding anything"
+      ],
+      "ordinal": 8,
+      "description": "2.2 For `recall`: confirm the server side genuinely supports it and determine what populating it would require on the Dart side",
+      "sourceClaim": "pending",
+      "sourceFingerprint": "ca6c6eb18612430315243d33d361c4abdd07b02517f0287f1df7a42e5ca0cb3d",
+      "state": "pending",
+      "evidence": [],
+      "evidenceCorrections": [],
+      "reconciliation": "matched",
+      "updatedAt": "2026-09-20T02:48:43.498Z"
+    },
+    "task_6b0ee5b876853878dd39438c": {
+      "id": "task_6b0ee5b876853878dd39438c",
+      "taskKey": "2.3",
+      "file": "openspec/changes/converge-unwired-plugin-surfaces/tasks.md",
+      "sectionPath": [
+        "2. Establish the external picture before deciding anything"
+      ],
+      "ordinal": 9,
+      "description": "2.3 Check `CONTRACT.md` for what it says about both fields — AGENTS.md makes it authoritative alongside production code and tests",
+      "sourceClaim": "pending",
+      "sourceFingerprint": "a8581d40374d51b5d448bffddba1e77c62a65f4f8dc3907ad513608eb04824ec",
+      "state": "pending",
+      "evidence": [],
+      "evidenceCorrections": [],
+      "reconciliation": "matched",
+      "updatedAt": "2026-09-20T02:48:43.498Z"
+    },
+    "task_2423488bf26b5bcff146bffe": {
+      "id": "task_2423488bf26b5bcff146bffe",
+      "taskKey": "3.1",
+      "file": "openspec/changes/converge-unwired-plugin-surfaces/tasks.md",
+      "sectionPath": [
+        "3. Resolve `outcome` — do not decide unilaterally"
+      ],
+      "ordinal": 10,
+      "description": "3.1 Present both dispositions to the user with the 1.1 and 2.1 evidence: wire a consumer, or remove the field",
+      "sourceClaim": "pending",
+      "sourceFingerprint": "77424ade062c55b6e6d6343c126119cd8ef54d5638dd0512d2e1980c27bcfec2",
+      "state": "pending",
+      "evidence": [],
+      "evidenceCorrections": [],
+      "reconciliation": "matched",
+      "updatedAt": "2026-09-20T02:48:43.498Z"
+    },
+    "task_328146babf5f63974e57e6f7": {
+      "id": "task_328146babf5f63974e57e6f7",
+      "taskKey": "3.2",
+      "file": "openspec/changes/converge-unwired-plugin-surfaces/tasks.md",
+      "sectionPath": [
+        "3. Resolve `outcome` — do not decide unilaterally"
+      ],
+      "ordinal": 11,
+      "description": "3.2 Leaving it carried-but-unread is not a third option; record whichever is chosen",
+      "sourceClaim": "pending",
+      "sourceFingerprint": "77ba6664ec2f2dfe2bd4f7f6745ade93bd99e4841c021a6511df8d28e69d7a03",
+      "state": "pending",
+      "evidence": [],
+      "evidenceCorrections": [],
+      "reconciliation": "matched",
+      "updatedAt": "2026-09-20T02:48:43.498Z"
+    },
+    "task_4195ab18d12a83f5f7ae8082": {
+      "id": "task_4195ab18d12a83f5f7ae8082",
+      "taskKey": "3.3",
+      "file": "openspec/changes/converge-unwired-plugin-surfaces/tasks.md",
+      "sectionPath": [
+        "3. Resolve `outcome` — do not decide unilaterally"
+      ],
+      "ordinal": 12,
+      "description": "3.3 If wiring a consumer: it must not introduce a path that blocks a conversation. AGENTS.md §1 requires fail-open on every injection failure",
+      "sourceClaim": "pending",
+      "sourceFingerprint": "a73cb4e5785a0e5e3a867a27d80676af9c1766f2f2e47fd3a992d38d190078bd",
+      "state": "pending",
+      "evidence": [],
+      "evidenceCorrections": [],
+      "reconciliation": "matched",
+      "updatedAt": "2026-09-20T02:48:43.498Z"
+    },
+    "task_cf149c70ff82ea70f9204837": {
+      "id": "task_cf149c70ff82ea70f9204837",
+      "taskKey": "3.4",
+      "file": "openspec/changes/converge-unwired-plugin-surfaces/tasks.md",
+      "sectionPath": [
+        "3. Resolve `outcome` — do not decide unilaterally"
+      ],
+      "ordinal": 13,
+      "description": "3.4 If removing: confirm no external consumer breaks, per 2.1",
+      "sourceClaim": "pending",
+      "sourceFingerprint": "5b98cc1a361a26c30a8f7a2180bd1cf6eaa0fd9dfa5222630bab82d4b6a2d4a2",
+      "state": "pending",
+      "evidence": [],
+      "evidenceCorrections": [],
+      "reconciliation": "matched",
+      "updatedAt": "2026-09-20T02:48:43.498Z"
+    },
+    "task_0e8e0dfff4edca88b004759b": {
+      "id": "task_0e8e0dfff4edca88b004759b",
+      "taskKey": "4.1",
+      "file": "openspec/changes/converge-unwired-plugin-surfaces/tasks.md",
+      "sectionPath": [
+        "4. Resolve `recall` — do not decide unilaterally"
+      ],
+      "ordinal": 14,
+      "description": "4.1 Present both dispositions with the 1.2 and 2.2 evidence: populate in the adapter, or drop from the declaration",
+      "sourceClaim": "pending",
+      "sourceFingerprint": "2e19973aae9a426d341df9f26d051a048b7b008fd37e499cdaa418f978400f4a",
+      "state": "pending",
+      "evidence": [],
+      "evidenceCorrections": [],
+      "reconciliation": "matched",
+      "updatedAt": "2026-09-20T02:48:43.498Z"
+    },
+    "task_ccc6e809709fd4c771c46a9a": {
+      "id": "task_ccc6e809709fd4c771c46a9a",
+      "taskKey": "4.2",
+      "file": "openspec/changes/converge-unwired-plugin-surfaces/tasks.md",
+      "sectionPath": [
+        "4. Resolve `recall` — do not decide unilaterally"
+      ],
+      "ordinal": 15,
+      "description": "4.2 If populating: this is a protocol change. Both sides change together, per AGENTS.md §1",
+      "sourceClaim": "pending",
+      "sourceFingerprint": "8665734affefaa24014bff563c40946be89b805c1d5b73cec4b078d3eff5ea15",
+      "state": "pending",
+      "evidence": [],
+      "evidenceCorrections": [],
+      "reconciliation": "matched",
+      "updatedAt": "2026-09-20T02:48:43.498Z"
+    },
+    "task_944de7c2896a88928018b9df": {
+      "id": "task_944de7c2896a88928018b9df",
+      "taskKey": "4.3",
+      "file": "openspec/changes/converge-unwired-plugin-surfaces/tasks.md",
+      "sectionPath": [
+        "4. Resolve `recall` — do not decide unilaterally"
+      ],
+      "ordinal": 16,
+      "description": "4.3 If populating: run one real end-to-end injection against the Dart service. Green unit suites on both sides do not prove the contract matches",
+      "sourceClaim": "pending",
+      "sourceFingerprint": "b3a7335f382ebdc78e73463fa59130c7d69462d686b70e8577e2ccc37bde7c4c",
+      "state": "pending",
+      "evidence": [],
+      "evidenceCorrections": [],
+      "reconciliation": "matched",
+      "updatedAt": "2026-09-20T02:48:43.498Z"
+    },
+    "task_b6f44bb10181ecc2cf1a0961": {
+      "id": "task_b6f44bb10181ecc2cf1a0961",
+      "taskKey": "4.4",
+      "file": "openspec/changes/converge-unwired-plugin-surfaces/tasks.md",
+      "sectionPath": [
+        "4. Resolve `recall` — do not decide unilaterally"
+      ],
+      "ordinal": 17,
+      "description": "4.4 If dropping: confirm no caller relies on the type declaring it",
+      "sourceClaim": "pending",
+      "sourceFingerprint": "6bad4e61bd80597ebf35991d88c221cdb982e9ffee4fdfe95dbd93d25683b323",
+      "state": "pending",
+      "evidence": [],
+      "evidenceCorrections": [],
+      "reconciliation": "matched",
+      "updatedAt": "2026-09-20T02:48:43.498Z"
+    },
+    "task_b6e724b51dc7e8749edc4b4d": {
+      "id": "task_b6e724b51dc7e8749edc4b4d",
+      "taskKey": "5.1",
+      "file": "openspec/changes/converge-unwired-plugin-surfaces/tasks.md",
+      "sectionPath": [
+        "5. Eliminate the duplicated default path"
+      ],
+      "ordinal": 18,
+      "description": "5.1 Establish which of the two implementations in each pair is currently correct — they have drifted, so one is already wrong on some load route",
+      "sourceClaim": "pending",
+      "sourceFingerprint": "cb34108376a3a90e83998458bcf2d01fc6e5ff4dfb053a5ee7511bad57f18d37",
+      "state": "pending",
+      "evidence": [],
+      "evidenceCorrections": [],
+      "reconciliation": "matched",
+      "updatedAt": "2026-09-20T02:48:43.498Z"
+    },
+    "task_c6da7ef98577a3cd56bff3ee": {
+      "id": "task_c6da7ef98577a3cd56bff3ee",
+      "taskKey": "5.2",
+      "file": "openspec/changes/converge-unwired-plugin-surfaces/tasks.md",
+      "sectionPath": [
+        "5. Eliminate the duplicated default path"
+      ],
+      "ordinal": 19,
+      "description": "5.2 Make the default endpoint path have one source of truth",
+      "sourceClaim": "pending",
+      "sourceFingerprint": "8fb30bf4029fe5cd57e7354a7e4a16fa591c545e64ddc9aa3551e7771e692516",
+      "state": "pending",
+      "evidence": [],
+      "evidenceCorrections": [],
+      "reconciliation": "matched",
+      "updatedAt": "2026-09-20T02:48:43.498Z"
+    },
+    "task_ab75058cc6b6d8038d42db48": {
+      "id": "task_ab75058cc6b6d8038d42db48",
+      "taskKey": "5.3",
+      "file": "openspec/changes/converge-unwired-plugin-surfaces/tasks.md",
+      "sectionPath": [
+        "5. Eliminate the duplicated default path"
+      ],
+      "ordinal": 20,
+      "description": "5.3 Address the mechanism, not just the instance: decide whether `lib/` should be tracked at all. Re-running the build makes today's copies agree and prevents nothing",
+      "sourceClaim": "pending",
+      "sourceFingerprint": "7ff08fc165ba24c328d30362f9ac2d0da4eac20dee72dae16cfd4c98c9b588cb",
+      "state": "pending",
+      "evidence": [],
+      "evidenceCorrections": [],
+      "reconciliation": "matched",
+      "updatedAt": "2026-09-20T02:48:43.498Z"
+    },
+    "task_b3af30644d8a84a5e8e3d5f0": {
+      "id": "task_b3af30644d8a84a5e8e3d5f0",
+      "taskKey": "5.4",
+      "file": "openspec/changes/converge-unwired-plugin-surfaces/tasks.md",
+      "sectionPath": [
+        "5. Eliminate the duplicated default path"
+      ],
+      "ordinal": 21,
+      "description": "5.4 If `lib/` stays tracked: ensure the build runs as part of every change that touches the corresponding source",
+      "sourceClaim": "pending",
+      "sourceFingerprint": "84ef5298871bbe86fa709f17f9c726ccbbcacdc143ee11e47d232a18856b6758",
+      "state": "pending",
+      "evidence": [],
+      "evidenceCorrections": [],
+      "reconciliation": "matched",
+      "updatedAt": "2026-09-20T02:48:43.498Z"
+    },
+    "task_fc71927f5dff2ed0852e0e09": {
+      "id": "task_fc71927f5dff2ed0852e0e09",
+      "taskKey": "5.5",
+      "file": "openspec/changes/converge-unwired-plugin-surfaces/tasks.md",
+      "sectionPath": [
+        "5. Eliminate the duplicated default path"
+      ],
+      "ordinal": 22,
+      "description": "5.5 If `lib/` stops being tracked: confirm the installation flow in AGENTS.md §2 still works",
+      "sourceClaim": "pending",
+      "sourceFingerprint": "761075dbb07c74bbf094b5bc3172a75caf26e3fb0696a83d014a1f23b7b8bad4",
+      "state": "pending",
+      "evidence": [],
+      "evidenceCorrections": [],
+      "reconciliation": "matched",
+      "updatedAt": "2026-09-20T02:48:43.498Z"
+    },
+    "task_f66d28edbd39a027c982d8ac": {
+      "id": "task_f66d28edbd39a027c982d8ac",
+      "taskKey": "5.6",
+      "file": "openspec/changes/converge-unwired-plugin-surfaces/tasks.md",
+      "sectionPath": [
+        "5. Eliminate the duplicated default path"
+      ],
+      "ordinal": 23,
+      "description": "5.6 Verify discovery still finds the endpoint file the service actually writes, including the XDG path on Linux — that alignment already works today and must not regress",
+      "sourceClaim": "pending",
+      "sourceFingerprint": "a43ba0721c5fd4e1a4ac2a7d7976c0e656dcf19f62d9c4297c83c555f6a2af47",
+      "state": "pending",
+      "evidence": [],
+      "evidenceCorrections": [],
+      "reconciliation": "matched",
+      "updatedAt": "2026-09-20T02:48:43.498Z"
+    },
+    "task_089ebc15aa6f7f9f3ab84427": {
+      "id": "task_089ebc15aa6f7f9f3ab84427",
+      "taskKey": "6.1",
+      "file": "openspec/changes/converge-unwired-plugin-surfaces/tasks.md",
+      "sectionPath": [
+        "6. Do not touch these"
+      ],
+      "ordinal": 24,
+      "description": "6.1 Leave the locator TypeScript copy at `src/dsh/index.ts:950` alone. AGENTS.md records it as a deliberate wire-contract mirror. It looks like the drift in section 5 and is not",
+      "sourceClaim": "pending",
+      "sourceFingerprint": "0257f0e83e761dce5277dd6c38188451cf04cc1507b41336731dbe17f3871475",
+      "state": "pending",
+      "evidence": [],
+      "evidenceCorrections": [],
+      "reconciliation": "matched",
+      "updatedAt": "2026-09-20T02:48:43.498Z"
+    },
+    "task_81ce67c651498d256ed1103c": {
+      "id": "task_81ce67c651498d256ed1103c",
+      "taskKey": "6.2",
+      "file": "openspec/changes/converge-unwired-plugin-surfaces/tasks.md",
+      "sectionPath": [
+        "6. Do not touch these"
+      ],
+      "ordinal": 25,
+      "description": "6.2 Do not reopen `/v1/bindings` — it is wired at `src/client/bindings.ts:125` and called in production at `src/dsh/index.ts:471`, at startup and every 60s",
+      "sourceClaim": "pending",
+      "sourceFingerprint": "16469025c7793e5bcad70ec983f4fc72f9ba9b52b5556f9f6922b20ff940466d",
+      "state": "pending",
+      "evidence": [],
+      "evidenceCorrections": [],
+      "reconciliation": "matched",
+      "updatedAt": "2026-09-20T02:48:43.498Z"
+    },
+    "task_a1e7493d23848cc155769eb2": {
+      "id": "task_a1e7493d23848cc155769eb2",
+      "taskKey": "6.3",
+      "file": "openspec/changes/converge-unwired-plugin-surfaces/tasks.md",
+      "sectionPath": [
+        "6. Do not touch these"
+      ],
+      "ordinal": 26,
+      "description": "6.3 Do not \"fix\" Linux discovery — server and client paths already align",
+      "sourceClaim": "pending",
+      "sourceFingerprint": "50509d273112cd8a304c216574ceb4c2eeb20649002783b13322ed1af8e24e5f",
+      "state": "pending",
+      "evidence": [],
+      "evidenceCorrections": [],
+      "reconciliation": "matched",
+      "updatedAt": "2026-09-20T02:48:43.498Z"
+    },
+    "task_fed643bc14aaf9b0de1c3b92": {
+      "id": "task_fed643bc14aaf9b0de1c3b92",
+      "taskKey": "6.4",
+      "file": "openspec/changes/converge-unwired-plugin-surfaces/tasks.md",
+      "sectionPath": [
+        "6. Do not touch these"
+      ],
+      "ordinal": 27,
+      "description": "6.4 Do not describe cc-gateway as unreachable; its actual status is no downstream dependency and no resident binary",
+      "sourceClaim": "pending",
+      "sourceFingerprint": "602c3819034e396bf802f156f7db7b8d94b700c49faf1b167b518f8d575b061b",
+      "state": "pending",
+      "evidence": [],
+      "evidenceCorrections": [],
+      "reconciliation": "matched",
+      "updatedAt": "2026-09-20T02:48:43.498Z"
+    },
+    "task_c17ec26066102d0d2c1b010d": {
+      "id": "task_c17ec26066102d0d2c1b010d",
+      "taskKey": "6.5",
+      "file": "openspec/changes/converge-unwired-plugin-surfaces/tasks.md",
+      "sectionPath": [
+        "6. Do not touch these"
+      ],
+      "ordinal": 28,
+      "description": "6.5 Do not reintroduce anything on the AGENTS.md §1 forbidden list: `llm/stream` rewriting, the four binding config keys, session-binding fold, the bind-character UI patch, or the old `/v1/rewrite` and `/v1/plan` endpoints",
+      "sourceClaim": "pending",
+      "sourceFingerprint": "4c9857df52d21969b8b7350a5c3b9d1cf97d77d35ca9a45bcbee0d4179add6ae",
+      "state": "pending",
+      "evidence": [],
+      "evidenceCorrections": [],
+      "reconciliation": "matched",
+      "updatedAt": "2026-09-20T02:48:43.498Z"
+    },
+    "task_ca7667db5b19c222adae9883": {
+      "id": "task_ca7667db5b19c222adae9883",
+      "taskKey": "7.1",
+      "file": "openspec/changes/converge-unwired-plugin-surfaces/tasks.md",
+      "sectionPath": [
+        "7. Verification"
+      ],
+      "ordinal": 29,
+      "description": "7.1 `npm run build`",
+      "sourceClaim": "pending",
+      "sourceFingerprint": "f8215077a0497b47aa372dee1de18c06c36aa15272e81392b91048469bc6fb27",
+      "state": "pending",
+      "evidence": [],
+      "evidenceCorrections": [],
+      "reconciliation": "matched",
+      "updatedAt": "2026-09-20T02:48:43.498Z"
+    },
+    "task_4b2b4f8807846f4d9b7ea7c2": {
+      "id": "task_4b2b4f8807846f4d9b7ea7c2",
+      "taskKey": "7.2",
+      "file": "openspec/changes/converge-unwired-plugin-surfaces/tasks.md",
+      "sectionPath": [
+        "7. Verification"
+      ],
+      "ordinal": 30,
+      "description": "7.2 `npm test` — full suite",
+      "sourceClaim": "pending",
+      "sourceFingerprint": "ed4fe72df7c1bf3ceb383645da49e7cda19cf7708f52e3d46d33b451ea06d65c",
+      "state": "pending",
+      "evidence": [],
+      "evidenceCorrections": [],
+      "reconciliation": "matched",
+      "updatedAt": "2026-09-20T02:48:43.498Z"
+    },
+    "task_c3fa0aba3ad2532be62265a4": {
+      "id": "task_c3fa0aba3ad2532be62265a4",
+      "taskKey": "7.3",
+      "file": "openspec/changes/converge-unwired-plugin-surfaces/tasks.md",
+      "sectionPath": [
+        "7. Verification"
+      ],
+      "ordinal": 31,
+      "description": "7.3 `tsc --noEmit` at zero diagnostics",
+      "sourceClaim": "pending",
+      "sourceFingerprint": "d1d5c59c632dc3955bc38100e5299c357e27e561ad6a32d4a233d7cc66854a99",
+      "state": "pending",
+      "evidence": [],
+      "evidenceCorrections": [],
+      "reconciliation": "matched",
+      "updatedAt": "2026-09-20T02:48:43.498Z"
+    },
+    "task_8721985b2ac74a2cd70821db": {
+      "id": "task_8721985b2ac74a2cd70821db",
+      "taskKey": "7.4",
+      "file": "openspec/changes/converge-unwired-plugin-surfaces/tasks.md",
+      "sectionPath": [
+        "7. Verification"
+      ],
+      "ordinal": 32,
+      "description": "7.4 One real end-to-end injection against the Dart service. AGENTS.md is explicit that a file existing, a static search, or a ticked checkbox is not evidence the production chain works",
+      "sourceClaim": "pending",
+      "sourceFingerprint": "f687189ed5aadbfe6bd0959b482ffaa50ce423874e69b60d9225999792d253e3",
+      "state": "pending",
+      "evidence": [],
+      "evidenceCorrections": [],
+      "reconciliation": "matched",
+      "updatedAt": "2026-09-20T02:48:43.498Z"
+    },
+    "task_fc1dad7a1a99171574e8dbe2": {
+      "id": "task_fc1dad7a1a99171574e8dbe2",
+      "taskKey": "7.5",
+      "file": "openspec/changes/converge-unwired-plugin-surfaces/tasks.md",
+      "sectionPath": [
+        "7. Verification"
+      ],
+      "ordinal": 33,
+      "description": "7.5 Confirm fail-open still holds on exception, on timeout, and on a malformed response",
+      "sourceClaim": "pending",
+      "sourceFingerprint": "e148857deba1f821707528fa9e8dcf2d684f075eae471b778eb640299a81eec4",
+      "state": "pending",
+      "evidence": [],
+      "evidenceCorrections": [],
+      "reconciliation": "matched",
+      "updatedAt": "2026-09-20T02:48:43.498Z"
+    },
+    "task_1ceee8d45b9c251f331d649f": {
+      "id": "task_1ceee8d45b9c251f331d649f",
+      "taskKey": "7.6",
+      "file": "openspec/changes/converge-unwired-plugin-surfaces/tasks.md",
+      "sectionPath": [
+        "7. Verification"
+      ],
+      "ordinal": 34,
+      "description": "7.6 Confirm the config schema, browser settings card, `cordis.patch.yml` and docs contain none of the old binding keys",
+      "sourceClaim": "pending",
+      "sourceFingerprint": "420b4d629bf63cdb125dd469d9edfbe8cc7d03adfd8b5c537e13120bac317a70",
+      "state": "pending",
+      "evidence": [],
+      "evidenceCorrections": [],
+      "reconciliation": "matched",
+      "updatedAt": "2026-09-20T02:48:43.498Z"
+    },
+    "task_4da4a3dbb2e7e56497fc72b8": {
+      "id": "task_4da4a3dbb2e7e56497fc72b8",
+      "taskKey": "8.1",
+      "file": "openspec/changes/converge-unwired-plugin-surfaces/tasks.md",
+      "sectionPath": [
+        "8. Record what was not decided"
+      ],
+      "ordinal": 35,
+      "description": "8.1 Record the `outcome` disposition as the user's call, with the evidence attached",
+      "sourceClaim": "pending",
+      "sourceFingerprint": "4399f6ac90037623ec8d056bbf9aee5e33c7240cbd572e219b1b402996996a8c",
+      "state": "pending",
+      "evidence": [],
+      "evidenceCorrections": [],
+      "reconciliation": "matched",
+      "updatedAt": "2026-09-20T02:48:43.498Z"
+    },
+    "task_c670e7929286a6640927e244": {
+      "id": "task_c670e7929286a6640927e244",
+      "taskKey": "8.2",
+      "file": "openspec/changes/converge-unwired-plugin-surfaces/tasks.md",
+      "sectionPath": [
+        "8. Record what was not decided"
+      ],
+      "ordinal": 36,
+      "description": "8.2 Record the `recall` disposition likewise",
+      "sourceClaim": "pending",
+      "sourceFingerprint": "87f97f9bbd76654750cf34a5e7215fc9f08e4c29d6cc2beb5663a862d417e5a2",
+      "state": "pending",
+      "evidence": [],
+      "evidenceCorrections": [],
+      "reconciliation": "matched",
+      "updatedAt": "2026-09-20T02:48:43.498Z"
+    },
+    "task_232fff50f1c1e80f79338d7d": {
+      "id": "task_232fff50f1c1e80f79338d7d",
+      "taskKey": "8.3",
+      "file": "openspec/changes/converge-unwired-plugin-surfaces/tasks.md",
+      "sectionPath": [
+        "8. Record what was not decided"
+      ],
+      "ordinal": 37,
+      "description": "8.3 Record the `lib/` tracking question and its effect on installation",
+      "sourceClaim": "pending",
+      "sourceFingerprint": "561762fcb5957e9cafbe41cf836742df422c9d1d53071351ef600baa88c09bdc",
+      "state": "pending",
+      "evidence": [],
+      "evidenceCorrections": [],
+      "reconciliation": "matched",
+      "updatedAt": "2026-09-20T02:48:43.498Z"
+    },
+    "task_455f85118cb0e77796415869": {
+      "id": "task_455f85118cb0e77796415869",
+      "taskKey": "8.4",
+      "file": "openspec/changes/converge-unwired-plugin-surfaces/tasks.md",
+      "sectionPath": [
+        "8. Record what was not decided"
+      ],
+      "ordinal": 38,
+      "description": "8.4 Record which duplicated implementation was found to be wrong, and what that meant for anyone on that load route",
+      "sourceClaim": "pending",
+      "sourceFingerprint": "bd9e529c2d82a816432e6787fa832750329acb2ff300eb5315fdcb93911d7e74",
+      "state": "pending",
+      "evidence": [],
+      "evidenceCorrections": [],
+      "reconciliation": "matched",
+      "updatedAt": "2026-09-20T02:48:43.498Z"
+    }
+  },
+  "staleTaskIds": [],
+  "diagnostics": []
+}
