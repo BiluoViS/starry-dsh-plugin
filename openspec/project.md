@@ -17,5 +17,8 @@ TypeScript plugin that consumes the Starry injection service from an external ho
 
 ## Known governance context (2026-09-19)
 
-- `outcome` is received but discarded; `recall` is supported server-side but not sent.
-- Endpoint default path resolution is implemented twice.
+- `outcome` is received and consumed: `src/dsh/index.ts:760` branches on
+  `plan.outcome === "noBinding"`. `recall` is still supported server-side but not sent.
+- Endpoint default path resolution is not duplicated: `defaultFirstEndpointPath()`
+  (`src/dsh/index.ts:1015`) is a thin wrapper returning `defaultEndpointFilePaths()[0]`
+  (`src/client/discovery.ts:64`).
