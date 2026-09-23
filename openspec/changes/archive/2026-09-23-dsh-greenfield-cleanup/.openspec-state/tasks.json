@@ -1,0 +1,135 @@
+{
+  "version": 4,
+  "tasksRevision": "completed",
+  "reconciledAt": "2026-09-23T13:00:00.000Z",
+  "tasks": {
+    "task_1": {
+      "id": "task_1",
+      "taskKey": "1.1",
+      "file": "openspec/changes/dsh-greenfield-cleanup/tasks.md",
+      "ordinal": 1,
+      "description": "1.1 Replace `@deepseek-ai/cordis\": \"latest\"` with `\"4.0.1\"` in `package.json` devDependencies",
+      "state": "completed",
+      "evidence": [
+        {
+          "id": "c3d4e5f6-0001-4000-8000-000000000001",
+          "kind": "analysis",
+          "source": "executed",
+          "summary": "package.json:64 devDependencies @deepseek-ai/cordis changed from \"latest\" to \"4.0.1\" (the version npm ls / package-lock.json actually resolved).",
+          "command": "npm ls @deepseek-ai/cordis; Edit package.json",
+          "workingDirectory": ".",
+          "workingDirectoryScope": "workspace",
+          "exitCode": 0,
+          "recordedAt": "2026-09-23T13:00:00.000Z"
+        }
+      ]
+    },
+    "task_2": {
+      "id": "task_2",
+      "taskKey": "1.2",
+      "file": "openspec/changes/dsh-greenfield-cleanup/tasks.md",
+      "ordinal": 2,
+      "description": "1.2 Replace `@deepseek-ai/schemastery\": \"latest\"` with `\"3.18.1\"` in `package.json` devDependencies",
+      "state": "completed",
+      "evidence": [
+        {
+          "id": "c3d4e5f6-0002-4000-8000-000000000002",
+          "kind": "analysis",
+          "source": "executed",
+          "summary": "package.json:65 devDependencies @deepseek-ai/schemastery changed from \"latest\" to \"3.18.1\" (the resolved version).",
+          "command": "npm ls @deepseek-ai/schemastery; Edit package.json",
+          "workingDirectory": ".",
+          "workingDirectoryScope": "workspace",
+          "exitCode": 0,
+          "recordedAt": "2026-09-23T13:00:00.000Z"
+        }
+      ]
+    },
+    "task_3": {
+      "id": "task_3",
+      "taskKey": "1.3",
+      "file": "openspec/changes/dsh-greenfield-cleanup/tasks.md",
+      "ordinal": 3,
+      "description": "1.3 `npm install` so `package-lock.json` records the pinned specs (installed versions already match)",
+      "state": "completed",
+      "evidence": [
+        {
+          "id": "c3d4e5f6-0003-4000-8000-000000000003",
+          "kind": "build",
+          "source": "executed",
+          "summary": "npm install exit 0 (up to date, prepare ran tsc). package-lock.json root devDependencies now records @deepseek-ai/cordis: 4.0.1 and @deepseek-ai/schemastery: 3.18.1 instead of latest; npm ls still resolves 4.0.1 / 3.18.1.",
+          "command": "npm install; node -e check root devDependencies in package-lock.json; npm ls",
+          "workingDirectory": ".",
+          "workingDirectoryScope": "workspace",
+          "exitCode": 0,
+          "recordedAt": "2026-09-23T13:00:00.000Z"
+        }
+      ]
+    },
+    "task_4": {
+      "id": "task_4",
+      "taskKey": "2.1",
+      "file": "openspec/changes/dsh-greenfield-cleanup/tasks.md",
+      "ordinal": 4,
+      "description": "2.1 Update the `outcome` bullet in `openspec/project.md`: `outcome` is consumed (`src/dsh/index.ts:760`), not received-but-discarded",
+      "state": "completed",
+      "evidence": [
+        {
+          "id": "c3d4e5f6-0004-4000-8000-000000000004",
+          "kind": "review",
+          "source": "executed",
+          "summary": "openspec/project.md:20-21 now states outcome is received and consumed: src/dsh/index.ts:760 branches on plan.outcome === 'noBinding'. recall note retained (still not sent).",
+          "command": "Edit openspec/project.md outcome bullet; Select-String src/dsh/index.ts -Pattern outcome",
+          "workingDirectory": ".",
+          "workingDirectoryScope": "workspace",
+          "exitCode": 0,
+          "recordedAt": "2026-09-23T13:00:00.000Z"
+        }
+      ]
+    },
+    "task_5": {
+      "id": "task_5",
+      "taskKey": "2.2",
+      "file": "openspec/changes/dsh-greenfield-cleanup/tasks.md",
+      "ordinal": 5,
+      "description": "2.2 Update the endpoint-path bullet in `openspec/project.md`: `defaultFirstEndpointPath()` is a thin wrapper over `defaultEndpointFilePaths()[0]`, not a duplicated implementation",
+      "state": "completed",
+      "evidence": [
+        {
+          "id": "c3d4e5f6-0005-4000-8000-000000000005",
+          "kind": "review",
+          "source": "executed",
+          "summary": "openspec/project.md:22-24 now states endpoint default path resolution is not duplicated: defaultFirstEndpointPath() (src/dsh/index.ts:1015) is a thin wrapper returning defaultEndpointFilePaths()[0] (src/client/discovery.ts:64).",
+          "command": "Edit openspec/project.md path bullet; Select-String defaultFirstEndpointPath|defaultEndpointFilePaths",
+          "workingDirectory": ".",
+          "workingDirectoryScope": "workspace",
+          "exitCode": 0,
+          "recordedAt": "2026-09-23T13:00:00.000Z"
+        }
+      ]
+    },
+    "task_6": {
+      "id": "task_6",
+      "taskKey": "3.1",
+      "file": "openspec/changes/dsh-greenfield-cleanup/tasks.md",
+      "ordinal": 6,
+      "description": "3.1 `npm run build` (`tsc -p tsconfig.json`) / `tsc --noEmit` — zero diagnostics",
+      "state": "completed",
+      "evidence": [
+        {
+          "id": "c3d4e5f6-0006-4000-8000-000000000006",
+          "kind": "build",
+          "source": "executed",
+          "summary": "npx tsc --noEmit exit 0 (zero diagnostics); npm run build (tsc -p tsconfig.json) exit 0 after the version pin and doc edits.",
+          "command": "npx tsc --noEmit; npm run build",
+          "workingDirectory": ".",
+          "workingDirectoryScope": "workspace",
+          "exitCode": 0,
+          "recordedAt": "2026-09-23T13:00:00.000Z"
+        }
+      ]
+    }
+  },
+  "staleTaskIds": [],
+  "diagnostics": []
+}
