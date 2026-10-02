@@ -57,14 +57,16 @@ node "$STARRY/scripts/expose-settings-card.mjs" --revert
 插件安装或服务端 bundle 变化后必须重启 DSH。若当前智能体运行在 DSH 内，只能使用脱离当前进程组的 helper：
 
 ```bash
-bash "$STARRY/scripts/restart-dsh.sh" --status
-bash "$STARRY/scripts/restart-dsh.sh" --dry-run
-bash "$STARRY/scripts/restart-dsh.sh" --delay 10
+node "$STARRY/scripts/restart-dsh.mjs" --status
+node "$STARRY/scripts/restart-dsh.mjs" --dry-run
+node "$STARRY/scripts/restart-dsh.mjs" --delay 10
 ```
+
+实现是纯 Node 跨平台脚本（无新依赖）：Windows 用 PowerShell `Get-CimInstance` 枚举进程、`taskkill /T [/F]` 终止，POSIX 用 `ps`/SIGTERM→SIGKILL；`spawn(...,{detached:true}).unref()` 脱离调用进程组。旧 bash 重启脚本已删除。
 
 重启会中断当前会话，执行前必须取得用户同意。脚本返回后不要继续轮询；当前会话随重启结束属于预期行为。
 
-不要按端口杀进程：浏览器连接也可能占用同一端口。helper 按命令行识别 DSH 服务并复用其工作目录。
+不要按端口杀进程：浏览器连接也可能占用同一端口。helper 按命令行识别 DSH 服务（`<bin>/dsh <web|tui|serve|desktop>`）。
 
 ## 4. 配置
 
@@ -95,8 +97,27 @@ bash "$STARRY/scripts/restart-dsh.sh" --delay 10
 
 ```bash
 npm run build
+npm run lint
 npm test
 ```
+
+`npm test` 的 `pretest` 已串起 `tsc` 与 `node scripts/lint.mjs`，二者任一失败则套件不运行。
+
+静态门禁（`scripts/lint.mjs`，仅用仓内已有的 TypeScript 编译器 API，不引入 ESLint）覆盖：
+
+- `no-empty-block`：空 `{}` 必须显式拒绝；
+- `no-unused-caught-error`：`catch (e)` 不读 `e` 即视为静默吞错，必须记录或改写裸 `catch {}`；
+- `no-floating-promises`：返回 Promise 的调用必须 `await` / `void` / `return` / `.catch()`。
+
+### React peer 依赖保留依据
+
+`peerDependencies.react: ^18.2.0` 是真实宿主契约，不是历史残留：
+
+- 浏览器半 `client/index.js:32-33` 运行时同步 `require("react/jsx-runtime")` 与 `require("react")`；
+- 设置卡全程使用 `react.useState/useEffect`（`client/index.js:322-355`）与 `jsx/jsxs` 运行时；
+- DSH web 宿主通过 `dsh.client.inject` 注入 `@deepseek-ai/dsh-client-ui-*`，其自身即 React 18 应用。
+
+删除该 peer 会让 npm 不声明宿主必须提供 React，安装期失去版本对齐。
 
 改动生产 seam 时至少核对：
 

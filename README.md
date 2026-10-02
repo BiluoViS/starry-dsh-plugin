@@ -62,9 +62,11 @@ For an agent running inside DSH, the bundled helper can schedule a detached rest
 
 ```bash
 STARRY="$HOME/.dsh/profiles/web/node_modules/@starry/dsh-plugin"
-bash "$STARRY/scripts/restart-dsh.sh" --status
-bash "$STARRY/scripts/restart-dsh.sh" --delay 10
+node "$STARRY/scripts/restart-dsh.mjs" --status
+node "$STARRY/scripts/restart-dsh.mjs" --delay 10
 ```
+
+The helper is pure Node and works on Windows and POSIX with no extra dependency.
 
 The restart interrupts the current DSH session briefly, so obtain user approval before scheduling it.
 
@@ -117,16 +119,20 @@ The service can still be ready while signed out when the local device library co
 
 ```bash
 npm run build
+npm run lint    # no-empty-block, no-unused-caught-error, no-floating-promises
 npm test
 ```
+
+`pretest` compiles and runs the static gate before the suite, so `npm test`
+cannot go green against stale `lib/` or a swallowed throw.
 
 Package layout:
 
 ```text
 src/client/   host-agnostic discovery, resolve call, health and wire types
 src/dsh/      DSH adapter and injection helpers
-client/       browser settings/health card
-scripts/      settings allowlist and restart helpers
+client/       browser settings/health card (React 18, required by the host bundle)
+scripts/      settings allowlist, restart helper, static gate
 ```
 
 Do not restore the old `llm/stream` rewrite path. DSH's request invariant requires model-visible content to be represented by its own session/system-prompt channels; the old rewrite path could appear to run while its rewritten arguments were discarded.

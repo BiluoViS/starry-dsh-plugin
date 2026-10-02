@@ -46,12 +46,14 @@
   },
   "scripts": {
     "build": "tsc -p tsconfig.json",
-    "pretest": "tsc -p tsconfig.json",
+    "pretest": "tsc -p tsconfig.json && node scripts/lint.mjs && node scripts/lint.mjs --self-test",
+    "lint": "node scripts/lint.mjs",
+    "lint:selftest": "node scripts/lint.mjs --self-test",
     "test": "node --test \"test/*.test.mjs\"",
     "prepare": "tsc -p tsconfig.json",
     "expose-settings-card": "node scripts/expose-settings-card.mjs",
     "expose-settings-card:revert": "node scripts/expose-settings-card.mjs --revert",
-    "restart-dsh": "bash scripts/restart-dsh.sh"
+    "restart-dsh": "node scripts/restart-dsh.mjs"
   },
   "dependencies": {
     "@deepseek-ai/dsh-settings": "^0.1.0-rc.6"
