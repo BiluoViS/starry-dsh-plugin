@@ -1,6 +1,6 @@
 {
   "name": "@starry/dsh-plugin",
-  "version": "0.1.0",
+  "version": "0.1.1",
   "type": "module",
   "description": "Starry middleware for DeepSeek Harness: inject character cards and worldbook entries through the host's own durable channels (system prompt + session events)",
   "main": "lib/dsh/index.js",
