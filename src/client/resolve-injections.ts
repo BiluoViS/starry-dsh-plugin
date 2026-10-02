@@ -160,11 +160,14 @@ export async function resolveInjections(
   }
 
   if (!response.ok) {
-    const text = await response.text().catch(() => "");
+    // Do NOT echo the response body into `message`: a future server error page
+    // may carry absolute paths, stack frames, or workspace directories, and
+    // `planOrNull` logs this string. Only the status and classified kind are
+    // safe to surface; the kind already tells the host what to do.
     return {
       kind: classify(response.status),
       status: response.status,
-      message: text.slice(0, 300) || response.statusText,
+      message: `HTTP ${response.status}`,
     };
   }
 

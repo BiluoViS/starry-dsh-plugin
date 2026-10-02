@@ -211,3 +211,112 @@ test("the library segment is taken from the right of the type separator", async 
   assert.equal(libraryOfLocator("garbage"), null, "no type separator: unparseable");
   assert.equal(libraryOfLocator("nohash/card-1"), null, "no library separator: unparseable");
 });
+
+// --- ignored broken bindings (GET /v1/bindings extension) -----------------
+
+const VIEW_WITH_IGNORED = {
+  ...VIEW,
+  ignoredBrokenBindings: {
+    count: 2,
+    entries: [
+      {
+        reason: "missing_profile",
+        safeId: "a1b2c3d4e5f6",
+        profileId: "p9",
+        // These wire fields must NOT cross the boundary:
+        path: "/home/user/secret/workspace",
+        locator: "local#character/secret-card",
+        apiKey: "sk-leak",
+        content: "should-not-leak",
+      },
+      {
+        reason: "library_unavailable",
+        safeId: "001122334455",
+        // profileId intentionally absent here
+      },
+    ],
+  },
+};
+
+test("ignored broken bindings: count and entries survive the boundary", async () => {
+  const view = await fetchBindings({ ...BASE, fetchImpl: jsonResponse(200, VIEW_WITH_IGNORED) });
+
+  assert.ok(!isBindingsFailure(view));
+  assert.ok(view.ignoredBrokenBindings !== undefined);
+  assert.equal(view.ignoredBrokenBindings.count, 2);
+  assert.equal(view.ignoredBrokenBindings.entries.length, 2);
+  assert.equal(view.ignoredBrokenBindings.entries[0].reason, "missing_profile");
+  assert.equal(view.ignoredBrokenBindings.entries[0].safeId, "a1b2c3d4e5f6");
+  assert.equal(view.ignoredBrokenBindings.entries[0].profileId, "p9");
+  assert.equal(view.ignoredBrokenBindings.entries[1].reason, "library_unavailable");
+  assert.equal(view.ignoredBrokenBindings.entries[1].safeId, "001122334455");
+  assert.equal(view.ignoredBrokenBindings.entries[1].profileId, undefined);
+});
+
+test("ignored broken bindings: path/locator/key/content never cross the boundary", async () => {
+  const view = await fetchBindings({ ...BASE, fetchImpl: jsonResponse(200, VIEW_WITH_IGNORED) });
+
+  assert.ok(!isBindingsFailure(view));
+  const first = view.ignoredBrokenBindings.entries[0];
+  // Only safe fields may exist; the dangerous ones must be gone.
+  assert.deepEqual(Object.keys(first).sort(), ["profileId", "reason", "safeId"]);
+  assert.equal(first.path, undefined);
+  assert.equal(first.locator, undefined);
+  assert.equal(first.apiKey, undefined);
+  assert.equal(first.content, undefined);
+});
+
+test("ignored broken bindings: an unknown reason string is accepted (forward compat)", async () => {
+  const view = await fetchBindings({
+    ...BASE,
+    fetchImpl: jsonResponse(200, {
+      ...VIEW,
+      ignoredBrokenBindings: {
+        count: 1,
+        entries: [{ reason: "some_future_reason_we_havent_seen", safeId: "ff00ff00ff00" }],
+      },
+    }),
+  });
+
+  assert.ok(!isBindingsFailure(view), "a reason the host has never heard of must not reject the view");
+  assert.equal(view.ignoredBrokenBindings.count, 1);
+  assert.equal(view.ignoredBrokenBindings.entries[0].reason, "some_future_reason_we_havent_seen");
+});
+
+test("ignored broken bindings: absent field on an older response is compatible", async () => {
+  // The wire predates this field entirely; the view must still parse and the
+  // optional field must read as undefined (not zero, not an empty array).
+  const view = await fetchBindings({ ...BASE, fetchImpl: jsonResponse(200, VIEW) });
+
+  assert.ok(!isBindingsFailure(view));
+  assert.equal(view.ignoredBrokenBindings, undefined);
+});
+
+test("ignored broken bindings: a malformed group rejects the whole view", async () => {
+  const bad = await fetchBindings({
+    ...BASE,
+    fetchImpl: jsonResponse(200, {
+      ...VIEW,
+      ignoredBrokenBindings: { count: 1, entries: "not-an-array" },
+    }),
+  });
+
+  assert.ok(isBindingsFailure(bad));
+  assert.equal(bad.kind, "bad-response");
+});
+
+test("ignored broken bindings: an entry missing safeId rejects the whole view", async () => {
+  const bad = await fetchBindings({
+    ...BASE,
+    fetchImpl: jsonResponse(200, {
+      ...VIEW,
+      ignoredBrokenBindings: {
+        count: 1,
+        entries: [{ reason: "missing_profile" }],
+      },
+    }),
+  });
+
+  assert.ok(isBindingsFailure(bad));
+  assert.equal(bad.kind, "bad-response");
+});

@@ -95,17 +95,51 @@ export function writePendingAuth(filePath: string, pending: PendingAuth): void {
   writeFileSync(filePath, JSON.stringify(pending, null, 2), { mode: 0o600 });
 }
 
+/** Per-candidate diagnosis reported when a discovery file exists but is unusable. */
+export type DiscoveryDiagnosis =
+  | { kind: "corrupt"; index: number }
+  | { kind: "unreadable"; index: number };
+
+export interface EndpointDiscoveryOptions {
+  /**
+   * Called once per bad candidate, IN ORDER, before the loop falls through to
+   * the next candidate. Never carries the file's contents or apiKey; `index`
+   * is the candidate's position in the list, enough for an admin to correlate.
+   */
+  onBadCandidate?: (diagnosis: DiscoveryDiagnosis) => void;
+}
+
 /**
  * Read the discovery file with a cheap mtime cache.
  * Returns null when no file exists (Starry not installed / not running).
+ *
+ * Three outcomes, deliberately distinct:
+ *
+ * - **missing**: no candidate exists. Normal — Starry has never published
+ *   itself here, or it is not running. No diagnosis is reported.
+ * - **corrupt**: the file exists but is not valid JSON, or its JSON does not
+ *   carry a numeric `port` and a non-empty string `apiKey`. Reported, and
+ *   then the loop CONTINUES to the next candidate instead of giving up.
+ * - **unreadable**: the file exists but could not be read (permissions,
+ *   EISDIR, race-deleted). Reported, and the loop continues too.
+ *
+ * The fall-through matters: on Windows the primary candidate lives under
+ * `%APPDATA%`, and the `~/.starry` dev fallback is a real, valid endpoint. A
+ * corrupt primary used to make discovery return null unconditionally, which
+ * presented as "no injection" with nothing logged.
  */
 export class EndpointDiscovery {
   private readonly filePaths: string[];
+  private readonly onBadCandidate: NonNullable<EndpointDiscoveryOptions["onBadCandidate"]> | null;
   private cached: DiscoveredEndpoint | null = null;
   private cachedMtimeMs = -1;
 
-  constructor(filePaths: string[] = defaultEndpointFilePaths()) {
+  constructor(
+    filePaths: string[] = defaultEndpointFilePaths(),
+    options: EndpointDiscoveryOptions = {},
+  ) {
     this.filePaths = filePaths;
+    this.onBadCandidate = options.onBadCandidate ?? null;
   }
 
   /** Path of the first discovery file that exists, or null. */
@@ -119,27 +153,45 @@ export class EndpointDiscovery {
    * Cheap enough to call before every request.
    */
   discover(): DiscoveredEndpoint | null {
-    for (const p of this.filePaths) {
+    for (let index = 0; index < this.filePaths.length; index += 1) {
+      const p = this.filePaths[index]!;
       if (!existsSync(p)) continue;
+      let raw: string;
+      let mtimeMs = 0;
       try {
         const st = statSync(p);
         if (this.cached !== null && st.mtimeMs === this.cachedMtimeMs) return this.cached;
-        const raw = readFileSync(p, "utf8");
-        const parsed = JSON.parse(raw) as { port?: unknown; apiKey?: unknown };
-        if (typeof parsed.port !== "number" || typeof parsed.apiKey !== "string" || parsed.apiKey.length === 0) {
-          // corrupt file: ignore, next request retries
-          return null;
-        }
-        this.cached = {
-          port: parsed.port,
-          apiKey: parsed.apiKey,
-          baseUrl: `http://127.0.0.1:${parsed.port}`,
-        };
-        this.cachedMtimeMs = st.mtimeMs;
-        return this.cached;
+        mtimeMs = st.mtimeMs;
+        raw = readFileSync(p, "utf8");
       } catch {
-        return null; // unreadable/corrupt: fail open
+        // Read/stat failed (permissions, EISDIR, race). Report and try the
+        // next candidate rather than declaring the endpoint gone.
+        this.onBadCandidate?.({ kind: "unreadable", index });
+        continue;
       }
+      let parsed: { port?: unknown; apiKey?: unknown };
+      try {
+        parsed = JSON.parse(raw) as { port?: unknown; apiKey?: unknown };
+      } catch {
+        this.onBadCandidate?.({ kind: "corrupt", index });
+        continue;
+      }
+      if (
+        typeof parsed.port !== "number"
+        || typeof parsed.apiKey !== "string"
+        || parsed.apiKey.length === 0
+      ) {
+        // Valid JSON, wrong shape: report and keep looking.
+        this.onBadCandidate?.({ kind: "corrupt", index });
+        continue;
+      }
+      this.cached = {
+        port: parsed.port,
+        apiKey: parsed.apiKey,
+        baseUrl: `http://127.0.0.1:${parsed.port}`,
+      };
+      this.cachedMtimeMs = mtimeMs;
+      return this.cached;
     }
     return null;
   }

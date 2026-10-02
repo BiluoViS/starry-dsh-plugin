@@ -101,6 +101,45 @@ test("a workspaces service that throws does not fail the step", () => {
   assert.deepEqual(workspaceFields(ctx, AGENT), {});
 });
 
+test("a throwing workspaces service is logged, not swallowed silently", () => {
+  // Fail-open must not be silent: without a log line, "ungrouped session" and
+  // "host service threw" look identical, and the user sees a cardless character
+  // with no diagnostic.
+  const warnings = [];
+  const ctx = {
+    logger: { warn: (m) => warnings.push(m), info: () => {} },
+    workspaces: {
+      list: {
+        get: () => {
+          throw new Error("kaboom at D:\\secret\\workspace\\path");
+        },
+      },
+    },
+  };
+  assert.equal(workspaceForAgent(ctx, AGENT), null);
+  assert.equal(warnings.length, 1);
+  assert.match(warnings[0], /workspaces service threw/);
+  // The thrown message carried an absolute path. It must NOT leak into the
+  // diagnostic log: warn logs are read far wider than the session that threw.
+  assert.doesNotMatch(warnings[0], /secret/);
+  assert.doesNotMatch(warnings[0], /D:\\/);
+});
+
+test("a logger-less ctx still fails open without crashing", () => {
+  // Tests (and a deployment without settings) may hand us a ctx with no
+  // logger. The optional diagnostic must be a no-op, not a throw.
+  const ctx = {
+    workspaces: {
+      list: {
+        get: () => {
+          throw new Error("nolog");
+        },
+      },
+    },
+  };
+  assert.equal(workspaceForAgent(ctx, AGENT), null);
+});
+
 test("malformed items are skipped rather than fatal", () => {
   // One bad row must not make every other workspace unresolvable.
   const ctx = ctxWith([

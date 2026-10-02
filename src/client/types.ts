@@ -283,7 +283,9 @@ export interface BindingProfile {
   assets: BindingAsset[];
 }
 
-/** One workspace path bound to a profile. */
+/**
+ * One workspace path bound to a profile.
+ */
 export interface WorkspaceBinding {
   /** The normalization key matching compares against; not for display. */
   normalizedPath: string;
@@ -295,6 +297,53 @@ export interface WorkspaceBinding {
    */
   displayPath?: string;
   workspaceId?: string;
+}
+
+/**
+ * One broken binding the service chose to ignore rather than act on.
+ *
+ * These are bindings the writer could not apply (a missing profile, a missing
+ * asset, an unreadable locator, …). The service still serves from the rest of
+ * the view, so this is a *diagnostic* row, not a failure: the host should say
+ * "N bindings were ignored" without ever echoing what they pointed at.
+ *
+ * Deliberately narrow fields. The wire entry may carry paths, resource keys,
+ * or asset content; the host boundary keeps only what a status line needs:
+ *   - `safeId`    an opaque 12-hex handle the user can quote back in support;
+ *   - `reason`     a short stable machine string the service owns;
+ *   - `profileId` the profile the binding pointed at, when the writer had one.
+ *
+ * Never carry a locator, path, key, or asset body off this boundary. An unknown
+ * `reason` is accepted as a plain string: the service may add new reasons
+ * without breaking an older host, which should surface the count and the raw
+ * reason rather than drop the row.
+ */
+export interface IgnoredBrokenBinding {
+  /** Opaque 12-hex handle; safe to log and show, not a path or a key. */
+  safeId: string;
+  /**
+   * Stable machine string from the service (e.g. `missing_profile`).
+   *
+   * Free-form on purpose: a host must not reject a reason it has not heard of,
+   * because that would turn a forward-compatible diagnostic into a
+   * bad-response and hide every broken binding behind "service offline".
+   */
+  reason: string;
+  /** Profile the binding pointed at, when the writer had one. */
+  profileId?: string;
+}
+
+/**
+ * Aggregate of broken bindings the service chose to ignore.
+ *
+ * Optional on the wire so an older service that predates the field still
+ * parses; treat an absent value as "no broken bindings" rather than as unknown.
+ */
+export interface IgnoredBrokenBindings {
+  /** Total number of ignored bindings. MUST equal `entries.length` when both travel. */
+  count: number;
+  /** The ignored bindings themselves, desensitized by the host boundary. */
+  entries: IgnoredBrokenBinding[];
 }
 
 /**
@@ -316,4 +365,13 @@ export interface BindingsView {
    * Carried so a diagnostics row can say *why* without probing.
    */
   openLibraries: string[];
+  /**
+   * Broken bindings the service ignored rather than applied.
+   *
+   * Optional: an older service omits this entirely, which reads as "no broken
+   * bindings". When present, the host boundary has already stripped every
+   * field except `count` and per-entry `safeId`/`reason`/`profileId` -- never a
+   * path, locator, key, or asset body.
+   */
+  ignoredBrokenBindings?: IgnoredBrokenBindings;
 }

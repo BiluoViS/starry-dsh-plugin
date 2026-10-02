@@ -22,6 +22,7 @@ import type {
   BindingAsset,
   BindingProfile,
   BindingsView,
+  IgnoredBrokenBinding,
   WorkspaceBinding,
 } from "./types.js";
 
@@ -94,17 +95,54 @@ function isWorkspaceShaped(value: unknown): value is WorkspaceBinding {
   return true;
 }
 
+/**
+ * One ignored broken binding, after desensitization.
+ *
+ * We deliberately accept ANY string `reason`: the service may ship reasons the
+ * host has never heard of, and rejecting them would turn a forward-compatible
+ * diagnostic into a whole-view `bad-response`. `safeId` is required to be a
+ * non-empty string (12 hex on the wire; we do not enforce the hex shape, only
+ * that it is an opaque token the host can quote back).
+ */
+function isIgnoredEntryShaped(value: unknown): value is IgnoredBrokenBinding {
+  if (typeof value !== "object" || value === null) return false;
+  const entry = value as Record<string, unknown>;
+  if (typeof entry.safeId !== "string" || entry.safeId.length === 0) return false;
+  if (typeof entry.reason !== "string" || entry.reason.length === 0) return false;
+  if (entry.profileId !== undefined && typeof entry.profileId !== "string") return false;
+  return true;
+}
+
+function isIgnoredShaped(value: unknown): boolean {
+  if (typeof value !== "object" || value === null) return false;
+  const group = value as Record<string, unknown>;
+  if (typeof group.count !== "number" || !Number.isFinite(group.count) || group.count < 0) return false;
+  if (!Array.isArray(group.entries) || !group.entries.every(isIgnoredEntryShaped)) return false;
+  return true;
+}
+
 function isViewShaped(body: unknown): body is BindingsView {
   if (typeof body !== "object" || body === null) return false;
   const view = body as Record<string, unknown>;
-  return (
-    Array.isArray(view.profiles) &&
-    view.profiles.every(isProfileShaped) &&
-    Array.isArray(view.workspaces) &&
-    view.workspaces.every(isWorkspaceShaped) &&
-    Array.isArray(view.openLibraries) &&
-    view.openLibraries.every((library) => typeof library === "string")
-  );
+  if (
+    !(
+      Array.isArray(view.profiles) &&
+      view.profiles.every(isProfileShaped) &&
+      Array.isArray(view.workspaces) &&
+      view.workspaces.every(isWorkspaceShaped) &&
+      Array.isArray(view.openLibraries) &&
+      view.openLibraries.every((library) => typeof library === "string")
+    )
+  ) {
+    return false;
+  }
+  // `ignoredBrokenBindings` is optional on the wire. When present it must be
+  // well-shaped; a malformed group is a whole-view bad-response rather than a
+  // silently dropped diagnostic (same reasoning as a malformed profile).
+  if (view.ignoredBrokenBindings !== undefined && !isIgnoredShaped(view.ignoredBrokenBindings)) {
+    return false;
+  }
+  return true;
 }
 
 /** Whether a result is a failure rather than a usable view. */
@@ -170,7 +208,7 @@ export async function fetchBindings(
 
   // Rebuilt field by field rather than returned as-is, so an unexpected extra
   // key on the wire cannot reach a caller that would render it verbatim.
-  return {
+  const rebuilt: BindingsView = {
     profiles: body.profiles.map((profile) => ({
       id: profile.id,
       name: profile.name,
@@ -190,4 +228,21 @@ export async function fetchBindings(
     })),
     openLibraries: [...body.openLibraries],
   };
+
+  // Desensitize the ignored-broken-bindings group: keep only the four fields
+  // the contract allows off this boundary (`count`, and per-entry
+  // `safeId`/`reason`/`profileId`). Any other wire field — path, locator, key,
+  // asset body — is dropped by rebuilding rather than spreading.
+  const ignored = body.ignoredBrokenBindings;
+  if (ignored !== undefined) {
+    rebuilt.ignoredBrokenBindings = {
+      count: ignored.count,
+      entries: ignored.entries.map((entry) => ({
+        safeId: entry.safeId,
+        reason: entry.reason,
+        ...(entry.profileId === undefined ? {} : { profileId: entry.profileId }),
+      })),
+    };
+  }
+  return rebuilt;
 }

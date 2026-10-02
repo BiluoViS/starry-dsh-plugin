@@ -175,6 +175,15 @@ const STARRY_SETTINGS_SCHEMA = z.object({
      * Separated because the advice is "open the library", not "bind something".
      */
     unavailable: z.number().default(0),
+    /**
+     * Count of broken bindings the service ignored rather than applied.
+     *
+     * Diagnostics only: injection still uses the profiles/workspaces that
+     * parsed. Surfaced as a single number because the settings card renders a
+     * line; the per-entry reason/safeId is logged (never a path or key) so the
+     * user can quote it back in support.
+     */
+    broken: z.number().default(0),
     message: z.string().default(""),
     checkedAt: z.number().default(0),
   }).default({
@@ -184,6 +193,7 @@ const STARRY_SETTINGS_SCHEMA = z.object({
     cards: 0,
     worldbooks: 0,
     unavailable: 0,
+    broken: 0,
     message: "",
     checkedAt: 0,
   }),
@@ -202,6 +212,8 @@ interface BindingsReading {
   cards?: number;
   worldbooks?: number;
   unavailable?: number;
+  /** Count of broken bindings the service ignored (desensitized by the client). */
+  broken?: number;
   message?: string;
   checkedAt: number;
 }
@@ -353,7 +365,22 @@ export function apply(ctx: Context, config: Config) {
   });
   const source = () => readSection();
 
-  const discovery = new EndpointDiscovery(config.endpointFile ? [config.endpointFile] : undefined);
+  const discovery = new EndpointDiscovery(
+    config.endpointFile ? [config.endpointFile] : undefined,
+    {
+      // A candidate that exists but cannot be read or parsed is reported once
+      // and then SKIPPED: the next candidate (e.g. the ~/.starry dev fallback)
+      // may still be valid. Without this, a corrupt %APPDATA%/Starry/endpoint.json
+      // made discovery return null forever — "no injection" with no log line.
+      // The message carries no path and no key, only the candidate index.
+      onBadCandidate: (d) => {
+        adapter.logger.warn(
+          `starry: endpoint discovery candidate #${d.index} is ${d.kind}; `
+          + `ignoring it and trying the next candidate.`,
+        );
+      },
+    },
+  );
   const pendingPath = config.endpointFile
     ? join(dirname(config.endpointFile), "pending-auth.json")
     : join(dirname(discovery.firstExistingPath() ?? defaultFirstEndpointPath()), "pending-auth.json");
@@ -369,9 +396,11 @@ export function apply(ctx: Context, config: Config) {
         pluginName: "DeepSeek Harness",
         timestamp: new Date().toISOString(),
       });
-      adapter.logger.info(`starry: wrote ${pendingPath}; authorize in the Starry app to enable injection`);
-    } catch (error) {
-      adapter.logger.warn(`starry: could not write pending-auth: ${message(error)}`);
+      // No absolute path in the log line: pendingPath is a discovery-file
+      // location, and warn/info logs are read far wider than this machine.
+      adapter.logger.info("starry: requested authorization — approve in the Starry app to enable injection");
+    } catch {
+      adapter.logger.warn("starry: could not write pending-auth marker");
     }
   };
 
@@ -470,6 +499,7 @@ export function apply(ctx: Context, config: Config) {
       reading.cards ?? -1,
       reading.worldbooks ?? -1,
       reading.unavailable ?? -1,
+      reading.broken ?? -1,
       reading.message ?? "",
     ].join("\u0000");
     if (key === lastBindingsKey) return;
@@ -483,6 +513,7 @@ export function apply(ctx: Context, config: Config) {
           cards: reading.cards ?? 0,
           worldbooks: reading.worldbooks ?? 0,
           unavailable: reading.unavailable ?? 0,
+          broken: reading.broken ?? 0,
           message: reading.message ?? "",
           checkedAt: reading.checkedAt,
         },
@@ -522,6 +553,20 @@ export function apply(ctx: Context, config: Config) {
 
     const open = new Set(view.openLibraries);
     const assets = serving.assets;
+
+    // Broken bindings the service ignored. The client has already stripped
+    // every field except `count` and per-entry `safeId`/`reason`/`profileId`,
+    // so logging here cannot leak a path, locator, or key.
+    const ignored = view.ignoredBrokenBindings;
+    if (ignored !== undefined && ignored.count > 0) {
+      const summary = ignored.entries
+        .map((e) => `${e.reason}#${e.safeId}`)
+        .join(", ");
+      adapter.logger.warn(
+        `starry: ${ignored.count} broken binding(s) ignored by the service: ${summary}`,
+      );
+    }
+
     await publishBindings({
       state: "resolved",
       profileName: serving.name,
@@ -536,6 +581,7 @@ export function apply(ctx: Context, config: Config) {
         // it here would send the user to open a library that does not exist.
         return library !== null && !open.has(library);
       }).length,
+      ...(ignored === undefined ? {} : { broken: ignored.count }),
       checkedAt,
     });
   };
@@ -942,10 +988,40 @@ export function workspaceForAgent(ctx: AdapterCtx, agent: AgentLike): WorkspaceL
       if (ids.some((id) => String(id) === sessionId)) return workspace;
     }
     return null;
-  } catch {
+  } catch (error) {
     // Resolving where we are must never be the thing that fails a chat step
-    // (CONTRACT.md 7, fail-open), same rule as buildBudget.
+    // (CONTRACT.md 7, fail-open). It must also not be SILENT: a workspaces
+    // service that throws looks identical to "this session is ungrouped", and
+    // both degrade to the default profile, so without this line the user sees
+    // a character without its card with no log line explaining why.
+    //
+    // Deliberately NO path and NO raw error.message: the thrown value comes
+    // from the host service and its text can carry absolute directories, and a
+    // warn log is read far wider than the session that raised it. The error
+    // NAME (TypeError, ReferenceError, …) is enough to classify it.
+    ctx.logger?.warn?.(
+      `starry: workspaces service threw while resolving this session; `
+      + `treating it as ungrouped (fail-open). Cause type: ${diagnosticName(error)}.`,
+    );
     return null;
+  }
+}
+
+/**
+ * A short, path-free classifier for a thrown value.
+ *
+ * Error text is intentionally excluded: it is host-provided and may contain
+ * workspace paths or even payload fragments. The constructor name is stable
+ * and carries no user data, which is all a diagnostic log needs.
+ */
+function diagnosticName(error: unknown): string {
+  if (error instanceof Error && error.name) return error.name;
+  try {
+    return typeof error === "object" && error !== null
+      ? Object.getPrototypeOf(error)?.constructor?.name ?? typeof error
+      : typeof error;
+  } catch {
+    return "unknown";
   }
 }
 
