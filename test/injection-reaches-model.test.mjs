@@ -60,6 +60,7 @@ const UNBOUND_SESSION = "sess-unbound";
 const CURRENT_STEP_MODEL = "deepseek-v3-current-step";
 
 let service;
+let serviceExited = false;
 let scratch = "";
 const originalFetch = globalThis.fetch;
 const resolveRequests = [];
@@ -160,11 +161,14 @@ before(async () => {
   service.stdout.on("data", (chunk) => serviceOutput.push(chunk.toString()));
   service.stderr.on("data", (chunk) => serviceOutput.push(chunk.toString()));
   service.on("error", (error) => serviceOutput.push(error.stack ?? String(error)));
+  service.on("exit", () => {
+    serviceExited = true;
+  });
 
   const deadline = Date.now() + 120_000;
   let ready = false;
   while (Date.now() < deadline) {
-    if (service.exitCode !== null) break;
+    if (serviceExited) break;
     if (existsSync(discoveryFile)) {
       try {
         const response = await fetch(`http://127.0.0.1:${PORT}/v1/health`, {
@@ -208,13 +212,34 @@ before(async () => {
   assert.ok(seams.has("agent/pre-step"), "worldbook seam did not register");
 });
 
-after(() => {
+after(async () => {
   globalThis.fetch = originalFetch;
-  if (service?.pid !== undefined) {
-    spawnSync("taskkill", ["/PID", String(service.pid), "/T", "/F"], {
-      windowsHide: true,
-      stdio: "ignore",
-    });
+  if (service?.pid !== undefined && !serviceExited) {
+    if (process.platform === "win32") {
+      spawnSync("taskkill", ["/PID", String(service.pid), "/T", "/F"], {
+        windowsHide: true,
+        stdio: "ignore",
+      });
+    } else {
+      try {
+        process.kill(service.pid, "SIGTERM");
+      } catch (error) {
+        if (error.code !== "ESRCH") throw error;
+      }
+    }
+    const deadline = Date.now() + 5_000;
+    while (!serviceExited && Date.now() < deadline) {
+      await new Promise((resolve) => setTimeout(resolve, 100));
+    }
+    // A child that ignores SIGTERM must not keep the suite alive forever.
+    if (!serviceExited) {
+      try {
+        process.kill(service.pid, "SIGKILL");
+      } catch (error) {
+        if (error.code !== "ESRCH") throw error;
+      }
+      await new Promise((resolve) => setTimeout(resolve, 200));
+    }
   }
   if (scratch && existsSync(scratch)) {
     rmSync(scratch, { recursive: true, force: true });
