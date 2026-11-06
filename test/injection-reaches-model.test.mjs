@@ -37,14 +37,15 @@ import { spawn, spawnSync } from "node:child_process";
 import { mkdtempSync, rmSync, writeFileSync, existsSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { fileURLToPath } from "node:url";
 
 import { apply } from "../lib/dsh/index.js";
 import { RESOLVE_INJECTIONS_PATH } from "../lib/client/index.js";
 
 const PORT = 44905;
 const API_KEY = "k-93-seams";
-const SERVICE_DIR = "D:\\Starry-1.07\\starry_injection_service";
-const DART = "D:\\flutter\\bin\\cache\\dart-sdk\\bin\\dart.exe";
+const SERVICE_DIR = fileURLToPath(new URL("../../starry_injection_service/", import.meta.url));
+const DART = process.env.STARRY_TEST_DART ?? "dart";
 
 /**
  * The bound workspace, and the session that claims to be in it.
