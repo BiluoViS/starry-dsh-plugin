@@ -627,30 +627,9 @@ export function apply(ctx: Context, config: Config) {
     return result;
   };
 
-  /**
-   * Card text cache, keyed by WORKSPACE AND CURRENT-STEP MODEL, not by card id.
-   *
-   * The host no longer knows which card applies -- the planner resolves that
-   * from the workspace (task 9.1) -- so workspace plus the authoritative model
-   * snapshot are the request identity available before the call. Keying by card
-   * id would require knowing the answer first; omitting model would reuse a plan
-   * across different current-step model identities.
-   *
-   * The key must be the workspace and not, say, a single shared slot: two
-   * workspaces normally resolve to different cards, and one cache entry for
-   * both would serve one project's character inside another's session -- the
-   * exact failure that looks like success.
-   *
-   * `system-prompt/assemble` runs on EVERY step, so an uncached card would mean
-   * an HTTP round trip per step inside a synchronous waterfall. Cards are
-   * treated as immutable for v1 (decision D3 in the design note): entries never
-   * expire, and the in-flight promise is shared so N concurrent agents in the
-   * same workspace make one request, not N.
-   *
-   * A failed fetch is NOT cached: caching `null` would make one unlucky moment
-   * (Starry still starting up) disable the card for the rest of the process.
-   */
-  const cardCache = new Map<string, ResolvedCard>();
+  // Re-resolve on each assembly: bindings, payloads and account grants can
+  // change between steps. Only simultaneous requests to the same authority
+  // share a promise; no resolved text survives the request.
   const cardInFlight = new Map<string, Promise<ResolvedCard | null>>();
 
   const fetchCardForWorkspace = async (
@@ -658,24 +637,24 @@ export function apply(ctx: Context, config: Config) {
     model: string,
   ): Promise<ResolvedCard | null> => {
     const fields = workspaceFields(adapter, agent);
-    const key = cardCacheKey(fields, model);
-    const cached = cardCache.get(key);
-    if (cached !== undefined) return cached;
+    const options = endpointOrFailOpen();
+    if (options === null) return null;
+    const key = JSON.stringify([
+      options.baseUrl,
+      options.apiKey,
+      cardRequestKey(fields, model),
+    ]);
     const inFlight = cardInFlight.get(key);
     if (inFlight !== undefined) return await inFlight;
 
     const request = (async (): Promise<ResolvedCard | null> => {
-      const options = endpointOrFailOpen();
-      if (options === null) return null;
       // No probe and no worldbooks: this call's sole purpose is the card text,
       // so the service does no entry selection for it.
       const plan = planOrNull(
         await resolveInjections({ ...fields, model }, options),
         "system prompt",
       );
-      const card = plan?.card ?? null;
-      if (card !== null) cardCache.set(key, card);
-      return card;
+      return plan?.card ?? null;
     })();
     cardInFlight.set(key, request);
     try {
@@ -960,21 +939,14 @@ export function resolveEndpoint(
  * profile. Treating it as an error would fail steps that work today.
  */
 /**
- * Cache key for a workspace request.
- *
- * Distinct workspaces MUST produce distinct keys. The card cache is keyed by
- * workspace because the host no longer knows which card applies, so a shared
- * key would serve one project's character inside another project's session --
- * a failure with no error attached to it.
- *
- * Sessions with no workspace share one key: they all resolve through the
- * planner's default profile, so they genuinely are the same question.
+ * Identity for simultaneous card requests. Ungrouped sessions ask for the
+ * default profile; grouped sessions retain the original path and workspace ID.
  */
-export function cardCacheKey(
-  fields: { workspacePath?: string },
+export function cardRequestKey(
+  fields: { workspacePath?: string; workspaceId?: string },
   model: string,
 ): string {
-  return JSON.stringify([fields.workspacePath ?? "<no-workspace>", model]);
+  return JSON.stringify([fields.workspacePath ?? null, fields.workspaceId ?? null, model]);
 }
 
 export function workspaceForAgent(ctx: AdapterCtx, agent: AgentLike): WorkspaceLike | null {

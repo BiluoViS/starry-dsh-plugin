@@ -393,6 +393,14 @@ test("the same workspace is resolved again when the current-step model changes",
   );
 });
 
+test("later assemblies re-resolve the same workspace and model", async () => {
+  const agent = makeAgent();
+  const before = resolveRequests.length;
+  await assembleStep(agent);
+  await assembleStep(agent);
+  assert.equal(resolveRequests.length - before, 2);
+});
+
 test("a missing assembly model fails open and does not issue a request", async () => {
   const seam = seams.get("system-prompt/assemble");
   const agent = makeAgent();

@@ -9,12 +9,12 @@
  * workspace fields, so the planner answers from its default profile) instead of
  * throwing, because resolving where we are must never be the thing that fails a
  * chat step. But failing open must not become "quietly inject the wrong thing":
- * the cache key test is the one that pins that.
+ * the request identity test is the one that pins that.
  */
 import { test } from "node:test";
 import assert from "node:assert/strict";
 
-import { cardCacheKey, workspaceFields, workspaceForAgent } from "../lib/dsh/index.js";
+import { cardRequestKey, workspaceFields, workspaceForAgent } from "../lib/dsh/index.js";
 
 /** A ctx whose workspaces service reports the given items. */
 function ctxWith(items) {
@@ -164,11 +164,7 @@ test("session ids are compared as strings", () => {
   assert.equal(workspaceForAgent(ctx, { id: "1" })?.workspaceId, "ws-b");
 });
 
-test("two workspaces produce two different cache keys", () => {
-  // The card cache is keyed by workspace because the host no longer knows which
-  // card applies. If both workspaces produced the same key, one project's
-  // character would be served inside another's session -- a failure that looks
-  // exactly like success.
+test("two workspaces submit different paths", () => {
   const ctx = ctxWith([
     workspace("ws-a", "D:\\ProjA", ["session-1"]),
     workspace("ws-b", "D:\\ProjB", ["session-2"]),
@@ -193,27 +189,28 @@ test("the first matching workspace wins deterministically", () => {
   }
 });
 
-test("the cache key separates workspaces and models", () => {
+test("the request key separates workspaces, IDs and models", () => {
   // Both dimensions are load-bearing. Sharing across workspaces serves one
   // project's card in another project; sharing across models reuses a plan made
   // for a different current-step model.
   const keys = new Set([
-    cardCacheKey({ workspacePath: "D:\\\\ProjA" }, "model-a"),
-    cardCacheKey({ workspacePath: "D:\\\\ProjB" }, "model-a"),
-    cardCacheKey({ workspacePath: "D:\\\\ProjA" }, "model-b"),
-    cardCacheKey({}, "model-a"),
+    cardRequestKey({ workspacePath: "D:\\\\ProjA" }, "model-a"),
+    cardRequestKey({ workspacePath: "D:\\\\ProjB" }, "model-a"),
+    cardRequestKey({ workspacePath: "D:\\\\ProjA" }, "model-b"),
+    cardRequestKey({ workspacePath: "D:\\\\ProjA", workspaceId: "other" }, "model-a"),
+    cardRequestKey({}, "model-a"),
   ]);
-  assert.equal(keys.size, 4);
+  assert.equal(keys.size, 5);
 });
 
-test("the cache key is stable for the same workspace and model", () => {
+test("the request key is stable for the same workspace and model", () => {
   assert.equal(
-    cardCacheKey({ workspacePath: "D:\\\\Proj" }, "model-a"),
-    cardCacheKey({ workspacePath: "D:\\\\Proj" }, "model-a"),
+    cardRequestKey({ workspacePath: "D:\\\\Proj" }, "model-a"),
+    cardRequestKey({ workspacePath: "D:\\\\Proj" }, "model-a"),
   );
 });
 
 test("workspaceless sessions share one key only for the same model", () => {
-  assert.equal(cardCacheKey({}, "model-a"), cardCacheKey({ workspacePath: undefined }, "model-a"));
-  assert.notEqual(cardCacheKey({}, "model-a"), cardCacheKey({}, "model-b"));
+  assert.equal(cardRequestKey({}, "model-a"), cardRequestKey({ workspacePath: undefined }, "model-a"));
+  assert.notEqual(cardRequestKey({}, "model-a"), cardRequestKey({}, "model-b"));
 });
