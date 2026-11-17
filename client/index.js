@@ -1,7 +1,8 @@
 /**
  * @starry/dsh-plugin — browser half.
  *
- * Contributes one card to the settings "Plugin configuration" tab through the
+ * Registers Starry in the sidebar and renders its webpage in the main panel.
+ * Also contributes a card to the settings "Plugin configuration" tab through the
  * official `settings.plugin.item` slot, editing the `starry` settings
  * namespace (`injectRatio`, `baseUrl`, and `apiKey`) that the host side
  * registers and reads. Binding selection belongs exclusively to Starry Gateway.
@@ -51,14 +52,603 @@ window.__ModuleLoader__.load({
 
     var name = "starry-client";
     /**
-     * `connection` and `remote` are REQUIRED even though this file never touches
+     * `connection` and `remote` are required by the settings sub-scope even
+     * though this file never touches
      * them: `settingsScope.bind()` resolves the transport through the CALLER's
      * context (`ctx.get("connection")` for the api, `ctx.get("remote")` for the
      * forwarded `settings/document-updated` invalidation). Omitting them makes
      * those lookups fail inside bind, so the scope never reads the Host and the
      * card stays unavailable forever. The official cards inject the same set.
      */
-    var inject = ["slots", "settingsScope", "connection", "remote"];
+    var inject = ["slots", "layout"];
+
+    var WEB_URL_KEY = "@starry/dsh-plugin/web-url";
+    var DEFAULT_WEB_URL = "http://127.0.0.1:6193/";
+    var PROFILE_CACHE_KEY = "@starry/dsh-plugin/profile";
+    var profileSnapshot = null;
+    var profileListeners = new Set();
+    var hostInstanceId = "dsh-" + Date.now().toString(36) + "-" + Math.random().toString(36).slice(2);
+    var startRoleConversation = null;
+    var openRoleConversation = null;
+    var disconnectRoleAccount = null;
+    var cancelRoleConversation = null;
+    var conversationRequests = new Map();
+    var cancelledConversations = new Set();
+    var CONSENT_KEY = "@starry/dsh-plugin/pending-roles";
+    var consentSnapshot = null;
+    var consentListeners = new Set();
+
+    function publishConsent(value) {
+      consentSnapshot = value;
+      consentListeners.forEach(function (listener) { listener(value); });
+    }
+
+    function savedConversations() {
+      try { return JSON.parse(window.sessionStorage.getItem(CONSENT_KEY) || "{}"); }
+      catch (error) { console.warn("Starry pending session unavailable:", error.name); return {}; }
+    }
+
+    function rememberConversation(id, value) {
+      var saved = savedConversations();
+      saved[id] = value;
+      Object.keys(saved).forEach(function (key) {
+        if (Date.now() - saved[key].createdAt > 300000) delete saved[key];
+      });
+      try { window.sessionStorage.setItem(CONSENT_KEY, JSON.stringify(saved)); }
+      catch (error) { console.warn("Starry pending session save failed:", error.name); }
+    }
+
+    async function handleConversationRequest(value, send) {
+      if (value.type === "starry.conversation.disconnect" && value.version === 1) {
+        if (disconnectRoleAccount) {
+          try { await disconnectRoleAccount(value); }
+          catch (error) { console.warn("Starry account disconnect failed:", error.message); }
+        }
+        return;
+      }
+      if (value.type !== "starry.conversation.start" || value.version !== 1
+        || typeof value.requestId !== "string" || !/^[a-zA-Z0-9-]{1,128}$/.test(value.requestId)) return;
+      var fingerprint = JSON.stringify(value.role), state = conversationRequests.get(value.requestId);
+      try {
+        if (!startRoleConversation) throw new Error("DSH 会话服务尚未准备好");
+        if (state && state.fingerprint !== fingerprint) throw new Error("同一准备请求不能切换角色");
+        if (!state) {
+          if (conversationRequests.size >= 64) {
+            var victim = Array.from(conversationRequests).find(function (entry) { return entry[1].result; });
+            if (!victim) throw new Error("角色准备任务过多，请稍后重试");
+            conversationRequests.delete(victim[0]);
+          }
+          state = { fingerprint: fingerprint, send: send, progress: null, result: null };
+          conversationRequests.set(value.requestId, state);
+          var current = state;
+          current.task = startRoleConversation(value, async function (progress) {
+            current.progress = { type: "starry.conversation.progress", version: 1,
+              requestId: value.requestId, message: progress.message, status: progress.status };
+            if (progress.authorizationUrl) {
+              publishConsent({ url: progress.authorizationUrl, origin: new URL(readWebUrl()).origin,
+                requestId: value.requestId });
+            } else if (progress.status !== "authorizing") publishConsent(null);
+            await current.send(current.progress);
+          }).then(async function (sessionId) {
+            publishConsent(null);
+            current.result = { type: "starry.conversation.result", version: 1,
+              requestId: value.requestId, sessionId: sessionId, ok: true };
+            if (await current.send(current.result) !== false && openRoleConversation) openRoleConversation(sessionId);
+          }, async function (error) {
+            publishConsent(null);
+            current.result = { type: "starry.conversation.result", version: 1,
+              requestId: value.requestId, ok: false, retryable: error.retryable !== false, message: error.message || "无法开始对话" };
+            await current.send(current.result);
+            conversationRequests.delete(value.requestId);
+          });
+          await current.task;
+        } else {
+          state.send = send;
+          if (state.result) {
+            if (await send(state.result) !== false && state.result.ok && openRoleConversation) openRoleConversation(state.result.sessionId);
+          } else if (state.progress) await send(state.progress);
+        }
+      } catch (error) {
+        await send({ type: "starry.conversation.result", version: 1,
+          requestId: value.requestId, ok: false, retryable: true, message: error.message || "无法开始对话" });
+      }
+    }
+
+    function hostHandshake(runtime, instanceId) {
+      return { type: "starry.host.connect", version: 1,
+        host: { id: "dsh", runtime: runtime, instanceId: instanceId } };
+    }
+
+    function publishProfile(value) {
+      profileSnapshot = value;
+      profileListeners.forEach(function (listener) { listener(value); });
+    }
+
+    function destinationUrl(base, path) {
+      var url = new URL(base);
+      if (!path) return url.href;
+      if (url.hash.startsWith("#/")) url.hash = "#" + path;
+      else url.pathname = path;
+      return url.href;
+    }
+
+    function readProfileCache() {
+      try {
+        return JSON.parse(window.localStorage.getItem(PROFILE_CACHE_KEY) || "null");
+      } catch (error) {
+        console.warn("Starry avatar cache unavailable:", error.name);
+        return null;
+      }
+    }
+
+    function validAvatar(value) {
+      return typeof value === "string" && value.length <= 1400000
+        && /^data:image\/(png|jpeg|webp|gif);base64,[A-Za-z0-9+/=]+$/.test(value);
+    }
+
+    function StarryProfileAction(props) {
+      var state = react.useState(profileSnapshot);
+      react.useEffect(function () {
+        profileListeners.add(state[1]);
+        state[1](profileSnapshot);
+        return function () { profileListeners.delete(state[1]); };
+      }, []);
+      var profile = state[0];
+      return reactJsxRuntime.jsxs("button", {
+        type: "button", className: "starry-profile-action",
+        title: "Starry 个人中心", "aria-label": "Starry 个人中心",
+        onClick: props.onClick,
+        children: [
+          profile && validAvatar(profile.avatar)
+            ? reactJsxRuntime.jsx("img", { src: profile.avatar, alt: "", width: 28, height: 28 })
+            : reactJsxRuntime.jsx(StarryPanelIcon, { size: 24 }),
+          props.wide ? reactJsxRuntime.jsx("span", {
+            children: profile && profile.username ? profile.username : "个人中心",
+          }) : null,
+        ],
+      });
+    }
+
+    function validateWebUrl(value) {
+      var url = new URL(value);
+      if (!["http:", "https:"].includes(url.protocol)
+        || url.username || url.password || url.search
+        || (url.hash && !url.hash.startsWith("#/"))) {
+        throw new Error("请输入 HTTP 或 HTTPS 网页地址，地址中不要包含凭证或查询参数。");
+      }
+      return url.href;
+    }
+
+    function readWebUrl() {
+      try {
+        return validateWebUrl(window.localStorage.getItem(WEB_URL_KEY) || DEFAULT_WEB_URL);
+      } catch (error) {
+        console.warn("Starry webpage preference unavailable:", error.name);
+        return DEFAULT_WEB_URL;
+      }
+    }
+
+    function StarryPanelIcon(props) {
+      return reactJsxRuntime.jsx("svg", {
+        width: props.size || 18, height: props.size || 18, viewBox: "0 0 24 24",
+        fill: "none", stroke: "currentColor", strokeWidth: 1.6, "aria-hidden": true,
+        children: reactJsxRuntime.jsx("path", {
+          d: "M12 3l2.5 6.5L21 12l-6.5 2.5L12 21l-2.5-6.5L3 12l6.5-2.5L12 3z",
+        }),
+      });
+    }
+
+    // Desktop's supported guest lease makes Starry a top-level document. OAuth
+    // redirects then remain in the same guest and storage partition.
+    function StarryNativePage(props) {
+      var guestRef = react.useRef(null);
+      var guestEvents = react.useRef(null);
+      var leaseState = react.useState(null);
+      var lease = leaseState[0];
+      var desktop = window.dshDesktop.browser;
+      react.useEffect(function () {
+        var disposed = false, acquired = null, unsubscribe = null, timer = null;
+        var polling = false, requestedAvatar = null;
+        var origin = new URL(props.url).origin;
+        function report(error) {
+          if (!disposed) props.onError("Starry 网页加载失败：" + error.message);
+        }
+        function request(message, responseType) {
+          var guest = guestRef.current;
+          if (!guest || new URL(guest.getURL()).origin !== origin) return Promise.resolve(null);
+          // This script reads only our display protocol, never DOM account
+          // storage. Each navigation rechecks the origin inside the guest.
+          var script = "(function(){if(location.origin!==" + JSON.stringify(origin)
+            + ")return null;"
+            // Preserve late thumbnail replies until the next bounded read.
+            + "var box=window.__starryPresentationReplies;"
+            + "if(!box){box=window.__starryPresentationReplies={avatar:null};"
+            + "window.addEventListener('message',function(event){"
+            + "if(event.source!==window||event.origin!==location.origin||!event.data||event.data.version!==1)return;"
+            + "if(event.data.type==='starry.avatar'&&typeof event.data.accountId==='string'"
+            + "&&typeof event.data.avatarKey==='string'&&typeof event.data.avatar==='string'&&event.data.avatar.length<=1400000)"
+            + "box.avatar={type:'starry.avatar',version:1,accountId:event.data.accountId,avatarKey:event.data.avatarKey,avatar:event.data.avatar};"
+            + "if(event.data.type==='starry.profile'&&box.avatar&&"
+            + "(box.avatar.accountId!==event.data.accountId||box.avatar.avatarKey!==event.data.avatarKey))box.avatar=null;});}"
+            + "window.postMessage(" + JSON.stringify(hostHandshake("webview", acquired ? acquired.lease : hostInstanceId))
+            + ",location.origin);"
+            + "if(" + JSON.stringify(responseType) + "==='starry.avatar'&&box.avatar&&"
+            + "box.avatar.accountId===" + JSON.stringify(message.accountId || "")
+            + "&&box.avatar.avatarKey===" + JSON.stringify(message.avatarKey || "")
+            + "){var saved=box.avatar;box.avatar=null;return saved;}"
+            + "return new Promise(function(resolve){"
+            + "var timeout=setTimeout(function(){window.removeEventListener('message',receive);resolve(null)},1500);"
+            + "function receive(event){if(event.source!==window||event.origin!==location.origin"
+            + "||!event.data||event.data.version!==1||event.data.type!=="
+            + JSON.stringify(responseType) + ")return;"
+            + "clearTimeout(timeout);window.removeEventListener('message',receive);resolve(event.data)}"
+            + "window.addEventListener('message',receive);window.postMessage("
+            + JSON.stringify(message) + ",location.origin)})})()";
+          return guest.executeJavaScript(script);
+        }
+        async function poll() {
+          if (disposed || polling) return;
+          polling = true;
+          try {
+            var guest = guestRef.current;
+            if (guest && new URL(guest.getURL()).origin === origin) {
+              var roleScript = "(function(){if(location.origin!==" + JSON.stringify(origin) + ")return null;"
+                + "if(!window.__starryConversationMailbox){var box=window.__starryConversationMailbox={pending:[]};"
+                + "window.addEventListener('message',function(e){if(e.source!==window||e.origin!==location.origin"
+                + "||!e.data||e.data.version!==1||!['starry.conversation.start','starry.conversation.disconnect'].includes(e.data.type))return;"
+                + "if(JSON.stringify(e.data).length<=150000&&box.pending.length<8)box.pending.push(e.data);});}"
+                + "return window.__starryConversationMailbox.pending.splice(0,8);})()";
+              var intent = await guest.executeJavaScript(roleScript);
+              if (Array.isArray(intent) && !disposed) intent.forEach(function (value) {
+                void handleConversationRequest(value, function (reply) {
+                if (!disposed && new URL(guest.getURL()).origin === origin) {
+                  return guest.executeJavaScript("if(location.origin===" + JSON.stringify(origin)
+                    + ")window.postMessage(" + JSON.stringify(reply) + ",location.origin)")
+                    .catch(report);
+                }
+                return false;
+                }).catch(report);
+              });
+            }
+            var value = await request({ type: "starry.profile.connect", version: 1 }, "starry.profile");
+            if (disposed || !value || typeof value.accountId !== "string"
+              || typeof value.avatarKey !== "string" || typeof value.username !== "string") return;
+            if (!value.accountId) {
+              publishProfile(null);
+              window.localStorage.removeItem(PROFILE_CACHE_KEY);
+              requestedAvatar = null;
+              return;
+            }
+            var cached = readProfileCache();
+            var match = cached && cached.origin === origin && cached.accountId === value.accountId
+              && cached.avatarKey === value.avatarKey && validAvatar(cached.avatar);
+            var profile = { origin: origin, accountId: value.accountId,
+              avatarKey: value.avatarKey, username: value.username, avatar: match ? cached.avatar : null };
+            publishProfile(profile);
+            var key = value.accountId + ":" + value.avatarKey;
+            if (match || !value.avatarKey || requestedAvatar === key) return;
+            requestedAvatar = key;
+            var avatar = await request({ type: "starry.avatar.request", version: 1,
+              accountId: value.accountId, avatarKey: value.avatarKey }, "starry.avatar");
+            if (!avatar || !validAvatar(avatar.avatar)) requestedAvatar = null;
+            if (disposed || !avatar || avatar.accountId !== value.accountId
+              || avatar.avatarKey !== value.avatarKey || !validAvatar(avatar.avatar)) return;
+            var latest = await request({ type: "starry.profile.connect", version: 1 }, "starry.profile");
+            if (disposed || !latest || latest.accountId !== value.accountId
+              || latest.avatarKey !== value.avatarKey) {
+              requestedAvatar = null;
+              return;
+            }
+            profile.avatar = avatar.avatar;
+            publishProfile(profile);
+            window.localStorage.setItem(PROFILE_CACHE_KEY, JSON.stringify(profile));
+          } catch (error) {
+            requestedAvatar = null;
+            console.warn("Starry guest profile unavailable:", error.name);
+          } finally { polling = false; }
+        }
+        desktop.acquire("@starry/dsh-plugin:" + origin).then(function (value) {
+          acquired = value;
+          if (disposed) return desktop.release(value.lease);
+          unsubscribe = desktop.onOpenRequested(value.lease, function (url) {
+            var target = new URL(url);
+            if (["http:", "https:"].includes(target.protocol) && !target.username && !target.password) {
+              publishConsent({ url: target.href, origin: origin });
+            }
+          });
+          leaseState[1](value);
+          timer = window.setInterval(function () { void poll(); }, 2000);
+        }).catch(report);
+        return function () {
+          disposed = true;
+          if (timer !== null) window.clearInterval(timer);
+          if (unsubscribe) unsubscribe();
+          if (acquired) desktop.release(acquired.lease).catch(function (error) {
+            console.warn("Starry guest release failed:", error.name);
+          });
+        };
+      }, [props.url]);
+      // Bind during the DOM commit, before the bootstrap document can emit
+      // dom-ready; a passive effect can miss that first event on a warm host.
+      function bindGuest(guest) {
+        var previous = guestEvents.current;
+        if (previous) {
+          previous.guest.removeEventListener("dom-ready", previous.ready);
+          previous.guest.removeEventListener("did-fail-load", previous.failed);
+          guestEvents.current = null;
+        }
+        guestRef.current = guest;
+        if (!guest || !lease) return;
+        function ready() {
+          if (guest.getURL() === "about:blank#" + lease.lease) {
+            guest.loadURL(props.url).catch(function (error) {
+              props.onError("Starry 网页加载失败：" + error.message);
+            });
+          }
+        }
+        function failed(event) {
+          if (event.isMainFrame && event.errorCode !== -3) {
+            props.onError("Starry 网页加载失败：" + event.errorDescription);
+          }
+        }
+        guest.addEventListener("dom-ready", ready);
+        guest.addEventListener("did-fail-load", failed);
+        guestEvents.current = { guest: guest, ready: ready, failed: failed };
+      }
+      return lease ? reactJsxRuntime.jsx("webview", {
+        ref: bindGuest, src: "about:blank#" + lease.lease, partition: lease.partition,
+        allowpopups: "", "data-sidebar-browser-frame": "webview", name: lease.lease,
+        title: props.label || "Starry",
+      }) : reactJsxRuntime.jsx("p", { role: "status", children: "正在打开 Starry…" });
+    }
+
+    /** A second approved lease shares site storage while keeping the role page alive. */
+    function StarryConsentGuest(props) {
+      var guestRef = react.useRef(null);
+      var events = react.useRef(null);
+      var state = react.useState(null), lease = state[0];
+      var desktop = window.dshDesktop.browser;
+      react.useEffect(function () {
+        var disposed = false, acquired = null, unsubscribe = null;
+        desktop.acquire("@starry/dsh-plugin:" + props.origin).then(function (value) {
+          acquired = value;
+          if (disposed) return desktop.release(value.lease);
+          unsubscribe = desktop.onOpenRequested(value.lease, function (url) {
+            var target = new URL(url);
+            if (["http:", "https:"].includes(target.protocol) && !target.username && !target.password && guestRef.current) {
+              guestRef.current.loadURL(target.href).catch(props.onError);
+            }
+          });
+          state[1](value);
+        }).catch(props.onError);
+        return function () {
+          disposed = true;
+          if (unsubscribe) unsubscribe();
+          if (acquired) desktop.release(acquired.lease).catch(props.onError);
+        };
+      }, [props.origin]);
+      function bind(guest) {
+        if (events.current) events.current.guest.removeEventListener("dom-ready", events.current.ready);
+        guestRef.current = guest;
+        if (!guest || !lease) { events.current = null; return; }
+        function ready() {
+          if (guest.getURL() === "about:blank#" + lease.lease) guest.loadURL(props.url).catch(props.onError);
+        }
+        guest.addEventListener("dom-ready", ready);
+        events.current = { guest: guest, ready: ready };
+      }
+      return lease ? reactJsxRuntime.jsx("webview", {
+        ref: bind, src: "about:blank#" + lease.lease, partition: lease.partition,
+        allowpopups: "", name: lease.lease, title: "Starry 插件授权",
+      }) : reactJsxRuntime.jsx("p", { role: "status", children: "正在打开授权页…" });
+    }
+
+    function StarryConsent(props) {
+      var opened = react.useRef(null);
+      react.useEffect(function () {
+        return function () { if (opened.current && !opened.current.closed) opened.current.close(); };
+      }, []);
+      var native = window.dshDesktop && window.dshDesktop.browser;
+      return reactJsxRuntime.jsx("div", { className: "starry-consent-overlay",
+        children: reactJsxRuntime.jsxs("section", { className: "starry-consent-dialog",
+          role: "dialog", "aria-modal": true, "aria-label": "Starry 插件授权",
+          children: [
+            reactJsxRuntime.jsxs("header", { children: [
+              reactJsxRuntime.jsx("strong", { children: "Starry 插件授权" }),
+              reactJsxRuntime.jsx("button", { type: "button", onClick: props.onClose, children: "关闭" }),
+            ] }),
+            native ? reactJsxRuntime.jsx(StarryConsentGuest, props) : reactJsxRuntime.jsxs("div", { children: [
+              reactJsxRuntime.jsx("p", { children: "批准后将继续准备当前角色。" }),
+              reactJsxRuntime.jsx("button", { type: "button", onClick: function () {
+                opened.current = window.open(props.url, "starry-dsh-consent");
+                if (!opened.current) props.onError(new Error("授权窗口被拦截，请允许弹窗后重试"));
+              }, children: "打开 Starry 授权页" }),
+            ] }),
+          ],
+        }),
+      });
+    }
+
+    function StarryWebPage(props) {
+      props = props || {};
+      var urlState = react.useState(readWebUrl);
+      var url = urlState[0], setUrl = urlState[1];
+      var draftState = react.useState(url);
+      var draft = draftState[0], setDraft = draftState[1];
+      var editState = react.useState(false);
+      var editing = editState[0], setEditing = editState[1];
+      var errorState = react.useState("");
+      var error = errorState[0], setError = errorState[1];
+      var reloadState = react.useState(0);
+      var revision = reloadState[0], setRevision = reloadState[1];
+      var frameRef = react.useRef(null);
+      var consentState = react.useState(consentSnapshot);
+      react.useEffect(function () {
+        consentListeners.add(consentState[1]);
+        consentState[1](consentSnapshot);
+        return function () { consentListeners.delete(consentState[1]); };
+      }, []);
+      var pageUrl = destinationUrl(url, props.path);
+
+      react.useEffect(function () {
+        var origin = new URL(url).origin;
+        var current = null;
+        var requestedAvatar = null;
+        var requestedAt = 0;
+        var disposed = false;
+        function send(message) {
+          if (disposed || !frameRef.current) return false;
+          if (frameRef.current) frameRef.current.contentWindow.postMessage(message, origin);
+          return true;
+        }
+        function receive(event) {
+          if (!frameRef.current || event.source !== frameRef.current.contentWindow
+            || event.origin !== origin || !event.data || event.data.version !== 1) return;
+          var value = event.data;
+          if (value.type === "starry.conversation.start" || value.type === "starry.conversation.disconnect") {
+            void handleConversationRequest(value, send);
+          } else if (value.type === "starry.profile.ready") {
+            send(hostHandshake("iframe", hostInstanceId));
+            send({ type: "starry.profile.connect", version: 1 });
+          } else if (value.type === "starry.profile") {
+            if (typeof value.accountId !== "string" || typeof value.avatarKey !== "string"
+              || typeof value.username !== "string") return;
+            current = { origin: origin, accountId: value.accountId,
+              avatarKey: value.avatarKey, username: value.username };
+            if (!value.accountId) {
+              publishProfile(null);
+              requestedAvatar = null;
+              try { window.localStorage.removeItem(PROFILE_CACHE_KEY); }
+              catch (error) { console.warn("Starry avatar cache clear failed:", error.name); }
+              return;
+            }
+            var cached = readProfileCache();
+            var match = cached && cached.origin === origin && cached.accountId === value.accountId
+              && cached.avatarKey === value.avatarKey && validAvatar(cached.avatar);
+            publishProfile(Object.assign({}, current, { avatar: match ? cached.avatar : null }));
+            var requestKey = value.accountId + ":" + value.avatarKey;
+            if (!match && value.avatarKey &&
+              (requestedAvatar !== requestKey || Date.now() - requestedAt >= 2000)) {
+              requestedAvatar = requestKey;
+              requestedAt = Date.now();
+              send({ type: "starry.avatar.request", version: 1,
+                accountId: value.accountId, avatarKey: value.avatarKey });
+            }
+          } else if (value.type === "starry.avatar" && current
+            && value.accountId === current.accountId && value.avatarKey === current.avatarKey
+          ) {
+            if (!validAvatar(value.avatar)) {
+              requestedAvatar = null;
+              return;
+            }
+            var next = Object.assign({}, current, { avatar: value.avatar });
+            publishProfile(next);
+            try { window.localStorage.setItem(PROFILE_CACHE_KEY, JSON.stringify(next)); }
+            catch (error) { console.warn("Starry avatar cache save failed:", error.name); }
+          }
+        }
+        window.addEventListener("message", receive);
+        var timer = window.setInterval(function () {
+          send(hostHandshake("iframe", hostInstanceId));
+          send({ type: "starry.profile.connect", version: 1 });
+        }, 2000);
+        return function () {
+          disposed = true;
+          window.clearInterval(timer);
+          window.removeEventListener("message", receive);
+        };
+      }, [url, props.path, revision]);
+
+      function saveUrl(event) {
+        event.preventDefault();
+        try {
+          var next = validateWebUrl(draft.trim());
+          window.localStorage.setItem(WEB_URL_KEY, next);
+          if (new URL(next).origin !== new URL(url).origin) publishProfile(null);
+          setUrl(next);
+          setDraft(next);
+          setError("");
+          setEditing(false);
+        } catch (caught) {
+          setError(caught instanceof TypeError
+            ? "请输入完整的 HTTP 或 HTTPS 网页地址。"
+            : caught.message || "无法保存网页地址，请检查浏览器存储权限。");
+        }
+      }
+
+      return reactJsxRuntime.jsxs("section", {
+        className: "starry-web-page", "aria-label": "Starry 网页",
+        children: [
+          reactJsxRuntime.jsxs("header", {
+            className: "starry-web-toolbar",
+            children: [
+              reactJsxRuntime.jsx("strong", { children: props.label || "Starry" }),
+              reactJsxRuntime.jsx("button", {
+                type: "button", onClick: function () { setRevision(revision + 1); },
+                children: "刷新",
+              }),
+              reactJsxRuntime.jsx("a", {
+                href: pageUrl, target: "_blank", rel: "noopener noreferrer",
+                children: "在浏览器打开",
+              }),
+              reactJsxRuntime.jsx("button", {
+                type: "button", "aria-expanded": editing,
+                onClick: function () { setEditing(!editing); },
+                children: "网页地址",
+              }),
+            ],
+          }),
+          editing ? reactJsxRuntime.jsxs("form", {
+            className: "starry-web-address", onSubmit: saveUrl,
+            children: [
+              reactJsxRuntime.jsx("label", {
+                htmlFor: "starry-web-url", children: "Starry 网页地址",
+              }),
+              reactJsxRuntime.jsx("input", {
+                id: "starry-web-url", type: "url", required: true, value: draft,
+                onChange: function (event) { setDraft(event.target.value); },
+                "aria-describedby": "starry-web-url-help",
+              }),
+              reactJsxRuntime.jsx("button", { type: "submit", children: "保存并打开" }),
+              reactJsxRuntime.jsx("p", {
+                id: "starry-web-url-help",
+                children: "本机默认使用 6193；也可填写已部署的 Starry 网页地址。无法显示或需要登录时，可在浏览器打开。",
+              }),
+              error ? reactJsxRuntime.jsx("p", { role: "alert", children: error }) : null,
+            ],
+          }) : null,
+          error && !editing ? reactJsxRuntime.jsx("p", { role: "alert", children: error }) : null,
+          consentState[0] ? reactJsxRuntime.jsx(StarryConsent, {
+            url: consentState[0].url, origin: consentState[0].origin,
+            key: consentState[0].url,
+            onClose: function () {
+              var pending = consentState[0];
+              if (pending.requestId) cancelledConversations.add(pending.requestId);
+              publishConsent(null);
+              if (pending.requestId && cancelRoleConversation) {
+                void cancelRoleConversation(pending.requestId).catch(function (error) { setError(error.message); });
+              }
+            },
+            onError: function (error) { setError(error.message || "无法打开授权页"); },
+          }) : null,
+          window.dshDesktop && window.dshDesktop.protocolVersion === 1 && window.dshDesktop.browser
+            ? reactJsxRuntime.jsx(StarryNativePage, {
+              url: pageUrl, label: props.label, key: pageUrl + ":" + revision, onError: setError,
+            }) : reactJsxRuntime.jsx("iframe", {
+            title: props.label || "Starry", src: pageUrl, key: pageUrl + ":" + revision,
+            ref: frameRef,
+            onLoad: function () {
+              frameRef.current.contentWindow.postMessage(
+                hostHandshake("iframe", hostInstanceId), new URL(url).origin);
+              frameRef.current.contentWindow.postMessage(
+                { type: "starry.profile.connect", version: 1 }, new URL(url).origin);
+            },
+            sandbox: "allow-scripts allow-same-origin allow-forms allow-popups allow-popups-to-escape-sandbox allow-downloads",
+            referrerPolicy: "no-referrer",
+          }),
+        ],
+      });
+    }
 
     /** Default injection budget ratio, mirroring the host-side schema default. */
     var DEFAULT_INJECT_RATIO = 0.7;
@@ -69,6 +659,36 @@ window.__ModuleLoader__.load({
      * tokens. Injected once, tagged so a reload does not stack duplicates.
      */
     var CSS = [
+      ".starry-profile-action{display:flex;align-items:center;gap:10px;width:100%;padding:8px;border:0;border-radius:8px;background:transparent;color:var(--dsw-alias-label-primary);font:inherit;cursor:pointer;text-align:left}",
+      ".starry-profile-action:hover{background:var(--dsw-alias-bg-layer-3)}",
+      ".starry-profile-action img{border-radius:50%;object-fit:cover;flex-shrink:0}",
+      ".starry-profile-action span{overflow:hidden;text-overflow:ellipsis;white-space:nowrap}",
+      ".starry-profile-action:focus-visible{outline:2px solid var(--dsw-alias-brand-primary)}",
+      ".starry-role-section{width:100%;display:grid;gap:8px}",
+      ".starry-role-section details{border-top:1px solid var(--dsw-alias-border-l2);padding-top:8px}",
+      ".starry-role-section summary{padding:8px;color:var(--dsw-alias-label-secondary);cursor:pointer;font:inherit}",
+      ".starry-role-section button{display:block;width:100%;padding:8px;border:0;border-radius:8px;background:transparent;color:var(--dsw-alias-label-primary);font:inherit;text-align:left;cursor:pointer;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}",
+      ".starry-role-section button:hover{background:var(--dsw-alias-bg-layer-3)}",
+      ".starry-role-section button:focus-visible{outline:2px solid var(--dsw-alias-brand-primary)}",
+      ".starry-consent-overlay{position:absolute;inset:0;z-index:20;display:flex;align-items:center;justify-content:center;background:var(--dsw-alias-bg-mask);padding:16px;box-sizing:border-box}",
+      ".starry-consent-dialog{display:flex;flex-direction:column;width:min(780px,100%);height:min(720px,100%);min-width:0;min-height:0;box-sizing:border-box;background:var(--dsw-alias-bg-layer-1);color:var(--dsw-alias-label-primary);border:1px solid var(--dsw-alias-border-l2);border-radius:12px;overflow:hidden}",
+      ".starry-consent-dialog header{display:flex;flex:none;align-items:center;justify-content:space-between;padding:12px 16px;gap:16px}",
+      ".starry-consent-dialog button{font:inherit;color:inherit;background:var(--dsw-alias-bg-layer-3);border:1px solid var(--dsw-alias-border-l2);border-radius:8px;padding:8px 16px;cursor:pointer}",
+      ".starry-consent-dialog button:focus-visible{outline:2px solid var(--dsw-alias-brand-primary);outline-offset:2px}",
+      ".starry-consent-dialog>div{padding:16px}",
+      ".starry-consent-dialog webview{flex:1;width:100%;min-height:0}",
+      "@media(max-width:600px){.starry-consent-overlay{padding:0}.starry-consent-dialog{width:100%;height:100%;border:0;border-radius:0}}",
+      ".starry-web-page{position:relative;display:flex;flex:1;flex-direction:column;min-width:0;min-height:0;height:100%;color:var(--dsw-alias-label-primary)}",
+      ".starry-web-toolbar{display:flex;align-items:center;flex-wrap:wrap;gap:12px;padding:10px 16px;border-bottom:1px solid var(--dsw-alias-border-l2)}",
+      ".starry-web-toolbar strong{flex:1;font-size:14px}",
+      ".starry-web-toolbar button,.starry-web-toolbar a,.starry-web-address button{font:inherit;font-size:12px;color:var(--dsw-alias-label-secondary);background:transparent;border:0;border-radius:6px;padding:6px;cursor:pointer;text-decoration:none}",
+      ".starry-web-toolbar button:hover,.starry-web-toolbar a:hover{background:var(--dsw-alias-bg-layer-3)}",
+      ".starry-web-page iframe,.starry-web-page webview{display:flex;width:100%;flex:1;min-height:0;border:0;background:var(--dsw-alias-bg-base)}",
+      ".starry-web-address{display:flex;align-items:center;flex-wrap:wrap;gap:8px;padding:12px 16px;border-bottom:1px solid var(--dsw-alias-border-l2);font-size:12px}",
+      ".starry-web-address input{flex:1;min-width:160px;padding:8px;border:1px solid var(--dsw-alias-border-l2);border-radius:6px;background:var(--dsw-alias-bg-layer-3);color:inherit;font:inherit}",
+      ".starry-web-address p{flex-basis:100%;margin:0;color:var(--dsw-alias-label-tertiary)}",
+      ".starry-web-address [role=alert]{color:var(--dsw-alias-label-error)}",
+      ".starry-web-page button:focus-visible,.starry-web-page a:focus-visible,.starry-web-page input:focus-visible{outline:2px solid var(--dsw-alias-brand-primary);outline-offset:2px}",
       /* card shell */
       ".starry-card{border:1px solid var(--dsw-alias-border-l2);background:var(--dsw-alias-bg-layer-3);border-radius:12px;list-style:none;transition:border-color .16s,background .16s}",
       ".starry-card:hover{border-color:var(--dsw-alias-label-dimmed)}",
@@ -614,9 +1234,8 @@ window.__ModuleLoader__.load({
     /**
      * The module's public surface.
      *
-     * Settings and health card only. Resource bindings are configured in the
-     * Starry app and resolved by Gateway from workspace context; this browser
-     * module deliberately exports no session-binding API or dialog.
+     * Starry panels and the role launcher use public host services. The durable
+     * role record is authoritative; the browser owns no binding map.
      */
     var api = {
       name: name,
@@ -625,12 +1244,186 @@ window.__ModuleLoader__.load({
     };
 
     function apply(ctx) {
-      var scope = ctx.settingsScope.bind({ namespace: "starry" });
-      ctx.slots.inject("settings.plugin.item", function () {
+      ctx.inject(["sessions", "workspaces", "uiWorkspace", "remote", "remote.commands", "connection"], function (operationCtx) {
+        ctx.slots.inject("sidebar.session.action", function () {
+          return ctx.slots.register({ name: "sidebar.session.action", id: "starry-roles", order: 10 },
+            function (props) {
+              var source = operationCtx.sessions.list;
+              var snapshot = react.useState(function () { return source.getSnapshot(); });
+              react.useEffect(function () {
+                return source.subscribe(function () { snapshot[1](source.getSnapshot()); });
+              }, [source]);
+              var list = snapshot[0];
+              var roles = list.ids.map(function (id) { return list.byId[id]; })
+                .filter(function (session) {
+                  return session && session.projectionValues
+                    && typeof session.projectionValues["starry.role"] === "string";
+                });
+              return reactJsxRuntime.jsxs("div", { className: "starry-role-section",
+                children: [
+                  props.children,
+                  reactJsxRuntime.jsxs("details", {
+                    open: true,
+                    children: [
+                      reactJsxRuntime.jsx("summary", { children: props.wide ? "角色" : "✧" }),
+                      reactJsxRuntime.jsx("button", {
+                        type: "button", title: "选择 Starry 角色",
+                        onClick: function () { ctx.layout.selectPanel("starry-me"); },
+                        children: props.wide ? "选择角色开始对话" : "+",
+                      }),
+                      props.wide ? roles.map(function (session) {
+                        return reactJsxRuntime.jsx("button", {
+                          type: "button", key: String(session.id),
+                          onClick: function () { operationCtx.uiWorkspace.openSession(session.id); },
+                          children: session.displayTitle,
+                        });
+                      }) : null,
+                    ],
+                  }),
+                ],
+              });
+            });
+        });
+        var alive = true;
+        async function command(sessionId, input) {
+          if (!alive) throw new Error("DSH 会话服务已断开，请重试");
+          var result = await operationCtx.remote.commands.execute(sessionId,
+            "/starry-role " + JSON.stringify(Object.assign({ version: 2 }, input)), []);
+          var response = result.value && result.value.result;
+          if (!result.ok || !response || response.kind !== "success") {
+            throw new Error(result.ok ? response && response.text || "Starry 插件尚未启用"
+              : result.error.message || "无法接入角色");
+          }
+          return JSON.parse(response.text);
+        }
+        startRoleConversation = async function (intent, progress) {
+          var role = intent.role, requestId = intent.requestId;
+          if (!role || role.version !== 2 || typeof role.title !== "string"
+            || !role.title.trim() || role.title.length > 256 || !Array.isArray(role.assetLocators)
+            || role.assetLocators.length === 0 || role.assetLocators.length > 128) {
+            throw new Error("角色参数无效");
+          }
+          var fingerprint = JSON.stringify(role);
+          var saved = savedConversations()[requestId];
+          if (saved && saved.fingerprint !== fingerprint) throw new Error("同一准备请求不能切换角色");
+          var sessionId = saved && saved.sessionId;
+          if (!sessionId) {
+            var workspaces = operationCtx.workspaces.list.getSnapshot();
+            var sessions = operationCtx.sessions.list.getSnapshot();
+            if (workspaces.phase !== "ready" || sessions.phase !== "ready") {
+              throw new Error("DSH 工作区尚未准备好，请稍后重试");
+            }
+            var current = sessions.ids.map(function (id) { return sessions.byId[id]; })
+              .find(function (session) { return session && session.retainedBy && session.retainedBy.mainView > 0; });
+            var workspace = current && workspaces.items.find(function (item) { return item.sessionIds.includes(current.id); });
+            if (!workspace) {
+              var recent = sessions.ids.map(function (id) { return sessions.byId[id]; })
+                .filter(function (session) { return session && workspaces.items.some(function (item) { return item.sessionIds.includes(session.id); }); })
+                .sort(function (a, b) { return b.updatedAt - a.updatedAt; })[0];
+              workspace = recent && workspaces.items.find(function (item) { return item.sessionIds.includes(recent.id); });
+            }
+            if (!workspace && workspaces.items.length === 1) workspace = workspaces.items[0];
+            if (!workspace) throw new Error("请先在 DSH 中选择工作区，再开始角色对话");
+            sessionId = await operationCtx.sessions.create({ workspaceId: workspace.workspaceId });
+            rememberConversation(requestId, { sessionId: sessionId, fingerprint: fingerprint,
+              createdAt: Date.now(), backendId: role.backendId, accountId: role.accountId });
+          }
+          await operationCtx.sessions.using(sessionId, { source: "controllerOperation" }, async function (reference) {
+            var binding = await reference.ready;
+            var response = await command(sessionId, { requestId: requestId, action: "submit", role: role });
+            var deadline = Date.now() + 240000;
+            function checkCancelled() {
+              if (cancelledConversations.has(requestId)) {
+                var error = new Error("角色准备已取消");
+                error.retryable = false;
+                throw error;
+              }
+            }
+            while (response.status === "preparing" || response.status === "authorizing") {
+              checkCancelled();
+              if (Date.now() >= deadline) throw new Error("角色准备超时，请重试以继续原会话");
+              await progress(response);
+              await new Promise(function (resolve) { window.setTimeout(resolve, 500); });
+              response = await command(sessionId, { requestId: requestId, action: "status" });
+            }
+            checkCancelled();
+            if (response.status === "error") throw new Error(response.message || "角色准备失败");
+            if (response.status !== "ready" && response.status !== "committed") throw new Error("角色准备状态无效");
+            if (response.status === "ready") await command(sessionId, { requestId: requestId, action: "commit" });
+            var renamed = await binding.session.rename(role.title);
+            if (!renamed.ok) throw new Error("角色已接入，但会话命名失败");
+          });
+          return String(sessionId);
+        };
+        disconnectRoleAccount = async function (intent) {
+          var saved = savedConversations();
+          var entry = Object.values(saved).find(function (value) {
+            return value.backendId === intent.backendId && value.accountId === intent.accountId;
+          });
+          var ids = operationCtx.sessions.list.getSnapshot().ids;
+          var sessionId = entry ? entry.sessionId : ids[0];
+          if (sessionId) await command(sessionId, { requestId: intent.requestId, action: "disconnect",
+            backendId: intent.backendId, accountId: intent.accountId });
+        };
+        cancelRoleConversation = async function (requestId) {
+          cancelledConversations.add(requestId);
+          var saved = savedConversations()[requestId];
+          if (saved) await command(saved.sessionId, { requestId: requestId, action: "cancel" });
+        };
+        openRoleConversation = function (sessionId) {
+          operationCtx.uiWorkspace.openSession(sessionId);
+        };
+        if (operationCtx.effect) operationCtx.effect(function () {
+          return function () {
+            alive = false;
+            startRoleConversation = null;
+            openRoleConversation = null;
+            disconnectRoleAccount = null;
+            cancelRoleConversation = null;
+          };
+        });
+      });
+      ctx.slots.inject("main", function () {
+        return ctx.slots.register({ name: "main", key: "starry" }, StarryWebPage);
+      });
+      ctx.slots.inject("sidebar.panellist", function () {
         return ctx.slots.register(
-          { name: "settings.plugin.item", id: "starry", order: 100 },
-          function () { return reactJsxRuntime.jsx(StarryCard, { scope: scope }); }
+          { name: "sidebar.panellist", id: "starry", order: 5, label: function () { return "Starry"; } },
+          StarryPanelIcon,
         );
+      });
+      [
+        { id: "starry-cluster", label: "星团", path: "/cluster" },
+        { id: "starry-square", label: "广场", path: "/square" },
+        { id: "starry-me", label: "我的", path: "/me" },
+        { id: "starry-profile", label: "个人中心", path: "/profile" },
+      ].forEach(function (entry, index) {
+        ctx.slots.inject("main", function () {
+          return ctx.slots.register({ name: "main", key: entry.id },
+            function () { return StarryWebPage(entry); });
+        });
+        if (entry.id === "starry-profile") return;
+        ctx.slots.inject("sidebar.panellist", function () {
+          return ctx.slots.register({ name: "sidebar.panellist", id: entry.id,
+            order: 6 + index, label: function () { return entry.label; } }, StarryPanelIcon);
+        });
+      });
+      ctx.slots.inject("sidebar.footer.action", function () {
+        return ctx.slots.register({ name: "sidebar.footer.action", id: "starry-profile", order: 5 },
+          function (props) {
+            return reactJsxRuntime.jsx(StarryProfileAction, Object.assign({}, props, {
+              onClick: function () { ctx.layout.selectPanel("starry-profile"); },
+            }));
+          });
+      });
+      ctx.inject(["settingsScope", "connection", "remote"], function (settingsCtx) {
+        var scope = settingsCtx.settingsScope.bind({ namespace: "starry" });
+        settingsCtx.slots.inject("settings.plugin.item", function () {
+          return settingsCtx.slots.register(
+            { name: "settings.plugin.item", id: "starry", order: 100 },
+            function () { return reactJsxRuntime.jsx(StarryCard, { scope: scope }); }
+          );
+        });
       });
     }
 

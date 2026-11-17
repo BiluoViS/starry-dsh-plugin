@@ -27,6 +27,42 @@
 
 ## 2. 安装
 
+DSH 0.2.2 的浏览器宿主支持 `sidebar.panellist` 与 `main` keyed slot。
+Starry 用同一个 `starry` 标识注册侧栏入口和主面板，追加星团、广场、我的，
+底部 `sidebar.footer.action` 头像入口打开个人中心，不修改 DSH 本体。
+网页地址默认 `http://127.0.0.1:6193/`，可在面板的“网页地址”中修改；
+该偏好保存在当前浏览器，不是 Gateway 服务地址，不包含 key 或查询参数。
+当前本机 6193 预览使用 hosted/dev 构建；独立账号版必须指向实际 hosted 构建或部署。
+部署范围由网页构建配置决定，不从 DSH 握手或连接状态推导。
+切回会话由宿主导航恢复，网页面板卸载；切换前应保存未完成的网页编辑。
+桌面端通过公开的 `dshDesktop.browser.acquire/release/onOpenRequested` 租约
+创建原生 `webview`；必须先以 `about:blank#<lease>` 和批准的 partition 装配，
+初始 `dom-ready` 后再导航，卸载时释放租约。插件授权使用第二个同身份、同
+partition 的批准租约保留角色原页；每个 guest 内的 OAuth 跳转保持顶层，
+不可退回 iframe 内导航或在 Electron 主窗口预开 `about:blank` 弹窗。
+普通浏览器端保留 iframe，OAuth 独立弹窗完成后激活原页会话。
+头像仅通过展示协议读取，按 origin、账号和头像身份缓存单张缩略图；
+不得读取或转发网页凭证。原生 guest 读取前必须核对当前 origin，
+禁止在 OAuth 提供商页面执行头像读取。未应用存储补丁的官方宿主只在本次
+DSH 进程内保留 partition；应用补丁后，Starry 的规范 origin 使用持久分区。
+宿主环境通过 `starry.host.connect` 握手声明 `id=dsh`、runtime 与实例标识，
+协议见主应用 `docs/contracts/host-presentation-v1.md`。该标识不是登录或权限凭据。
+迟到的头像回复保留一条供后续读取；发布前重新核对账号与头像身份。
+
+跨重启保存 Starry 登录需要宿主存储策略补丁，不能由插件覆盖租约的
+`partition`。`scripts/desktop-storage-policy.mjs` 只读取并验证当前宿主、生成
+打包前的 bundle 补丁；不修改或重签官方安装包。补丁只为 Starry 的规范 origin 分配
+持久分区，并保留租约、sandbox 与其他工作区的原策略。策略验证不等于
+Electron 登录重启验收。应用补丁应走宿主的构建和打包流程；原临时分区
+退出后不可恢复。
+
+本机 2026-11-17 已获用户授权安装并重签修复包。真实 Chromium localStorage
+测试标记在完整退出与新进程间恢复成功，随后删除；DSH 最后以普通模式启动，
+临时调试入口已关闭。此项证明存储跨重启保留，不代表已验收真实账号重新登录。
+原官方签名包与安装回执保存在
+`~/Library/Application Support/Starry/dsh-backups/20261117-storage-policy/`。
+首次切换新分区需要重新登录；官方 DSH 升级覆盖补丁后须重新检查存储策略。
+
 ```bash
 corepack enable pnpm
 dsh plugin --profile <name> add @starry/dsh-plugin
@@ -67,6 +103,10 @@ node "$STARRY/scripts/restart-dsh.mjs" --delay 10
 实现是纯 Node 跨平台脚本（无新依赖）：Windows 用 PowerShell `Get-CimInstance` 枚举进程、`taskkill /T [/F]` 终止，POSIX 用 `ps`/SIGTERM→SIGKILL；`spawn(...,{detached:true}).unref()` 脱离调用进程组。旧 bash 重启脚本已删除。
 
 重启会中断当前会话，执行前必须取得用户同意。脚本返回后不要继续轮询；当前会话随重启结束属于预期行为。
+
+上述脚本匹配 `dsh <mode>` 命令行服务，不能识别 macOS 桌面 App 主进程。
+桌面 App 重启须按已核实的 App 绝对路径和进程身份执行；若智能体就在该
+DSH 内，同样必须由脱离当前进程组的 helper 完成退出与重新启动。
 
 不要按端口杀进程：浏览器连接也可能占用同一端口。helper 按命令行识别 DSH 服务（`<bin>/dsh <web|tui|serve|desktop>`）。
 
@@ -142,8 +182,17 @@ npm test
 
 已知陷阱：
 
+- 当前 Cordis 禁止从未声明依赖的外层 context 读取 service。可选的
+  `settings`、`workspaces`、`tokenMeter` 分别用 `ctx.inject` 子作用域捕获，
+  不把它们升级为顶层必需依赖阻塞插件。浏览器设置卡同样用独立子作用域。
 - `apply` 不得返回清理函数，否则 Cordis 会立即回收 settings registration。
 - `module.exports = {...}` 后再写 `exports.x` 会写到另一个对象。
 - 浏览器设置卡通过 `settingsScope` 访问 Host，需要保留 `connection` 与 `remote` 注入。
+- 浏览器角色启动器必须注入 `remote.commands`；`remote` 不包含命名空间的
+  依赖声明。用真实 Cordis 验证命令服务的延迟挂载与卸载，普通对象 mock
+  不会触发该服务访问门禁。
+- 角色会话创建必须携带当前或最近使用的工作区 ID。当前 DSH 对无工作区会话禁用输入；
+  无法确定工作区时先提示选择，不能只写角色记录后将不可聊天的会话报告为可用。
 - `model` 是可选协议字段；只有宿主能提供可信当前模型标识时才透传，禁止猜值。
 - 关键验证要运行真实测试/构建；文件存在、静态搜索或 OpenSpec checkbox 不等于生产链已生效。
+- macOS 的 `oauth-runtime.test.mjs` 用独立 Electron Node 进程加载安装包中的 Cordis、Session 与 `appendPluginRecord`，验证 profile、凭证事件、提交、回放、两处本地接缝、冻结预算与卸载。它不重启用户的 DSH，不代替桌面授权窗口和真实模型回复验收。
