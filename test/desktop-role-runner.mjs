@@ -1,0 +1,166 @@
+import assert from "node:assert/strict";
+import { mkdtemp, rm } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { pathToFileURL } from "node:url";
+
+// Electron's own Node can load the actual packaged modules from app.asar.
+// The command adapter must use the host loader, never native dynamic import.
+const host = "/Applications/DeepSeek Harness.app/Contents/Resources/app.asar/dsh/node_modules/@deepseek-ai/";
+const { Context, symbols } = await import(host + "cordis/lib/index.js");
+const { Session, appendPluginRecord } = await import(host + "dsh-session/lib/index.js");
+const { apply } = await import("../lib/dsh/index.js");
+const { PluginOAuth } = await import("../lib/dsh/oauth.js");
+const { accountLibrary } = await import("../lib/dsh/catalog-reader.js");
+const { ROLE_RECORD, conversationRole } = await import("../lib/dsh/role.js");
+
+const backend = process.argv[2];
+const withSkills = process.argv[3] === "skills";
+const scratch = await mkdtemp(join(tmpdir(), "starry-desktop-role-"));
+const root = new Context();
+root.baseUrl = pathToFileURL(join(scratch, "selected-profile") + "/").href;
+const profileId = join(scratch, "selected-profile") + "/";
+const values = new Map();
+let handler, registrations = 0, measured = 100;
+const credentials = {
+  resolve: async ref => values.has(ref) ? { value: values.get(ref), source: "fixture" } : undefined,
+  describe: async () => ({ configured: false, writable: true }),
+  set: async (ref, value) => { values.set(ref, value); await root.parallel("credentials/updated", ref); },
+  unset: async ref => { values.delete(ref); await root.parallel("credentials/updated", ref); },
+};
+const session = Session.create("starry-native-session");
+session.requestContext = () => ({ contextWindow: 10000 });
+const agent = { id: session.id, session };
+const selection = { version: 2, title: "Ada", backendId: backend, accountId: "1001",
+  assetLocators: [accountLibrary("1001") + "#character/20000000-0000-4000-8000-000000000001"], expectedVersions: {} };
+const config = { injectRatio: 0.7 };
+try {
+  if (withSkills) {
+    const { SkillRegistry } = await import(host + "dsh-skill/lib/index.js");
+    await root.plugin(SkillRegistry);
+  }
+  const plugin = await root.plugin(ctx => {
+    apply(ctx.extend({ baseUrl: pathToFileURL(join(scratch, "different-plugin-directory") + "/").href }), config);
+  });
+  assert.equal(handler, undefined, "optional command service must not block seam registration");
+  const services = await root.plugin(ctx => {
+    ctx.provide("loader", { internal: {
+      async import(specifier, parentURL, attributes) {
+        assert.ok(["@deepseek-ai/dsh-session", "@deepseek-ai/dsh-scope",
+          "@deepseek-ai/dsh-skill", "@deepseek-ai/dsh-skill-filesystem"].includes(specifier));
+        assert.equal(parentURL, root.baseUrl);
+        assert.deepEqual(attributes, {});
+        return import(host + specifier.split("/")[1] + "/lib/index.js");
+      },
+    } });
+    ctx.provide("dshHomePath", (...segments) => join(scratch, ...segments));
+    ctx.provide("credentials", credentials);
+    ctx.provide("tokenMeter", { measure: () => ({ totalTokens: measured }) });
+    ctx.provide("commands", {
+      ctx, [symbols.tracker]: { property: "ctx", associate: "commands" },
+      register(definition) {
+        registrations++;
+        assert.equal(definition.recordInput, false);
+        handler = definition.handler;
+        this.ctx.effect(() => () => { handler = undefined; });
+      },
+    });
+  });
+  assert.equal(registrations, 1);
+  const auth = new PluginOAuth(profileId, backend, credentials);
+  await auth.authorize(async url => {
+    const ownerToken = process.env.STARRY_E2E_OWNER_TOKEN;
+    if (!ownerToken) { process.send({ authorize: url }); return; }
+    const response = await fetch(url, { redirect: "manual" });
+    assert.equal(response.status, 302);
+    const consent = new URL(response.headers.get("location"));
+    const approved = await fetch(backend + "/api/v1/integration-authorization-requests/" +
+      consent.searchParams.get("request") + "/approve", {
+      method: "POST", headers: { Authorization: "Bearer " + ownerToken, "Content-Type": "application/json" },
+      body: JSON.stringify({ consent: true, scopes: ["identity.read", "catalog.character.read", "catalog.worldbook.read",
+        "catalog.skill.read",
+        "assets.character.read", "assets.character.package.read", "assets.worldbook.read", "assets.worldbook.package.read",
+        "assets.skill.read", "assets.skill.package.read"],
+        allowedAiIdentityIds: [], expiresInDays: 1 }),
+    });
+    assert.equal(approved.status, 200, "test owner approves through the production OAuth route");
+    const envelope = await approved.json();
+    assert.equal((await fetch(envelope.data.redirectUri)).status, 200);
+  }, "1001");
+  const command = async action => {
+    const result = await handler({ agent, rawInput: JSON.stringify({
+      version: 2, requestId: "native-request", action, role: selection,
+    }) });
+    assert.equal(result.kind, "success", result.text);
+    return JSON.parse(result.text);
+  };
+  let finished;
+  const ready = new Promise(resolve => { finished = resolve; });
+  // Wait on progress from the API transport rather than polling an external service.
+  const fetcher = globalThis.fetch;
+  globalThis.fetch = async (...args) => {
+    const response = await fetcher(...args);
+    if (String(args[0]).includes("/use-access") || response.status >= 400) setImmediate(finished);
+    return response;
+  };
+  assert.equal((await command("submit")).status, "preparing");
+  await ready;
+  // Commit deliberately waits until the owned prepare has published its immutable snapshot.
+  let status;
+  for (let attempt = 0; attempt < 500; attempt++) {
+    status = await command("status");
+    if (status.status !== "preparing") break;
+    await new Promise(resolve => setTimeout(resolve, 10));
+  }
+  assert.equal(status.status, "ready", status.message);
+  await Promise.all([command("commit"), command("commit")]);
+  const records = session.snapshotEvents().filter(event => event.type === ROLE_RECORD);
+  assert.equal(records.length, 1);
+  assert.equal(records[0].ignorable, true, "record uses the actual host's plugin grammar");
+  const role = conversationRole(session);
+  assert.equal(role.snapshot.profileId, profileId, "cache is scoped by boot profile, not package baseUrl");
+  const assembly = () => root.waterfall("system-prompt/assemble", {}, { agent }, async () => ({
+    sections: [{ name: "host:base", text: "Host prompt" }], variables: { model: "current-host-model" },
+  }));
+  const first = await assembly();
+  assert.match(first.sections.find(section => section.name === "starry:character-card").text, /PERSONA_LOCAL_ONLY/);
+  measured = 10000;
+  config.injectRatio = 0;
+  const claimed = [{ role: "user", content: [{ type: "text", text: "星河 PRIVATE_CHAT" }] }];
+  const preStep = messages => root.waterfall("agent/pre-step", { agent, messages }, async () => ({
+    kind: "enter", messages: [...messages],
+  }));
+  const decision = await preStep(claimed);
+  assert.equal(decision.messages.length, withSkills ? 3 : 2, "both seams share the assembly budget despite later meter changes");
+  if (withSkills) {
+    assert.match(JSON.stringify(decision.messages), /SKILL_FIXED_LOCAL_ONLY/);
+    assert.equal((await root.skills.list({ scope: agent })).length, 1);
+    assert.equal((await root.skills.list({ scope: { id: "ordinary" } })).length, 0);
+  }
+  const lore = decision.messages.find(item => item.source?.kind === "starry");
+  assert.match(lore.content[0].text, /WORLD_LOCAL_ONLY/);
+  assert.equal(lore.source.kind, "starry");
+  session.append("user/message", lore, { surfaceOp: "append" });
+  assert.match(JSON.stringify(session.deriveMessages()), /WORLD_LOCAL_ONLY/, "injection survives the host's real log projection");
+  const restored = Session.create(session.id, session.snapshotEvents());
+  assert.deepEqual(conversationRole(restored), role);
+  config.injectRatio = 0.7;
+  measured = 100;
+  await assembly();
+  assert.equal((await preStep([])).messages.length, 0, "tool continuation adds no worldbook events");
+  await assembly();
+  assert.equal((await preStep(claimed)).messages.length, withSkills ? 2 : 1, "restored book/uid identity prevents duplicates");
+  await plugin.dispose();
+  assert.equal(handler, undefined);
+  await services.dispose();
+  const untouched = await assembly();
+  assert.equal(untouched.sections.length, 1, "unloading removes production listeners");
+  const report = { verified: ["real Cordis services", "profile identity", "credential events",
+    "actual plugin record", "session replay", "two local seams", "frozen budget", "tool continuation", "deduplication", "unload"] };
+  if (process.send) process.send(report);
+  else console.log(JSON.stringify(report));
+  await auth.disconnect("1001");
+} finally {
+  await root.fiber.dispose();
+  await rm(scratch, { recursive: true, force: true });
+}

@@ -4,16 +4,18 @@
 
 ## 1. 架构边界
 
-- Starry Gateway 是唯一绑定权威。DSH 提交 `workspacePath`、可选 `workspaceId` 与宿主在本步 prompt assembly 捕获的可信 `model`；Gateway 按默认 profile 或工作区路径最长段前缀选择角色卡和世界书。DSH 不猜默认模型，也不读取上一轮 request context。
-- DSH 不保存 session ID → resource ID 绑定，不提供“绑定角色”右键菜单，也不接受默认角色卡/世界书配置。
+- 普通会话提交 `workspacePath`、可选 `workspaceId` 与本步可信 `model`，Gateway 按默认 profile 或工作区路径最长段前缀选择资源。用户从 Starry 角色详情开始对话时，新建正常 DSH 会话，后台通过现有 OAuth 与 `reading/catalog` 完整读取并核验资源，发布本插件的不可变快照后，用 `/starry-role` 写入 V2 `plugin:starry/role` 记录。角色会话只使用记录选定的本地快照与 Dart JS 核心，不回退 Gateway 或工作区默认选择。
+- DSH 不保存独立的 session ID → resource ID 映射，不提供默认角色配置。角色记录是会话的唯一选择来源，`starry.role` 投影仅展示标题；侧栏在工作区上方展示角色入口及角色会话，点击恢复正常会话。
 - `system-prompt/assemble` 承载角色卡；`agent/pre-step` 承载世界书条目。
 - 世界书条目必须作为带 `source.kind = "starry"` 的 `user/message` 会话事件进入宿主日志；角色卡必须进入 `starry:character-card` section。
 - 所有注入失败均 fail-open：不注入，但不得阻断正常对话。
 - 对话内容不离开本机；插件不读取 LLM key。
+- 会话日志使用当前 DSH 的 `snapshotEvents()`，写角色记录使用当前宿主 peer 的 `appendPluginRecord`。禁止误用旧 CLI 安装包或只提供 `events` 的 mock 证明宿主接线。
+- 缓存按宿主 `dshHomePath()`、启动根的 profile URL、后端 origin 与已验证账号隔离。授权与根版本每步重核；两个接缝共享冻结状态。坏摘要在重新准备时清除本插件对应快照并完整重取；磁盘读取/写入错误不得冒充缓存命中。
 - **服务端在 `D:\Starry-1.07\starry_injection_service`(Dart),与本仓是协议两端。**
   改协议必须两侧一起改,并实际跑一次端到端注入 —— 两侧各自单测全绿也可能契约
   对不上。服务端那侧的约束见它自己的 `AGENTS.md`。
-- `src/client/types.ts` 是宿主无关协议。显式 `characterCardId/worldbookIds` 只服务非 DSH 调用方，不得重新接回 DSH 配置或 session storage。
+- `src/client/types.ts` 是宿主无关协议。显式裸 `characterCardId/worldbookIds` 只服务非 DSH 调用方；DSH 角色会话使用完整库地址，不按当前打开的库猜 ID。
 
 禁止恢复：
 
@@ -119,10 +121,19 @@ npm test
 
 删除该 peer 会让 npm 不声明宿主必须提供 React，安装期失去版本对齐。
 
+`peerDependencies["@deepseek-ai/dsh-session"]` 同样是当前宿主契约：
+`/starry-role` 使用当前桌面宿主 0.2.2-rc.3 的 `appendPluginRecord` 写入当前会话。命令作用域
+注入 `loader` 并以所选 profile URL 为父地址，通过 `loader.internal.import` 加载该 peer；插件
+源码目录不一定属于宿主拦截范围，原生动态 import 也不经过 DSH
+模块路由。DSH 的 linked package 加载器只将已声明 peer 的模块路由到当前安装；不能让这个导入落到
+机器上旧 CLI 的会话包，也不能复制另一份 Session 类参与宿主日志写入。
+该 peer 标记 optional，包管理器不另行安装会话模块；角色命令由当前 DSH
+宿主提供它，插件本地构建及协议测试不需要第二份宿主。
+
 改动生产 seam 时至少核对：
 
 1. `workspaceFields()` 提交原始绝对工作区路径和可选 workspace id，不在宿主侧折叠大小写或做前缀匹配。
-2. DSH 请求不含角色卡/世界书 ID；选择权只在 Gateway。
+2. 普通 DSH 请求由 Gateway 选择工作区资源；角色会话使用记录内完整 `assetLocators` 和快照引用，后台独立授权读取账号 API，本地核心处理。坏记录、版本变化、撤权不能回退默认角色。V1 开发记录要求显式重新准备。
 3. `agent/pre-step` 只对本步新用户文本触发；工具续跑的空 claimed 批次不重复注入。
 4. 去重身份使用 `book + uid`，不用本次命中的 `key`。
 5. 角色卡文本经过 `sanitizeCardText` 后再进入严格插值的 prompt renderer。

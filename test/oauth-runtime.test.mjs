@@ -383,3 +383,34 @@ test("logout racing a committed provider write removes token and pointer before 
   assert.equal(state.revoked, true);
   await assert.rejects(runtime.prepare({ backendId: state.origin }), /重新授权/);
 });
+
+test("installed desktop runs the real command lifecycle, durable role record and local seams", {
+  skip: !existsSync("/Applications/DeepSeek Harness.app/Contents/MacOS/DeepSeek Harness"),
+  timeout: 30000,
+}, async t => {
+  const state = await fixture(t);
+  const child = spawn("/Applications/DeepSeek Harness.app/Contents/MacOS/DeepSeek Harness",
+    [new URL("./desktop-role-runner.mjs", import.meta.url).pathname, state.origin], {
+      env: { ...process.env, ELECTRON_RUN_AS_NODE: "1" }, stdio: ["ignore", "pipe", "pipe", "ipc"],
+    });
+  let output = "", verified;
+  child.stdout.on("data", data => { output += data; });
+  child.stderr.on("data", data => { output += data; });
+  child.on("message", message => {
+    if (message.authorize) void state.open(message.authorize).catch(error => {
+      output += error.stack;
+      child.kill();
+    });
+    if (message.verified) verified = message.verified;
+  });
+  t.after(() => { if (child.exitCode === null) child.kill(); });
+  const code = await new Promise((resolve, reject) => {
+    child.on("error", reject);
+    child.on("exit", resolve);
+  });
+  assert.equal(code, 0, output);
+  assert.equal(verified.length, 10);
+  assert.equal(state.requests.filter(request => request.path.endsWith("/bindings")).length, 1);
+  assert.ok(state.requests.every(request => !JSON.stringify(request).includes("PRIVATE_CHAT") &&
+    !JSON.stringify(request).includes("alreadyInjected")));
+});

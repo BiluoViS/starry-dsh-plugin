@@ -79,7 +79,9 @@ function makeCtx() {
     // installSettingsSection opens its own ctx.inject(["settings"], ...). With no
     // settings service the section never mounts and the composition entry stays
     // the source -- the headless case.
-    inject: () => {},
+    inject(services, callback) {
+      if (services.every(service => this[service] !== undefined)) callback(this);
+    },
     logger: {
       info: () => {},
       warn: (line) => warnings.push(line),

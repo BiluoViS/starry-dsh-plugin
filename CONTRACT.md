@@ -9,7 +9,7 @@
 ## 0. 定位
 
 Starry = 任意 LLM 对话的中间件。DeepSeek Harness（DSH）是首个落地宿主：
-DSH 插件挂在官方 `system-prompt/assemble` 与 `agent/pre-step` 两个 waterfall 上，把「本步新用户文本 + 已注入排除集」打给本机 Starry 服务换回**注入计划**（见 §2 / §6），
+DSH 插件挂在官方 `system-prompt/assemble` 与 `agent/pre-step` 两个 waterfall 上。普通工作区把「本步新用户文本 + 已注入排除集」交给本机 Starry 服务换回**注入计划**（见 §2 / §6）；已准备的角色会话由本地不可变快照和同一 Dart 核心的 JS Worker 生成计划，
 再由插件把角色卡文本放进系统提示词、把世界书条目落成会话事件 —— 内容从会话日志进入模型，满足 DSH 的 model-visible ⟺ logged 约束。
 Starry 不碰真实 LLM 调用、不存对话内容。
 
@@ -135,7 +135,11 @@ Content-Type: application/json      # 仅 resolve 需要；health / bindings 无
 
 请求体**只有**复数 `worldbookIds: string[]`，没有单值字段。协议层只发复数形态，也没有任何 caller 在请求体里发单值，所以核心**不需要**为单值请求字段做兼容。
 
-**DSH 与通用调用方的边界**：通用 client 可用 explicit-ID 形态调用，因此本节仍是有效协议；DSH 生产适配器不使用该形态，只提交 `workspacePath`、可选 `workspaceId`、本步 prompt assembly 捕获的可信 `model` 与本步上下文，由 Starry Gateway 选择资源。DSH 不猜默认模型，也不读取上一轮 request context。DSH 配置中不存在资源 ID、默认资源 ID 或读取期迁移。两种请求形态互斥，服务收到混合形态必须拒绝。
+**DSH 与通用调用方的边界**：通用 client 保留 explicit-ID 与 locator 形态。普通 DSH 会话提交工作区上下文，由 Gateway 选择资源。角色会话通过公开 `/starry-role` 命令的 V2 submit/status/commit 流程，独立完成现有 OAuth PKCE 授权、`integration-context` 身份核对与 `reading/catalog` 完整读取，再保存本地不可变快照。V2 `plugin:starry/role` 记录包含标题、完整 `assetLocators`、profile/backend/account 隔离的快照引用和 requestId；它是会话选择的唯一来源。角色会话不向 Gateway 发 resolve，不使用工作区默认资源。
+
+完整分页按 Unicode 标量重组，绑定、根版本、使用资格在准备前后校验。每步重新核验授权、根版本和 `use-access` 覆盖集合，两个接缝共享同一步冻结的快照、可信模型、预算与授权代次。正文、probe、已注入集合和预算只在本地核心处理，不发送到账号 API。断网、撤权、坏摘要、版本变化及无效记录均不新增注入；V1 开发记录要求从网页显式重新准备，不能猜历史正文或回退其他角色。撤权清除插件凭证与本插件账号缓存，不追溯删除宿主历史。
+
+会话日志读取使用当前 DSH 的 `snapshotEvents()`；角色命令注入 `loader`，通过 `loader.internal.import` 加载当前宿主的 `appendPluginRecord`，写为 ignorable 插件事件。`starry.role` 投影只展示标题。浏览器仅携带准备意图和进度，不接触插件凭证；桌面授权使用同 partition 的第二个批准 guest，保留原角色页，两个 guest 分别在 `about:blank#lease` 的首个 dom-ready 后导航。
 
 ## 3. 核心操作语义（装配引擎的输入模型）
 
@@ -450,10 +454,14 @@ fail-open 的代价是**用户看不到任何反馈** —— 这正是 `GET /v1/
 ## 10. 发布基线
 
 - 装配核心是 Dart 纯函数，不碰网络、key 或宿主会话；服务层只提供资产与 HTTP 外壳。
-- Starry Gateway 是 DSH 的唯一绑定权威。DSH 提交工作区上下文与宿主在本步 prompt assembly 捕获的可信 `model`，不存储资源绑定、不迁移旧绑定键，也不猜默认模型或复用上一轮模型。
+- Starry Gateway 管理普通工作区绑定；角色会话选择由 V2 会话记录管理，本地快照使用现有账号 API 核验，不回退工作区。DSH 使用宿主在本步 prompt assembly 捕获的可信 `model`，不迁移旧绑定键，也不猜默认模型或复用上一轮模型。
 - `system-prompt/assemble` 注入角色卡；`agent/pre-step` 将世界书条目写入宿主持久通道。
+- 角色绑定 Skill 使用绑定内的固定 `skill_snapshot`、完整原文件与配置，不能换成独立 Skill 最新版。包发布后校验目录清单和原字节，路径只允许安全相对路径。
+- Skill 注册到角色 agent 的原生 SkillRegistry 作用域，不写全局目录；复用宿主 YAML 解析、`skill` 工具、手动调用和资源路径。`always`（默认）、`on_demand`、`manual` 沿 Starry 绑定语义，手动模式不允许模型自主调用。
+- 角色只读授权共十项，包含 `catalog.skill.read`、`assets.skill.read`、`assets.skill.package.read`；旧授权必须重新同意。Starry 资源授权不增加 DSH 工具执行权限；声明工具缺失须明确诊断。
+- 新步骤和原生 Skill 读取重核当前权限、版本及缓存；撤权、退出、agent 销毁和插件卸载清理挂载。已发送到 DSH 历史的正文不追溯删除。
 - 通用 client 的 explicit-ID form 继续作为独立协议能力存在，但 DSH 适配器不得调用它。
-- 插件配置只包含预算、endpoint discovery/override 与 timeout；浏览器卡只暴露预算、endpoint override 和健康状态。
+- 插件配置包含预算、普通工作区 endpoint discovery/override、timeout 与已注册的 `oauthClientId`（默认 `starry-dsh`）；浏览器设置卡展示普通工作区预算、endpoint override 和健康状态。角色 API origin 来自网页准备意图，并经独立 OAuth 发现及账号身份验证。
 - 预算分工：核心守单次注入预算，DSH 管会话压缩，插件不触发跨系统自适应联动。
 - 故障注入只存在于独立服务的开发入口；生产业务 handler 不含测试后门。
 - DSH 的可信 `model` producer 是本步 prompt assembly 的 `variables.model` 快照；插件只透传该值，缺失时 fail-open，绝不猜默认值或读取上一轮 request context。

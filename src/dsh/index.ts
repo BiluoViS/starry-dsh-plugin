@@ -25,6 +25,7 @@
  */
 import { homedir } from "node:os";
 import { dirname, join } from "node:path";
+import { fileURLToPath } from "node:url";
 import z from "@deepseek-ai/schemastery";
 import type { Context } from "@deepseek-ai/cordis";
 import { installSettingsSection, settingsNamespace } from "@deepseek-ai/dsh-settings";
@@ -49,6 +50,11 @@ import type {
   ResolvedCard,
 } from "../client/index.js";
 import type { BindableSession } from "./inject.js";
+import { conversationRole, roleProjection } from "./role.js";
+import { RoleCommands } from "./role-commands.js";
+import type { Credentials } from "./oauth.js";
+import type { FrozenRoleStep } from "./local-runtime.js";
+import { NativeSkills } from "./native-skills.js";
 import {
   entryToUserMessage,
   flattenText,
@@ -59,7 +65,7 @@ import {
 
 export const name = "starry";
 /**
- * No declared service dependencies.
+ * No required top-level service dependencies.
  *
  * Both seams are plain event listeners, so nothing has to exist for `apply` to
  * register them. This is deliberate rather than incidental: cordis leaves a
@@ -67,7 +73,9 @@ export const name = "starry";
  * deployment exposes neither `tokenMeter` nor `sessions`. A declaration we do
  * not strictly need is one more way for the plugin to silently never load.
  *
- * `settings` is absent for the same reason it always was:
+ * Optional services are captured in their own injected sub-scopes. Reading a
+ * service directly from the outer context is forbidden by current Cordis.
+ * `settings` is absent from the top-level declaration for the same reason:
  * `installSettingsSection` opens its own `ctx.inject(["settings"], ...)`
  * sub-scope. Budget measurement reads its inputs defensively and degrades when
  * they are missing.
@@ -79,8 +87,8 @@ const STARRY_SETTINGS_NAMESPACE = settingsNamespace("starry");
 /**
  * Schema of the Starry settings section (schema defaults → cordis base → user).
  *
- * Bindings deliberately do not exist here. The host submits workspace context and
- * the Starry Gateway is the sole binding authority.
+ * Bindings deliberately do not exist here. The Gateway chooses ordinary
+ * workspace resources; role sessions use their own durable prepared snapshot.
  */
 const STARRY_SETTINGS_SCHEMA = z.object({
   injectRatio: z.number().min(0).max(1).default(DEFAULT_INJECT_RATIO),
@@ -248,6 +256,7 @@ function resolveSettings(stored: StoredStarrySettings): StarrySettings {
 /** Plugin config schema shown by Cordis tooling / validation. */
 export const Config = z.object({
   injectRatio: z.number().min(0).max(1).default(DEFAULT_INJECT_RATIO),
+  oauthClientId: z.string().default("starry-dsh"),
   endpointFile: z.string().default(""),
   baseUrl: z.string().default(""),
   apiKey: z.string().default(""),
@@ -257,6 +266,7 @@ export const Config = z.object({
 export interface Config {
   /** Injection budget ratio (CONTRACT.md §3.5, §9). Default 0.7. */
   injectRatio?: number;
+  oauthClientId?: string;
   /** Override discovery-file path (defaults per platform). */
   endpointFile?: string;
   /** Manual base URL fallback when no discovery file exists. */
@@ -322,9 +332,8 @@ interface WorkspaceLike {
  *
  * `id` is the session id (the agent and its session share one identity), used
  * to find which workspace this session belongs to. `session` is the durable
- * log the dedupe scan reads -- read only; the binding is no longer stored
- * there. Taking the session straight off the payload is why this adapter needs
- * neither the `sessions` service nor a binding store of its own.
+ * log used for dedupe and role replay. The role command commits its record
+ * through the public host API; the adapter owns no independent binding store.
  */
 interface AgentLike {
   id: string;
@@ -347,7 +356,22 @@ const PENDING_WRITE_INTERVAL_MS = 60_000;
 const HEALTH_INTERVAL_MS = 60_000;
 
 export function apply(ctx: Context, config: Config) {
-  const adapter = ctx as unknown as AdapterCtx;
+  const adapter: AdapterCtx = {
+    on: ctx.on.bind(ctx) as AdapterCtx["on"],
+    logger: ctx.logger,
+  };
+  void ctx.inject(["sessionProjections"], async (projectionCtx) => {
+    await (projectionCtx as unknown as {
+      sessionProjections: { register(definition: typeof roleProjection): Promise<unknown> };
+    }).sessionProjections.register(roleProjection);
+  });
+  for (const service of ["settings", "workspaces", "tokenMeter"] as const) {
+    void ctx.inject([service], (serviceCtx) => {
+      const scoped = serviceCtx as unknown as AdapterCtx;
+      Object.assign(adapter, { [service]: scoped[service] });
+      serviceCtx.effect(() => () => { delete adapter[service]; });
+    });
+  }
 
   // Runtime configuration lives in the `starry` settings namespace
   // (schema defaults → this cordis entry as base → user settings). The
@@ -600,6 +624,95 @@ export function apply(ctx: Context, config: Config) {
     };
   };
 
+  let roleCommands: RoleCommands | undefined;
+  let nativeSkills: NativeSkills | undefined;
+  let toolLookup: ((name: string, agent: object) => unknown) | undefined;
+  void ctx.inject(["tools"], toolsCtx => {
+    const tools = (toolsCtx as unknown as { tools: { get(name: string, agent: object): unknown } }).tools;
+    toolLookup = (name, agent) => tools.get(name, agent);
+    toolsCtx.effect(() => () => { toolLookup = undefined; });
+  });
+  void ctx.inject(["skills", "loader"], skillsCtx => {
+    const root = ctx as unknown as { root?: { baseUrl?: string }; baseUrl?: string };
+    const profileUrl = root.root?.baseUrl ?? root.baseUrl;
+    if (!profileUrl) return;
+    const loader = (skillsCtx as unknown as { loader: { internal: {
+      import(specifier: string, parent: string, attributes: object): Promise<any>;
+    } } }).loader;
+    const bridge = new NativeSkills(skillsCtx as ConstructorParameters<typeof NativeSkills>[0],
+      specifier => loader.internal.import(specifier, profileUrl, {}),
+      (name, agent) => Boolean(toolLookup?.(name, agent)));
+    nativeSkills = bridge;
+    skillsCtx.effect(() => async () => {
+      if (nativeSkills === bridge) nativeSkills = undefined;
+      await bridge.dispose();
+    });
+  });
+  (ctx.on as AdapterCtx["on"])("agent/disposed", ({ agent }: { agent: object }) => {
+    void nativeSkills?.remove(agent).catch(error => adapter.logger.warn(`starry: Skill cleanup: ${message(error)}`));
+  });
+  (ctx.on as AdapterCtx["on"])("agent/created", async ({ agent }: { agent: AgentLike }) => {
+    try {
+      const role = conversationRole(agent.session);
+      if (role?.version !== 2 || !roleCommands || !nativeSkills) return;
+      const runtime = roleCommands.runtime(role.snapshot.backendId);
+      await nativeSkills.mount(agent, await runtime.beginStep(role), runtime);
+    } catch (error) {
+      adapter.logger.warn(`starry: restored Skill catalog unavailable: ${message(error)}`);
+    }
+  });
+  void ctx.inject(["commands", "credentials", "dshHomePath", "loader"], (commandCtx) => {
+    const scoped = commandCtx as unknown as {
+      credentials: Credentials;
+      dshHomePath: (...segments: string[]) => string;
+      loader: { internal?: {
+        import(specifier: string, parentURL: string, attributes: Record<string, string>): Promise<{
+          appendPluginRecord(session: BindableSession, type: string, data: unknown): void;
+        }>;
+      } };
+      commands: { register(definition: {
+        name: string;
+        description: string;
+        recordInput: boolean;
+        input: { hint: string };
+        handler(invocation: { rawInput: string; agent: AgentLike; signal?: AbortSignal }): Promise<
+          { kind: "success" | "error"; text: string }
+        >;
+      }): unknown };
+    };
+    // The boot root's config directory is the real selected profile. Never infer it from this linked package.
+    const root = ctx as unknown as { root?: { baseUrl?: string }; baseUrl?: string };
+    const profileUrl = root.root?.baseUrl ?? root.baseUrl;
+    if (!profileUrl || !profileUrl.startsWith("file:")) {
+      adapter.logger.warn("starry: DSH profile identity unavailable; role commands disabled");
+      return;
+    }
+    const controller = new RoleCommands(scoped.dshHomePath(), fileURLToPath(profileUrl), scoped.credentials,
+      config.oauthClientId ?? "starry-dsh", async (session, type, data) => {
+        const importer = scoped.loader.internal;
+        if (!importer) throw new Error("DSH 会话模块加载器不可用");
+        const { appendPluginRecord } = await importer.import("@deepseek-ai/dsh-session", profileUrl, {});
+        appendPluginRecord(session, type, data);
+      }, async (agent, step, runtime) => {
+        if (!(step.graph.skills ?? []).some(skill => skill.enabled)) return;
+        if (!nativeSkills) throw new Error("DSH 原生 Skill 服务尚未启用，请启用后重新准备");
+        await nativeSkills.mount(agent, step, runtime);
+      });
+    roleCommands = controller;
+    commandCtx.effect(() => () => {
+      controller.dispose();
+      if (roleCommands === controller) roleCommands = undefined;
+    });
+    scoped.commands.register({
+      name: "starry-role",
+      description: "将 Starry 角色接入当前会话",
+      recordInput: false,
+      input: { hint: "Starry 角色资源" },
+      handler: invocation => controller.handle(invocation),
+    });
+  });
+  (ctx.on as AdapterCtx["on"])("credentials/updated", (ref: string) => roleCommands?.credentialUpdated(ref));
+
   /**
    * Report one classified failure, or null when the outcome was a usable plan.
    *
@@ -642,7 +755,7 @@ export function apply(ctx: Context, config: Config) {
     const key = JSON.stringify([
       options.baseUrl,
       options.apiKey,
-      cardRequestKey(fields, model),
+      JSON.stringify([fields, model]),
     ]);
     const inFlight = cardInFlight.get(key);
     if (inFlight !== undefined) return await inFlight;
@@ -668,6 +781,8 @@ export function apply(ctx: Context, config: Config) {
   // following pre-step seam. It is deleted in that seam's finally block, so it
   // never becomes a previous-step fallback or a second authority.
   const stepModels = new WeakMap<AgentLike, string>();
+  const roleSteps = new WeakMap<AgentLike, { selection: string; frozen?: FrozenRoleStep;
+    budget?: InjectionBudget; recall?: InjectionRecall }>();
 
   const on = ctx.on as (event: string, listener: (...args: any[]) => unknown) => unknown;
 
@@ -683,6 +798,8 @@ export function apply(ctx: Context, config: Config) {
       // No agent means a diagnostic assembly, not a model request: injecting a
       // persona into it would misreport what an agent would actually send.
       if (agent === undefined || result === undefined || result === null) return result;
+      roleSteps.delete(agent);
+      stepModels.delete(agent);
       if (!Array.isArray(result.sections)) return result;
       const model = typeof result.variables?.model === "string"
         ? result.variables.model.trim()
@@ -692,12 +809,29 @@ export function apply(ctx: Context, config: Config) {
       // default or reusing a previous request's context.
       if (model.length === 0) return result;
       stepModels.set(agent, model);
-      // No binding decision here: the planner owns it (task 9.1). The host
-      // cannot short-circuit on "no card bound" any more because it does not
-      // know -- it says where it is and reads the answer. A workspace with
-      // nothing bound comes back as card === null, which is the fail-open
-      // branch that already existed for a card that would not load.
-      const card = await fetchCardForWorkspace(agent, model);
+      // Session records choose prepared roles; otherwise the Gateway chooses
+      // workspace resources. Neither route may fall back into the other.
+      const role = conversationRole(agent.session);
+      let card: ResolvedCard | null;
+      if (role !== null) {
+        const active = source();
+        const step: { selection: string; frozen?: FrozenRoleStep; budget?: InjectionBudget; recall?: InjectionRecall } = {
+          selection: JSON.stringify(role), budget: buildBudget(adapter, agent, active.injectRatio),
+          recall: recallFields(active),
+        };
+        roleSteps.set(agent, step);
+        if (!roleCommands) throw new Error("DSH 插件授权服务尚未准备好");
+        if (role.version !== 2) throw new Error("旧角色会话需要从 Starry 页面重新准备");
+        const runtime = roleCommands.runtime(role.snapshot.backendId);
+        step.frozen = await runtime.beginStep(role);
+        if ((step.frozen.graph.skills ?? []).some(skill => skill.enabled)) {
+          if (!nativeSkills) throw new Error("DSH 原生 Skill 服务尚未启用");
+          await nativeSkills.mount(agent, step.frozen, runtime);
+        }
+        card = (await runtime.resolve(step.frozen, { model })).card;
+      } else {
+        card = await fetchCardForWorkspace(agent, model);
+      }
       if (card === null) return result; // fail-open: no card section this step
       // MUST sanitise: section text goes through strict `{{variable}}`
       // interpolation, and a card's `{{char}}` would throw and take the whole
@@ -739,6 +873,13 @@ export function apply(ctx: Context, config: Config) {
         // claimed batch is empty. Nothing new was said there, and constant
         // entries are already in the history, so there is nothing to inject.
         if (claimed.length === 0) return decision;
+        if (roleSteps.get(agent)?.frozen && nativeSkills) {
+          const instructions = await nativeSkills.renderAlways(agent);
+          decision.messages = [...instructions.map(skill => ({
+            role: "user", content: [{ type: "text", text: skill.text }],
+            source: { kind: "skill-invocation", name: skill.name, form: "instructions" },
+          })), ...decision.messages];
+        }
 
         // Same as the card seam: no host-side binding decision. Skipping the
         // call when the host believes nothing is bound would mean a binding
@@ -747,25 +888,31 @@ export function apply(ctx: Context, config: Config) {
         const probe = claimed.map(flattenText).join("\n").trim();
         if (probe.length === 0) return decision;
 
-        const options = endpointOrFailOpen();
-        if (options === null) return decision;
-
         const active = source();
-        const budget = buildBudget(adapter, agent, active.injectRatio);
+        const role = conversationRole(agent.session);
+        const frozenStep = roleSteps.get(agent);
+        const budget = frozenStep ? frozenStep.budget : buildBudget(adapter, agent, active.injectRatio);
         // Recall tuning belongs on this call only: it governs which worldbook
         // entries are selected, and the card call does no entry selection.
-        const recall = recallFields(active);
-        const plan = planOrNull(
-          await resolveInjections({
-            ...workspaceFields(adapter, agent),
+        const recall = frozenStep ? frozenStep.recall : recallFields(active);
+        const request = {
             model,
             probe,
             alreadyInjected: [...scanInjectedKeys(agent.session)],
             ...budget === undefined ? {} : { budget },
             ...recall === undefined ? {} : { recall },
-          }, options),
-          "step",
-        );
+        };
+        let plan: ResolveInjectionsResult | null;
+        if (role !== null || frozenStep !== undefined) {
+          if (!roleCommands || !frozenStep?.frozen || JSON.stringify(role) !== frozenStep.selection) {
+            throw new Error("角色或授权已变化，本步不注入世界书");
+          }
+          plan = await roleCommands.runtime(frozenStep.frozen.role.snapshot.backendId).resolve(frozenStep.frozen, request);
+        } else {
+          const options = endpointOrFailOpen();
+          if (options === null) return decision;
+          plan = planOrNull(await resolveInjections({ ...workspaceFields(adapter, agent), ...request }, options), "step");
+        }
         if (plan === null) return decision;
         // `outcome` is the service's answer to "why is this empty", and the host
         // is the only side that can say it to the user. An empty result has two
@@ -800,7 +947,10 @@ export function apply(ctx: Context, config: Config) {
         return decision;
       }
     } finally {
-      if (agent !== undefined) stepModels.delete(agent);
+      if (agent !== undefined) {
+        stepModels.delete(agent);
+        roleSteps.delete(agent);
+      }
     }
   });
 

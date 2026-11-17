@@ -53,20 +53,17 @@ test("no resolve request body names a card or worldbook id", () => {
   }
 });
 
-test("every resolve request carries the workspace and current-step model", () => {
+test("Gateway receives workspace only; role seams use the session snapshot locally", () => {
   const bodies = requestBodies();
   assert.ok(bodies.length >= 1, "expected at least one resolveInjections call");
   for (const body of bodies) {
-    // Two legitimate workspace spellings: inline, or a spread from a local
-    // derived from workspaceFields. The current-step model must be explicit in
-    // both request bodies; omitting it silently violates task 9.1.
     assert.ok(
       body.includes("workspaceFields(adapter, agent)") || body.includes("...fields"),
       `a resolveInjections call does not carry the workspace: ${body.trim()}`,
     );
     assert.match(
       body,
-      /(?<![A-Za-z])model\b/,
+      /(?<![A-Za-z])model\b|\.{3}request/,
       `a resolveInjections call does not carry the current-step model: ${body.trim()}`,
     );
   }
@@ -80,6 +77,12 @@ test("every resolve request carries the workspace and current-step model", () =>
       `fields is assigned from something other than the workspace: ${value}`,
     );
   }
+  assert.match(code, /const role = conversationRole\(agent.session\)/);
+  assert.match(code, /step\.frozen = await runtime\.beginStep\(role\)/);
+  assert.match(code, /runtime\.resolve\(step\.frozen, \{ model \}\)/);
+  assert.match(code, /JSON\.stringify\(role\) !== frozenStep\.selection/);
+  assert.match(code, /\.resolve\(frozenStep\.frozen, request\)/);
+  for (const body of bodies) assert.equal(/assetLocators|snapshot/.test(body), false);
 });
 
 test("the settings section no longer exposes per-session bindings", () => {

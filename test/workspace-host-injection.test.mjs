@@ -174,5 +174,19 @@ test("current Workspace Host feeds production seams and applies binding changes 
   assert.doesNotMatch(changed, /PERSONA_ALPHA/);
   await bind(cardB, false);
   assert.deepEqual((await assemble()).sections.map((section) => section.name), ["host:base"]);
-  assert.equal(warnings.some((line) => line.includes("threw")), false, JSON.stringify(warnings));
+  // Existing V1 records retain their selection but require explicit preparation.
+  agent.session.events.push({ type: "plugin:starry/role", data: {
+    version: 1, title: "Host Ada",
+    assetLocators: [`local#character/${cardA}`, `local#worldbook/${book}`],
+  } });
+  const beforeLegacy = wire.length;
+  assert.deepEqual((await assemble()).sections.map(section => section.name), ["host:base"]);
+  assert.equal(wire.length, beforeLegacy, "legacy roles cannot fall back to the workspace Gateway");
+  const roleDecision = await seams.get("agent/pre-step")({
+    agent, messages: [{ role: "user", content: [{ type: "text", text: "island again" }] }],
+  }, async () => ({ kind: "enter", messages: [] }));
+  // Already injected worldbook entries are not duplicated after selecting a role.
+  assert.doesNotMatch(JSON.stringify(roleDecision.messages), /HOST_ISLAND_LORE/);
+  assert.equal(wire.length, beforeLegacy);
+  assert.ok(warnings.some(line => line.includes("旧角色会话") || line.includes("授权服务尚未准备好")));
 });
