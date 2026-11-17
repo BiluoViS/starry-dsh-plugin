@@ -17,10 +17,8 @@ import type { ResolvedEntry } from "../client/index.js";
 /**
  * The slice of a host session the dedupe scan needs.
  *
- * Read-only on purpose: this plugin no longer writes to the session log. It
- * did, when a per-session binding lived there, but the binding moved to the
- * gateway table in task 9.1 and the only remaining reason to look at the log
- * is recognising content already injected.
+ * Read-only for scans. The role command writes its own ignorable record through
+ * the public host API; dedupe and role replay only borrow this read face.
  *
  * Declared structurally rather than imported: `@deepseek-ai/dsh-session` is not
  * a dependency of this package (the adapter only ever sees a session as a
@@ -28,7 +26,7 @@ import type { ResolvedEntry } from "../client/index.js";
  * package just to borrow a type would couple the plugin to its version.
  */
 export interface BindableSession {
-  events: readonly { type: string; data?: unknown }[];
+  snapshotEvents(): readonly { type: string; data?: unknown }[];
 }
 
 /**
@@ -139,7 +137,7 @@ export function sanitizeCardText(text: string, cardName: string): { text: string
  * keyword matched that time — keying on `key` would let the same entry return
  * through a different keyword and be injected again.
  *
- * Reads `session.events` rather than the surface: an entry that was compacted
+ * Reads `session.snapshotEvents()` rather than the surface: an entry that was compacted
  * away was still shown to the model once, and re-injecting it on the next step
  * would undo the compaction the host just performed.
  * @param session - the agent's session.
@@ -147,7 +145,7 @@ export function sanitizeCardText(text: string, cardName: string): { text: string
  */
 export function scanInjectedKeys(session: BindableSession): Set<string> {
   const seen = new Set<string>();
-  for (const event of session.events) {
+  for (const event of session.snapshotEvents()) {
     if (event?.type !== "user/message") continue;
     const data = event.data as { source?: { kind?: unknown; book?: unknown; uid?: unknown } } | undefined;
     const source = data?.source;

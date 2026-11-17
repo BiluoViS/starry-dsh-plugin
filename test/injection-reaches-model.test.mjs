@@ -274,7 +274,7 @@ function makeAgent(id = BOUND_SESSION) {
       // fail open -- which looks identical to "no entries matched" unless you
       // read the warning. That is how this test failed twice. Empty array means
       // nothing has been injected into this session yet.
-      events: [],
+      snapshotEvents: () => [],
       read: () => ({ messages: [] }),
     },
   };

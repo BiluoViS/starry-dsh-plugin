@@ -1,0 +1,385 @@
+import assert from "node:assert/strict";
+import test from "node:test";
+import { createServer } from "node:http";
+import { createHash } from "node:crypto";
+import { spawn } from "node:child_process";
+import { existsSync } from "node:fs";
+import { access, mkdtemp, rm, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { PluginOAuth } from "../lib/dsh/oauth.js";
+import { LocalRoleRuntime } from "../lib/dsh/local-runtime.js";
+import { accountLibrary } from "../lib/dsh/catalog-reader.js";
+import { RoleCommands } from "../lib/dsh/role-commands.js";
+import { SnapshotCache } from "../lib/dsh/snapshot-cache.js";
+
+const cardId = "20000000-0000-4000-8000-000000000001";
+const bookId = "20000000-0000-4000-8000-000000000002";
+const entryId = "20000000-0000-4000-8000-000000000003";
+const bindingId = "20000000-0000-4000-8000-000000000004";
+const card = accountLibrary("1001") + "#character/" + cardId;
+const book = accountLibrary("1001") + "#worldbook/" + bookId;
+const complete = { hasMore: false, nextCursor: "", endReason: "complete" };
+const resources = [{ type: "character", id: cardId }, { type: "worldbook", id: bookId }];
+const readScopes = ["identity.read", "catalog.character.read", "catalog.worldbook.read",
+  "catalog.skill.read",
+  "assets.character.read", "assets.character.package.read",
+  "assets.worldbook.read", "assets.worldbook.package.read",
+  "assets.skill.read", "assets.skill.package.read"];
+
+function content(id, fields, version) {
+  const items = Object.entries(fields).map(([path, value]) => {
+    const encoding = typeof value === "string" ? "text" : "json";
+    const text = encoding === "text" ? value : JSON.stringify(value);
+    return { path, encoding, text, length: [...text].length, offset: 0 };
+  });
+  return { id, readingVersion: version, version: 1, page: complete,
+    fields: items.map(({ path, encoding, length }) => ({ path, encoding, length })), items };
+}
+
+function memoryCredentials() {
+  const values = new Map(), calls = [];
+  return { values, calls,
+    resolve: async ref => { calls.push(["resolve", ref]); return values.has(ref) ? { value: values.get(ref), source: "file" } : undefined; },
+    describe: async () => ({ configured: false, writable: true }),
+    set: async (ref, value) => { calls.push(["set", ref]); values.set(ref, value); },
+    unset: async ref => { calls.push(["unset", ref]); values.delete(ref); },
+  };
+}
+
+async function fixture(t) {
+  const state = { origin: "", account: "1001", scopes: [...readScopes],
+    requests: [], tokens: [], pkce: null, refreshes: 0, revoked: false, access: true, version: "6", grantVersion: 1 };
+  const server = createServer(async (req, res) => {
+    const url = new URL(req.url, state.origin);
+    const body = [];
+    for await (const chunk of req) body.push(chunk);
+    const raw = Buffer.concat(body).toString();
+    state.requests.push({ path: url.pathname, query: url.search, body: raw });
+    res.setHeader("Content-Type", "application/json");
+    const json = data => res.end(JSON.stringify(data));
+    const envelope = data => json({ success: true, data });
+    if (url.pathname === "/.well-known/oauth-protected-resource") {
+      return json({ resource: state.origin + "/mcp", authorization_servers: [state.origin] });
+    }
+    if (url.pathname === "/.well-known/oauth-authorization-server") {
+      return json({ issuer: state.origin, authorization_endpoint: state.origin + "/oauth/authorize",
+        token_endpoint: state.origin + "/oauth/token", revocation_endpoint: state.origin + "/oauth/revoke",
+        code_challenge_methods_supported: ["S256"], token_endpoint_auth_methods_supported: ["none"] });
+    }
+    if (url.pathname === "/oauth/token") {
+      const form = new URLSearchParams(raw);
+      assert.equal(form.get("client_id"), "starry-dsh", "never impersonates starry-cli");
+      assert.equal(form.get("resource"), state.origin + "/mcp");
+      if (form.get("grant_type") === "authorization_code") {
+        assert.equal(form.get("redirect_uri"), state.pkce.get("redirect_uri"));
+        assert.equal(createHash("sha256").update(form.get("code_verifier")).digest("base64url"), state.pkce.get("code_challenge"));
+      } else {
+        state.refreshes++;
+        assert.equal(form.get("grant_type"), "refresh_token");
+        assert.equal(form.get("refresh_token"), state.tokens.at(-1).refresh_token);
+      }
+      const token = { token_type: "Bearer", access_token: "not-a-jwt-access-" + state.tokens.length,
+        refresh_token: "refresh-" + state.tokens.length, expires_in: 600 };
+      state.tokens.push(token);
+      return json(token);
+    }
+    if (url.pathname === "/oauth/revoke") {
+      state.revoked = true;
+      return json({});
+    }
+    if (state.revoked || req.headers.authorization !== "Bearer " + state.tokens.at(-1)?.access_token) {
+      res.statusCode = 401;
+      return json({ success: false });
+    }
+    if (url.pathname === "/api/v1/integration-context") {
+      return envelope({ principal: { ownerUserId: state.account, credentialKind: "oauth_refresh",
+        credentialId: "credential", integrationId: "integration", grantVersion: state.grantVersion, scopes: state.scopes } });
+    }
+    if (url.pathname.endsWith("/use-access")) {
+      if (state.useDenied) {
+        res.statusCode = 403;
+        return json({ success: false, error: { code: "permission_denied" } });
+      }
+      return envelope({ allowed: state.access, purpose: "use", resources });
+    }
+    if (url.pathname.endsWith("/bindings")) return envelope({ readingVersion: "5", page: complete, items: [
+      { id: bindingId, readingVersion: "5", metadata: {
+        character_id: cardId, worldbook_id: bookId, enabled: true, reference_type: "embedded" } },
+    ] });
+    if (url.pathname.endsWith("/skills")) return envelope({ readingVersion: "5", page: complete, items: [] });
+    if (url.pathname.endsWith("/entries")) return envelope({ readingVersion: state.version, page: complete, items: [
+      { id: entryId, readingVersion: state.version, metadata: { worldbook_id: bookId } },
+    ] });
+    if (url.pathname.endsWith("/entries/" + entryId)) return envelope(content(entryId, {
+      worldbook_id: bookId, entry_uid: "star", content: "WORLD_LOCAL_ONLY", keys: ["星河"], use_probability: false,
+    }, state.version));
+    if (url.pathname.endsWith("/characters/" + cardId)) return envelope(content(cardId, {
+      name: "Ada", description: "PERSONA_LOCAL_ONLY",
+    }, "5"));
+    if (url.pathname.endsWith("/worldbooks/" + bookId)) return envelope(content(bookId, {
+      name: "World",
+    }, state.version));
+    res.statusCode = 404;
+    return json({});
+  });
+  await new Promise(resolve => server.listen(0, "127.0.0.1", resolve));
+  state.origin = "http://127.0.0.1:" + server.address().port;
+  t.after(async () => { server.closeAllConnections(); await new Promise(resolve => server.close(resolve)); });
+  state.open = async raw => {
+    const url = new URL(raw);
+    state.pkce = url.searchParams;
+    assert.deepEqual(url.searchParams.get("scope").split(" ").sort(), [...readScopes].sort(),
+      "acquired source verification needs formal read and package scopes, without write or publish permissions");
+    assert.equal(url.searchParams.get("code_challenge_method"), "S256");
+    assert.equal(url.searchParams.has("code_verifier"), false);
+    const callback = new URL(url.searchParams.get("redirect_uri"));
+    callback.search = new URLSearchParams({ state: url.searchParams.get("state"), iss: state.origin, code: "one-code" }).toString();
+    const wrongState = new URL(callback);
+    wrongState.searchParams.set("state", "x".repeat(url.searchParams.get("state").length));
+    assert.equal((await fetch(wrongState)).status, 400, "unsolicited callback cannot finish consent");
+    assert.equal((await fetch(callback)).status, 200);
+  };
+  return state;
+}
+
+test("OAuth uses PKCE and live API identity, keeps secrets in isolated credential refs, rotates refresh", async t => {
+  const state = await fixture(t);
+  const credentials = memoryCredentials();
+  const auth = new PluginOAuth("desktop", state.origin, credentials);
+  await auth.authorize(state.open, "1001");
+  const operation = await auth.operation("1001");
+  assert.equal(operation.accountId, "1001");
+  assert.equal(credentials.values.size, 2, "only active-account pointer plus this account's secret");
+  assert.ok([...credentials.values.keys()].every(ref => /^[A-Z0-9_]+$/.test(ref)));
+  const resolves = credentials.calls.filter(call => call[0] === "resolve").length;
+  await auth.operation("1001");
+  assert.equal(credentials.calls.filter(call => call[0] === "resolve").length, resolves + 2);
+  for (const [ref, raw] of credentials.values) {
+    if (!raw.startsWith("{")) continue;
+    const token = JSON.parse(raw);
+    token.expiresAt = 0;
+    credentials.values.set(ref, JSON.stringify(token));
+  }
+  await Promise.all([auth.operation("1001"), auth.operation("1001")]);
+  assert.equal(state.refreshes, 1, "concurrent operations share one rotating refresh");
+  await assert.rejects(new PluginOAuth("web", state.origin, credentials).operation("1001"), /授权/);
+  await assert.rejects(auth.operation("1002"), /授权/);
+  const revoked = await auth.disconnect();
+  assert.equal(revoked, "1001");
+  assert.equal(credentials.values.size, 0);
+  assert.equal(state.revoked, true);
+  await assert.rejects(operation.request("/api/v1/integration-context", new AbortController().signal), /状态已变化/);
+});
+
+test("corrupt provider credentials invalidate the grant and permit fresh authorization", async t => {
+  const state = await fixture(t), credentials = memoryCredentials();
+  const auth = new PluginOAuth("desktop", state.origin, credentials);
+  await auth.authorize(state.open, "1001");
+  for (const [ref, value] of credentials.values) if (value.startsWith("{")) credentials.values.set(ref, "{");
+  const before = auth.generation;
+  await assert.rejects(auth.operation("1001"), /凭证无效/);
+  assert.ok(auth.generation > before);
+  await auth.authorize(state.open, "1001");
+  assert.equal((await auth.operation("1001")).accountId, "1001");
+});
+
+test("catalog-only grants require consent for acquired sources before reading resources", async t => {
+  const state = await fixture(t), credentials = memoryCredentials();
+  const auth = new PluginOAuth("desktop", state.origin, credentials);
+  await auth.authorize(state.open, "1001");
+  state.scopes = ["identity.read", "catalog.character.read", "catalog.worldbook.read"];
+  await assert.rejects(auth.operation("1001"), /读取权限不完整/);
+  assert.equal(state.requests.some(request => request.path.endsWith("/use-access")), false);
+  state.scopes = [...readScopes];
+  await auth.authorize(state.open, "1001");
+  assert.equal((await auth.operation("1001")).accountId, "1001");
+});
+
+test("resource use denial reports permission failure instead of asking for the same consent again", async t => {
+  const state = await fixture(t);
+  const auth = new PluginOAuth("desktop", state.origin, memoryCredentials());
+  await auth.authorize(state.open, "1001");
+  const operation = await auth.operation("1001");
+  state.useDenied = true;
+  await assert.rejects(operation.request(`/api/v1/reading/catalog/characters/${cardId}/use-access`,
+    new AbortController().signal), error => {
+    assert.match(error.message, /资源读取或使用权限不足/);
+    assert.doesNotMatch(error.message, /请重新授权/);
+    return true;
+  });
+});
+
+test("wrong account, issuer callback and cancelled consent cannot publish credentials", async t => {
+  const state = await fixture(t);
+  const credentials = memoryCredentials();
+  const auth = new PluginOAuth("desktop", state.origin, credentials);
+  state.account = "1002";
+  await assert.rejects(auth.authorize(state.open, "1001"), /账号不一致/);
+  assert.equal(credentials.values.size, 0);
+  state.revoked = false;
+  const cancel = new AbortController();
+  await assert.rejects(auth.authorize(async raw => {
+    const url = new URL(raw), callback = new URL(url.searchParams.get("redirect_uri"));
+    callback.search = new URLSearchParams({ state: url.searchParams.get("state"), iss: "https://foreign.example", code: "code" }).toString();
+    assert.equal((await fetch(callback)).status, 400);
+    cancel.abort();
+  }, "1001", cancel.signal), /取消或超时/);
+  assert.equal(credentials.values.size, 0);
+});
+
+test("snapshot runtime prepares once, freezes both seams, never sends probe or alreadyInjected to API", async t => {
+  const state = await fixture(t);
+  const root = await mkdtemp(join(tmpdir(), "starry-runtime-"));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const auth = new PluginOAuth("desktop", state.origin, memoryCredentials());
+  await auth.authorize(state.open, "1001");
+  const runtime = new LocalRoleRuntime(root, auth);
+  t.after(() => runtime.dispose());
+  const selection = { version: 2, title: "Ada", backendId: state.origin, accountId: "1001",
+    assetLocators: [card], expectedVersions: { [card]: "5" } };
+  const [role, duplicate] = await Promise.all([runtime.prepare(selection), runtime.prepare(selection)]);
+  assert.deepEqual(role, duplicate);
+  assert.equal(state.requests.filter(req => req.path.endsWith("/bindings")).length, 1);
+  const frozen = await runtime.beginStep(role);
+  const before = state.requests.length;
+  const persona = await runtime.resolve(frozen, { model: "host-current-model" });
+  const lore = await runtime.resolve(frozen, { model: "host-current-model", probe: "星河 PRIVATE_CHAT",
+    alreadyInjected: [], recall: { minScore: 999 } });
+  assert.match(persona.card.systemText, /PERSONA_LOCAL_ONLY/);
+  assert.equal(lore.entries[0].content, "WORLD_LOCAL_ONLY");
+  assert.equal(state.requests.length, before, "both core resolves are local, without repeated auth or payload reads");
+  const restarted = new LocalRoleRuntime(root, auth);
+  t.after(() => restarted.dispose());
+  assert.match((await restarted.resolve(await restarted.beginStep(role), {})).card.systemText, /PERSONA_LOCAL_ONLY/);
+  assert.deepEqual((await runtime.prepare(selection)).snapshot, role.snapshot);
+  assert.equal(state.requests.filter(req => req.path.endsWith("/bindings")).length, 1, "cache reuse does not re-download正文");
+  await writeFile(join(new SnapshotCache(root, role.snapshot).directory, "snapshots", role.snapshot.id, "payload.json"), "{}");
+  await assert.rejects(runtime.beginStep(role), /integrity/);
+  const repaired = await runtime.prepare(selection);
+  assert.match((await runtime.resolve(await runtime.beginStep(repaired), {})).card.systemText, /PERSONA_LOCAL_ONLY/);
+  assert.equal(state.requests.filter(req => req.path.endsWith("/bindings")).length, 2, "corruption requires a complete authenticated re-download");
+  assert.ok(state.requests.every(req => !JSON.stringify(req).includes("PRIVATE_CHAT") && !JSON.stringify(req).includes("alreadyInjected")));
+  state.version = "7";
+  await assert.rejects(runtime.beginStep(role), /新版本/);
+  state.version = "6";
+  state.access = false;
+  await assert.rejects(runtime.beginStep(role), /approved/);
+  state.access = true;
+  auth.invalidate();
+  await assert.rejects(runtime.resolve(frozen, {}), /状态已变化/);
+  await runtime.disconnect("1001");
+  await assert.rejects(runtime.beginStep(role), /停用/);
+});
+
+test("cancelled authorization stays cancelled on retries and removes the consent URL", async t => {
+  const state = await fixture(t);
+  const root = await mkdtemp(join(tmpdir(), "starry-cancel-"));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const commands = new RoleCommands(root, "desktop", memoryCredentials(), "starry-dsh", async () => {
+    assert.fail("cancelled request must not write a session record");
+  });
+  t.after(() => commands.dispose());
+  const runtime = commands.runtime(state.origin);
+  let opened;
+  const ready = new Promise(resolve => { opened = resolve; });
+  const authorize = runtime.auth.authorize.bind(runtime.auth);
+  runtime.auth.authorize = (open, account, signal) => authorize(async url => { await open(url); opened(); }, account, signal);
+  const agent = { id: "cancel-session", session: { snapshotEvents: () => [] } };
+  const role = { version: 2, title: "Ada", backendId: state.origin, accountId: "1001", assetLocators: [card], expectedVersions: {} };
+  const handle = action => commands.handle({ agent, rawInput: JSON.stringify({ version: 2, requestId: "cancel-request", action, role }) });
+  await handle("submit");
+  await ready;
+  assert.ok(JSON.parse((await handle("status")).text).authorizationUrl);
+  await handle("cancel");
+  await commands.requests.get(agent.id + "\0cancel-request").task;
+  const status = JSON.parse((await handle("submit")).text);
+  assert.equal(status.status, "error");
+  assert.equal(status.message, "角色准备已取消");
+  assert.equal(status.authorizationUrl, undefined);
+  assert.equal((await handle("commit")).kind, "error");
+});
+
+test("Node request state is idempotent and commit writes one session-owned record", async t => {
+  const state = await fixture(t);
+  const root = await mkdtemp(join(tmpdir(), "starry-command-"));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const credentials = memoryCredentials();
+  const commands = new RoleCommands(root, "desktop", credentials, "starry-dsh", async (session, type, data) => {
+    session.events.push({ type, data });
+  });
+  t.after(() => commands.dispose());
+  await commands.runtime(state.origin).auth.authorize(state.open, "1001");
+  const agent = { id: "normal-session", session: { events: [], snapshotEvents() { return this.events; } } };
+  const role = { version: 2, title: "Ada", backendId: state.origin, accountId: "1001", assetLocators: [card], expectedVersions: {} };
+  const handle = async action => {
+    const result = await commands.handle({ agent, rawInput: JSON.stringify({ version: 2, requestId: "request-1", action, role }) });
+    assert.equal(result.kind, "success", result.text);
+    return JSON.parse(result.text);
+  };
+  assert.equal((await handle("submit")).status, "preparing");
+  assert.equal((await handle("submit")).status, "preparing");
+  // Wait on the owned task rather than retrying a network operation or using sleeps.
+  await commands.requests.get(agent.id + "\0request-1").task;
+  assert.equal((await handle("status")).status, "ready");
+  assert.deepEqual((await Promise.all([handle("commit"), handle("commit")])).map(result => result.status), ["committed", "committed"]);
+  assert.equal(agent.session.events.length, 1);
+  assert.equal((await handle("submit")).status, "committed");
+  assert.equal(state.requests.filter(req => req.path.endsWith("/bindings")).length, 1);
+  assert.equal((await commands.handle({ agent: { id: "other", session: { snapshotEvents: () => [] } },
+    rawInput: JSON.stringify({ version: 2, requestId: "request-1", action: "status" }) })).kind, "error");
+});
+
+test("revoked or changed grants clear cached content and prevent frozen-step reuse", async t => {
+  const state = await fixture(t);
+  const root = await mkdtemp(join(tmpdir(), "starry-revoke-"));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const credentials = memoryCredentials();
+  const auth = new PluginOAuth("desktop", state.origin, credentials);
+  await auth.authorize(state.open, "1001");
+  const runtime = new LocalRoleRuntime(root, auth);
+  t.after(() => runtime.dispose());
+  const selection = { version: 2, title: "Ada", backendId: state.origin, accountId: "1001",
+    assetLocators: [card], expectedVersions: {} };
+  const role = await runtime.prepare(selection);
+  const frozen = await runtime.beginStep(role);
+  const cache = new SnapshotCache(root, role.snapshot);
+  state.grantVersion++;
+  await assert.rejects(runtime.beginStep(role), /授权范围/);
+  await runtime.cleanup;
+  await assert.rejects(access(cache.directory), { code: "ENOENT" });
+  await assert.rejects(runtime.resolve(frozen, {}), /状态已变化/);
+  await runtime.prepare(selection);
+  state.revoked = true;
+  await assert.rejects(runtime.beginStep(role), /401/);
+  await runtime.cleanup;
+  await assert.rejects(access(cache.directory), { code: "ENOENT" });
+});
+
+test("logout racing a committed provider write removes token and pointer before a late prepare can publish", async t => {
+  const state = await fixture(t);
+  const root = await mkdtemp(join(tmpdir(), "starry-logout-race-"));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const credentials = memoryCredentials();
+  let release, writing;
+  const started = new Promise(resolve => { writing = resolve; });
+  const gate = new Promise(resolve => { release = resolve; });
+  const set = credentials.set;
+  credentials.set = async (ref, value) => {
+    if (value.startsWith("{")) { writing(); await gate; }
+    await set(ref, value);
+  };
+  const auth = new PluginOAuth("desktop", state.origin, credentials);
+  const runtime = new LocalRoleRuntime(root, auth);
+  t.after(() => runtime.dispose());
+  const authorization = auth.authorize(state.open, "1001");
+  const rejected = assert.rejects(authorization, /状态已变化/);
+  await started;
+  const disconnect = runtime.disconnect("1001");
+  release();
+  await rejected;
+  await disconnect;
+  assert.equal(credentials.values.size, 0);
+  assert.equal(state.revoked, true);
+  await assert.rejects(runtime.prepare({ backendId: state.origin }), /重新授权/);
+});

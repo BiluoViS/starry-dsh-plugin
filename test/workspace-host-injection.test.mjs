@@ -140,14 +140,16 @@ test("current Workspace Host feeds production seams and applies binding changes 
   t.after(() => { for (const dispose of disposers) dispose(); });
   apply({
     on(event, listener) { seams.set(event, listener); },
-    inject() {},
+    inject(services, callback) {
+      if (services.every(service => this[service] !== undefined)) callback(this);
+    },
     effect(fn) { const cleanup = fn(); if (typeof cleanup === "function") disposers.push(cleanup); },
     logger: { info() {}, debug() {}, warn(line) { warnings.push(line); }, error(line) { warnings.push(line); } },
     workspaces: { list: { get: () => ({ items: [{
       workspaceId: "project-alpha", path: "/projects/alpha/child", sessionIds: ["agent"],
     }] }) } },
   }, { endpointFile: discovery });
-  const agent = { id: "agent", session: { events: [], read: () => ({ messages: [] }) } };
+  const agent = { id: "agent", session: { events: [], snapshotEvents() { return this.events; }, read: () => ({ messages: [] }) } };
   async function assemble() {
     return await seams.get("system-prompt/assemble")({}, { agent }, async () => ({
       sections: [{ name: "host:base", text: "base" }],

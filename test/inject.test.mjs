@@ -26,7 +26,7 @@ import {
 
 /** Minimal stand-in for a host session: an append-only event array. */
 function fakeSession(events = []) {
-  return { events, append(type, data) { events.push({ type, data }); return { type, data }; } };
+  return { snapshotEvents: () => events, append(type, data) { events.push({ type, data }); return { type, data }; } };
 }
 
 /** One entry as `/v1/injections:resolve` returns it. */
