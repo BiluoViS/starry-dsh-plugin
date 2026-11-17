@@ -30,6 +30,17 @@ Starry Gateway 是唯一绑定权威：
 
 通用 client 协议仍允许显式 `characterCardId/worldbookIds`，供非 DSH 调用方和独立服务测试使用；这不是 DSH 的绑定来源。
 
+
+## Desktop storage policy
+
+The desktop host needs a storage-policy fix to retain Starry login across restarts.
+`node scripts/desktop-storage-policy.mjs --patch-file <output.patch>` verifies
+the installed host and generates a patch for its packaging process. Only the
+canonical Starry origin receives a persistent partition; lease ownership, the
+guest sandbox and other workspaces keep their existing policy. The command
+does not modify or re-sign the installed application. Policy tests do not
+replace an Electron login and restart acceptance test.
+
 ## How it works
 
 ```text
