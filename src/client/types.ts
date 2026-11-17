@@ -41,6 +41,8 @@ export interface InjectionBudget {
  * makes the injection satisfy the host's model-visible ⟺ logged invariant.
  */
 export interface ResolveInjectionsRequest {
+  /** Explicit conversation selection, with its library scope retained. */
+  assetLocators?: string[];
   /** Character card to render. Empty/absent = no card in the response. */
   /**
    * Absolute directory this step is running in.
