@@ -127,6 +127,8 @@ Content-Type: application/json      # 仅 resolve 需要；health / bindings 无
   - **默认只扫 probe，不扫角色卡文本** —— 这一条是有代价的经验：Dart 匹配器把「空扫描源列表」理解为「扫全部来源」，所以若把角色卡描述预填进匹配上下文，卡里出现过的每个关键词都会在每一轮命中。实测用真实卡拉彼丘资产时，一句「你好」拉进了 20 条条目。
   - 条目可以显式**opt-in** 更多扫描源（SillyTavern 的 `matchCharacterDescription` 等六个开关，由 codec 入站层翻译为 canonical `targetingPolicy.scanSources`）。只有 opt-in 的条目才看得到角色卡 / 场景 / 创作者注释文本。
 - `alreadyInjected`：已注入条目的去重排除集，元素形态 `"<book>:<uid>"`。**用 `uid`（条目身份）而不是 `key`（本次命中的关键词）** —— 同一条目被不同关键词命中会产生不同的 key，用 key 去重会重复注入同一条目。
+  - Workspace/locator 形态的 `book` 是完整库限定 locator（例如 `local#worldbook/book-a` 或 `account#<hash>#worldbook/book-a`），两个库中同 ID 的世界书必须各自匹配和去重。显式 ID/文件适配器仍返回其请求的 book ID；`card:embedded` 保持原值。
+  - 宿主把响应的 `book` 当不透明字符串保存并原样回传，不拆分、去库名或按 ID 归并。旧会话中已经保存的裸 ID token 不与新的 locator token 合并：它无法证明来自哪个库，升级后的下一次命中可能重新注入一次，之后按完整身份去重。
 - `budget` 可选 [two-way]：见 §3.5。缺失（其他宿主）→ 核心宽松处理，不裁注入。
 
 **请求体形态错误（类型不符、非 JSON、非对象、缺 body）→ 400，不是 500。** 空 body 也是 400 而不是「空请求」：200 + 空计划会和「什么都没绑」完全无法区分，把调用方的 bug 伪装成一个看起来合理的成功。

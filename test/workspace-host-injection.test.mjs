@@ -162,12 +162,22 @@ test("current Workspace Host feeds production seams and applies binding changes 
     kind: "enter", messages: [...claimed],
   }));
   assert.match(JSON.stringify(decision.messages), /HOST_ISLAND_LORE/);
+  const loreMessage = decision.messages.find((message) => message.source?.kind === "starry");
+  assert.equal(loreMessage.source.book, `local#worldbook/${book}`);
   // The host appends the returned messages to its durable session log.
   for (const message of decision.messages) {
     agent.session.events.push({ type: "user/message", data: JSON.parse(JSON.stringify(message)) });
   }
   assert.match(JSON.stringify(agent.session.events), /HOST_ISLAND_LORE/);
   assert.match(JSON.stringify(agent.session.events), /"kind":"starry"/);
+  await assemble();
+  const repeated = await seams.get("agent/pre-step")({ agent, messages: claimed }, async () => ({
+    kind: "enter", messages: [...claimed],
+  }));
+  assert.deepEqual(repeated.messages, claimed);
+  assert.deepEqual(wire.at(-1).request.alreadyInjected, [
+    `local#worldbook/${book}:island-lore`,
+  ]);
   await bind(cardB);
   const changed = JSON.stringify((await assemble()).sections);
   assert.match(changed, /PERSONA_BETA/);
