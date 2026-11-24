@@ -143,8 +143,116 @@ test("official sidebar entry and main panel register without settings or remote 
   assert.equal(registrations.get("sidebar.panellist:starry").options.id, "starry");
   assert.equal(registrations.get("sidebar.panellist:starry").options.label(), "Starry");
   assert.equal(registrations.get("main:starry").options.key, "starry");
-  assert.ok(pendingSettings.some(entry => entry.services.join() === "sessions,workspaces,uiWorkspace"));
+  assert.ok(pendingSettings.some(entry => entry.services.join() === "slots,sessions,uiWorkspace,layout"));
   assert.equal(registrations.has("settings.plugin.item"), false);
+});
+
+test("native role tab retains its guest across tabs and follows the native content bounds", () => {
+  const target = { id: "real-character", library: "account:0123456789abcdef0123456789abcdef" };
+  const role = { projectionValues: {
+    "starry.role": "Ada", "starry.role-appearance": target,
+  } };
+  const list = { byId: { role, another: role, ordinary: { projectionValues: {} } } };
+  const location = "https://dustarry.com/app/#/me";
+  const frame = { matches: () => true, scrollLeft: 0, scrollTop: 0,
+    getBoundingClientRect: () => ({ left: 0, top: 0 }) };
+  let rect = { left: 240, top: 76, width: 800, height: 600 };
+  const element = { closest: () => ({ parentElement: frame }), getBoundingClientRect: () => rect };
+  const states = [null, null, null];
+  const viewCleanups = [];
+  let resize;
+  let slotRender = false, stateIndex = 0;
+  const api = loadClient(location, new Map(), null, {
+    ResizeObserver: class {
+      constructor(callback) { resize = callback; }
+      observe() {}
+      disconnect() {}
+    },
+    react: {
+    useState: value => {
+      if (!slotRender) return [typeof value === "function" ? value() : value, () => {}];
+      const index = stateIndex++;
+      return [states[index], next => { states[index] = next; }];
+    },
+    useRef: () => ({ current: element }),
+    useEffect: effect => { if (slotRender) effect(); },
+    useLayoutEffect: effect => { const cleanup = effect(); if (!slotRender && cleanup) viewCleanups.push(cleanup); },
+    useSyncExternalStore: (_subscribe, snapshot) => snapshot(),
+  } });
+  const { registrations, pendingSettings, ctx } = registerClient(api);
+  let selected = "role";
+  pendingSettings.find(entry => entry.services.join() === "slots,sessions,uiWorkspace,layout").apply({
+    ...ctx,
+    sessions: { list: { getSnapshot: () => list } },
+    uiWorkspace: { selection: { getSnapshot: () => ({ sessionId: selected }) } },
+  });
+  const entry = registrations.get("conversation.view:starry-character");
+  assert.equal(entry.options.label(), "角色");
+  assert.equal(entry.options.order, 20);
+  assert.equal(registrations.has("conversation.session.header.utilities:starry"), false);
+  assert.ok(registrations.has("shell.overlay:starry-role-backdrop"));
+  ctx.selected = null;
+  entry.renderer(entry.options.inject("role"));
+  const main = registrations.get("main:starry-character");
+  assert.equal(main.renderer(), null);
+  const shell = registrations.get("shell.overlay:starry-role-backdrop");
+  const renderLayer = () => {
+    let layer;
+    slotRender = true;
+    for (let repeat = 0; repeat < 3; repeat++) {
+      stateIndex = 0;
+      layer = shell.renderer({ ...shell.options.inject(),
+        usePanelInfo: select => select({ activePanelId: ctx.selected }),
+      });
+    }
+    slotRender = false;
+    return layer.props.children.at(-1);
+  };
+  const render = node => node.child.props.children.type(node.child.props.children.props);
+  const opened = renderLayer();
+  assert.equal(opened.child.props.hidden, false);
+  const panel = render(opened);
+  assert.deepEqual({ ...opened.child.props.style },
+    { position: "absolute", gridArea: "auto", left: 240, top: 76, width: 800, height: 600 });
+  assert.equal(panel.props.toolbarAction.length, 1);
+  viewCleanups.pop()();
+  assert.equal(selected, "role");
+  const closed = renderLayer();
+  assert.equal(closed.child.props.hidden, true);
+  assert.equal(closed.child.props.inert, "");
+  assert.equal(closed.container, opened.container);
+  assert.equal(closed.child.props.children.type, opened.child.props.children.type);
+  assert.equal(closed.child.props.children.props.key, opened.child.props.children.props.key);
+  entry.renderer(entry.options.inject("role"));
+  const reopened = renderLayer();
+  assert.equal(reopened.child.props.hidden, false);
+  assert.equal(reopened.child.props.inert, undefined);
+  assert.equal(reopened.child.props.children.props.key, opened.child.props.children.props.key);
+  rect = { left: 300, top: 100, width: 700, height: 500 };
+  resize();
+  assert.equal(renderLayer().child.props.style.width, 700);
+  const toggle = node => node.props.toolbarAction[0].props;
+  assert.equal(toggle(panel)["aria-pressed"], true);
+  toggle(panel).onClick();
+  assert.equal(toggle(render(renderLayer()))["aria-pressed"], false);
+  selected = "another";
+  // A stale mount must never expose the previous role in another session.
+  assert.equal(renderLayer().child.props.hidden, true);
+  entry.renderer(entry.options.inject("another"));
+  const replacement = renderLayer();
+  assert.equal(toggle(render(replacement))["aria-pressed"], true);
+  assert.notEqual(replacement.child.props.children.props.key, opened.child.props.children.props.key);
+  const guest = panel.type(panel.props).props.children.at(-1);
+  assert.equal(guest.props.src, "https://dustarry.com/app/#/character?id=real-character&library=account%3A0123456789abcdef0123456789abcdef&edit=false");
+  // Disposing an old occurrence must not clear a newer native mount.
+  viewCleanups.shift()();
+  assert.equal(renderLayer().child.props.hidden, false);
+  selected = "ordinary";
+  entry.renderer(entry.options.inject("ordinary"));
+  const ordinary = render(renderLayer());
+  assert.match(ordinary.props.children.at(-1).props.children, /当前会话未关联角色/);
+  ctx.selected = "starry-me";
+  assert.equal(renderLayer().child.props.hidden, true);
 });
 
 test("durable role projections partition sidebar data without changing workspace ownership", () => {
@@ -246,6 +354,49 @@ test("durable role projections partition sidebar data without changing workspace
     "projection updates restore ordinary source entries");
   for (const cleanup of cleanups) cleanup?.();
   assert.equal(subscribers.size, 0);
+});
+
+test("blank role detail entry lives in the native menu and revalidates its selected session", () => {
+  const { pendingSettings, ctx, cleanups } = registerClient(loadClient());
+  let snapshot = { byId: {
+    blank: { blank: true, projectionValues: { "starry.role": "Ada" } },
+    filled: { blank: false, projectionValues: { "starry.role": "Ada" } },
+    ordinary: { blank: true, projectionValues: {} },
+  } };
+  let archived = [];
+  const sessions = { getSnapshot: () => snapshot }, workspaces = { getSnapshot: () => ({ archivedSessionIds: archived }) };
+  const opened = [];
+  pendingSettings.find(entry => entry.services.length === 3 && entry.services.includes("workspaces")).apply({
+    sessions: { list: sessions }, workspaces: { list: workspaces },
+    uiWorkspace: { openSession: id => opened.push(id) },
+  });
+  let contribution, registered = false;
+  pendingSettings.find(entry => entry.services.join() === "contextMenus").apply({
+    contextMenus: { register: entry => {
+      contribution = entry; registered = true;
+      return () => { registered = false; };
+    } },
+  });
+  assert.equal(contribution.target, "session");
+  assert.deepEqual(Array.from(contribution.observe()), [sessions, workspaces]);
+  for (const id of ["filled", "ordinary", "missing"])
+    assert.equal(contribution.resolve({ sessionId: id }).length, 0);
+  const action = contribution.resolve({ sessionId: "blank" })[0];
+  assert.equal(action.label, "打开角色详情");
+  assert.equal(action.disabled, false);
+  action.run();
+  assert.deepEqual(opened, ["blank"]);
+  assert.equal(ctx.selected, "starry-character");
+  archived = ["blank"];
+  assert.equal(contribution.resolve({ sessionId: "blank" })[0].disabled, true);
+  action.run();
+  assert.equal(opened.length, 1, "a stale menu must not open an archived session");
+  archived = [];
+  snapshot = { byId: { ...snapshot.byId, blank: { blank: true, projectionValues: {} } } };
+  action.run();
+  assert.equal(opened.length, 1, "a stale menu must not open an ordinary session as a role");
+  cleanups.forEach(cleanup => cleanup());
+  assert.equal(registered, false);
 });
 
 test("partition omits dedicated role accounts but preserves mixed unloaded and project workspaces", () => {
@@ -1018,6 +1169,14 @@ test("native guest bootstraps its lease, preserves its page during OAuth, caches
   timer();
   await new Promise(resolve => setImmediate(resolve));
   assert.equal(reads, 4, "the role page stays alive and continues its profile poll");
+  component.props.active = false;
+  render();
+  timer();
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(reads, 4, "retained hidden guest does not poll");
+  assert.equal(released, 0, "hiding does not release the native lease");
+  component.props.active = true;
+  render();
   requestedOpen("javascript:alert(1)");
   assert.equal(new URL(url).hostname, "starry.example");
   url = "https://starry.example/web/auth-complete";
