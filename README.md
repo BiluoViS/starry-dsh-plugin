@@ -12,6 +12,27 @@ Starry 的 DeepSeek Harness（DSH）宿主适配器。
 
 协议基线见 [CONTRACT.md](./CONTRACT.md)。
 
+## 本机 Starry CLI
+
+插件安装时先检测 `STARRY_CLI_BIN`、用户级安装记录和 PATH 中兼容的 V1 CLI。
+复用前核对程序与发行清单一致、四个管理 Skill、各 SKILL.md 直接引用的 references，
+以及能力文件声明的可执行格式宿主。自动发现的安装缺失或不完整时，从 [Starry CLI GitHub Releases](https://github.com/allenvissong-source/starry-cli/releases)
+下载固定 `v1.0.0` 的系统/架构包，校验 SHA256SUMS、版本与源码摘要后原子安装。
+安装目录属于本机用户：macOS 的 `~/Library/Application Support/starry-cli/runtime`、
+Linux 的 `$XDG_DATA_HOME/starry-cli/runtime`（默认 `~/.local/share`），
+Windows 的 `%LocalAppData%/starry-cli/runtime`。不同 DSH profile 与其他助手共用，
+卸载 DSH 插件时保留 CLI。
+
+宿主提供 `tools` 和 `loader` 时，插件注册原生 `starry_cli` 工具，以绝对路径和
+参数数组调用 CLI。包管理器跳过安装脚本时，首次加载工具会完成同样的安装检测。
+显式 `STARRY_CLI_BIN` 必须指向完整兼容包的绝对程序路径；残缺时保留具体错误，
+不静默换用其他安装。修复自动发现的安装不删除原程序或修改 CLI 用户配置。
+CLI 使用自己的用户配置与 `login`，不复制 DSH 的 OAuth 凭证，也不自动登录。
+首次运行 `login` 由用户在浏览器批准账号权限。格式宿主和能力文件随 CLI 同目录安装。
+独立重试安装可运行 `npm run install-cli`。
+工具取消、超时或输出超过 16 MiB 时先请求 CLI 正常退出，1 秒后仍未退出则强制终止；
+只有进程关闭后才向宿主返回失败，避免取消后命令继续运行。
+
 `/starry-role` 由网页自动调用，在支持 `hidden` 的宿主中不显示为斜杠命令候选。
 请从 Starry 角色详情开始对话，无需手动输入命令。本机宿主扩展及升级核验要求见
 [AGENTS.md](./AGENTS.md)。
