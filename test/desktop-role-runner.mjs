@@ -9,6 +9,8 @@ import { pathToFileURL } from "node:url";
 const host = "/Applications/DeepSeek Harness.app/Contents/Resources/app.asar/dsh/node_modules/@deepseek-ai/";
 const { Context, symbols } = await import(host + "cordis/lib/index.js");
 const { Session, appendPluginRecord } = await import(host + "dsh-session/lib/index.js");
+const { createUserMessage } = await import(host + "dsh-llm/lib/index.js");
+const { SessionProjectionRegistry } = await import(host + "dsh-session-projection/lib/index.js");
 const { apply } = await import("../lib/dsh/index.js");
 const { PluginOAuth } = await import("../lib/dsh/oauth.js");
 const { accountLibrary } = await import("../lib/dsh/catalog-reader.js");
@@ -126,7 +128,9 @@ try {
   assert.match(first.sections.find(section => section.name === "starry:character-card").text, /PERSONA_LOCAL_ONLY/);
   measured = 10000;
   config.injectRatio = 0;
-  const claimed = [{ role: "user", content: [{ type: "text", text: "星河 PRIVATE_CHAT" }] }];
+  const claimed = [createUserMessage({
+    content: [{ type: "text", text: "星河 PRIVATE_CHAT" }], source: { kind: "user" },
+  })];
   const preStep = messages => root.waterfall("agent/pre-step", { agent, messages }, async () => ({
     kind: "enter", messages: [...messages],
   }));
@@ -140,10 +144,16 @@ try {
   const lore = decision.messages.find(item => item.source?.kind === "starry");
   assert.match(lore.content[0].text, /WORLD_LOCAL_ONLY/);
   assert.equal(lore.source.kind, "starry");
-  session.append("user/message", lore, { surfaceOp: "append" });
+  for (const message of decision.messages) session.append("user/message", message, { surfaceOp: "append" });
   assert.match(JSON.stringify(session.deriveMessages()), /WORLD_LOCAL_ONLY/, "injection survives the host's real log projection");
   const restored = Session.create(session.id, session.snapshotEvents());
   assert.deepEqual(conversationRole(restored), role);
+  assert.deepEqual(restored.deriveMessages(), session.deriveMessages(), "all injected messages survive full session restore");
+  if (withSkills) {
+    const skillMessages = restored.deriveMessages().filter(message => message.source.kind === "skill-invocation");
+    assert.equal(skillMessages.length, 1);
+    assert.match(skillMessages[0].id, /^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/);
+  }
   config.injectRatio = 0.7;
   measured = 100;
   await assembly();

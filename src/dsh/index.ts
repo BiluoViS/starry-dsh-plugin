@@ -876,6 +876,7 @@ export function apply(ctx: Context, config: Config) {
         if (roleSteps.get(agent)?.frozen && nativeSkills) {
           const instructions = await nativeSkills.renderAlways(agent);
           decision.messages = [...instructions.map(skill => ({
+            id: crypto.randomUUID(),
             role: "user", content: [{ type: "text", text: skill.text }],
             source: { kind: "skill-invocation", name: skill.name, form: "instructions" },
           })), ...decision.messages];

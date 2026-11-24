@@ -179,6 +179,9 @@ npm test
 5. 角色卡文本经过 `sanitizeCardText` 后再进入严格插值的 prompt renderer。
 6. 异常、超时、坏响应均 fail-open，并触发健康状态刷新。
 7. 配置 schema、浏览器设置卡、`cordis.patch.yml` 与文档不能重新出现旧绑定键。
+8. 所有持久化注入消息（含自动 Skill 指令）必须在发布前生成真实 UUID `id`。
+   桌面回归必须把本步完整 `decision.messages` 写入实际宿主 Session 后恢复，
+   不能只恢复世界书消息而跳过 Skill 消息。
 
 已知陷阱：
 

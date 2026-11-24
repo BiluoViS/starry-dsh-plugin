@@ -42,14 +42,7 @@ import type {
  */
 const DEFAULT_TIMEOUT_MS = 2000;
 
-/**
- * Re-exported so the plugin's config schema declares the same default.
- *
- * Two literals drifted apart once already: the client said 300 while the schema
- * also said 300, and changing one would have left the settings card advertising a
- * default the client no longer used — a discrepancy the user reads as "I changed
- * it and nothing happened".
- */
+/** Shared timeout default for the client and plugin config schema. */
 export { DEFAULT_TIMEOUT_MS };
 
 export interface InjectionCallOptions {

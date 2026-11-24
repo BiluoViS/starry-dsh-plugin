@@ -17,6 +17,8 @@ const cardId = "20000000-0000-4000-8000-000000000001";
 const bookId = "20000000-0000-4000-8000-000000000002";
 const entryId = "20000000-0000-4000-8000-000000000003";
 const bindingId = "20000000-0000-4000-8000-000000000004";
+const skillId = "20000000-0000-4000-8000-000000000005";
+const skillBindingId = "20000000-0000-4000-8000-000000000006";
 const card = accountLibrary("1001") + "#character/" + cardId;
 const book = accountLibrary("1001") + "#worldbook/" + bookId;
 const complete = { hasMore: false, nextCursor: "", endReason: "complete" };
@@ -107,7 +109,17 @@ async function fixture(t) {
       { id: bindingId, readingVersion: "5", metadata: {
         character_id: cardId, worldbook_id: bookId, enabled: true, reference_type: "embedded" } },
     ] });
-    if (url.pathname.endsWith("/skills")) return envelope({ readingVersion: "5", page: complete, items: [] });
+    if (url.pathname.endsWith("/skills")) return envelope({ readingVersion: "5", page: complete, items: [
+      { id: skillBindingId, readingVersion: "5", metadata: { enabled: true, skill_id: skillId } },
+    ] });
+    if (url.pathname.endsWith("/skills/" + skillBindingId)) return envelope(content(skillBindingId, {
+      character_id: cardId, skill_id: skillId, enabled: true,
+      recommended_config: { activation: "always" },
+      skill_snapshot: { display_name: "Native test", files: [{
+        path: "SKILL.md", media_type: "text/markdown",
+        content: Buffer.from("---\nname: native-test\ndescription: Native test skill\n---\nSKILL_FIXED_LOCAL_ONLY").toString("base64"),
+      }] },
+    }, "5"));
     if (url.pathname.endsWith("/entries")) return envelope({ readingVersion: state.version, page: complete, items: [
       { id: entryId, readingVersion: state.version, metadata: { worldbook_id: bookId } },
     ] });
@@ -390,7 +402,7 @@ test("installed desktop runs the real command lifecycle, durable role record and
 }, async t => {
   const state = await fixture(t);
   const child = spawn("/Applications/DeepSeek Harness.app/Contents/MacOS/DeepSeek Harness",
-    [new URL("./desktop-role-runner.mjs", import.meta.url).pathname, state.origin], {
+    [new URL("./desktop-role-runner.mjs", import.meta.url).pathname, state.origin, "skills"], {
       env: { ...process.env, ELECTRON_RUN_AS_NODE: "1" }, stdio: ["ignore", "pipe", "pipe", "ipc"],
     });
   let output = "", verified;
