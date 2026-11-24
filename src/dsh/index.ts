@@ -673,6 +673,7 @@ export function apply(ctx: Context, config: Config) {
       commands: { register(definition: {
         name: string;
         description: string;
+        hidden: boolean;
         recordInput: boolean;
         input: { hint: string };
         handler(invocation: { rawInput: string; agent: AgentLike; signal?: AbortSignal }): Promise<
@@ -705,9 +706,10 @@ export function apply(ctx: Context, config: Config) {
     });
     scoped.commands.register({
       name: "starry-role",
-      description: "将 Starry 角色接入当前会话",
+      description: "由 Starry 网页自动接入角色",
+      hidden: true,
       recordInput: false,
-      input: { hint: "Starry 角色资源" },
+      input: { hint: "请从 Starry 角色详情开始对话" },
       handler: invocation => controller.handle(invocation),
     });
   });

@@ -27,6 +27,10 @@
 
 ## 2. 安装
 
+`/starry-role` 是网页内部自动调用的命令，注册时设置 `hidden: true`；
+官方宿主忽略该字段，命令仍可能显示在斜杠候选列表中。
+手动误用只返回中文入口引导，授权、资源及协议错误仍保留具体原因。
+
 DSH 0.2.2 的浏览器宿主支持 `sidebar.panellist` 与 `main` keyed slot。
 Starry 用同一个 `starry` 标识注册侧栏入口和主面板，追加星团、广场、我的，
 底部 `sidebar.footer.action` 头像入口打开个人中心，不修改 DSH 本体。

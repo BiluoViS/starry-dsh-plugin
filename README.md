@@ -12,6 +12,10 @@ Starry 的 DeepSeek Harness（DSH）宿主适配器。
 
 协议基线见 [CONTRACT.md](./CONTRACT.md)。
 
+`/starry-role` 由网页自动调用，在支持 `hidden` 的宿主中不显示为斜杠命令候选。
+请从 Starry 角色详情开始对话，无需手动输入命令。本机宿主扩展及升级核验要求见
+[AGENTS.md](./AGENTS.md)。
+
 ## Binding authority
 
 工作区资源由 Starry Gateway 管理：

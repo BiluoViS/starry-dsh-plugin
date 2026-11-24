@@ -135,7 +135,7 @@ Content-Type: application/json      # 仅 resolve 需要；health / bindings 无
 
 请求体**只有**复数 `worldbookIds: string[]`，没有单值字段。协议层只发复数形态，也没有任何 caller 在请求体里发单值，所以核心**不需要**为单值请求字段做兼容。
 
-**DSH 与通用调用方的边界**：通用 client 保留 explicit-ID 与 locator 形态。普通 DSH 会话提交工作区上下文，由 Gateway 选择资源。角色会话通过公开 `/starry-role` 命令的 V2 submit/status/commit 流程，独立完成现有 OAuth PKCE 授权、`integration-context` 身份核对与 `reading/catalog` 完整读取，再保存本地不可变快照。V2 `plugin:starry/role` 记录包含标题、完整 `assetLocators`、profile/backend/account 隔离的快照引用和 requestId；它是会话选择的唯一来源。角色会话不向 Gateway 发 resolve，不使用工作区默认资源。
+**DSH 与通用调用方的边界**：通用 client 保留 explicit-ID 与 locator 形态。普通 DSH 会话提交工作区上下文，由 Gateway 选择资源。角色会话通过网页自动调用 `/starry-role` 的 V2 submit/status/commit 流程，独立完成现有 OAuth PKCE 授权、`integration-context` 身份核对与 `reading/catalog` 完整读取，再保存本地不可变快照。命令注册设置 `hidden: true`；官方 DSH 0.2.2-rc.3 忽略该字段，仍可能展示命令候选，支持此字段的宿主才会隐藏。直接执行仍走原生命周期，兼容边界见 `AGENTS.md`。手动误输入自然语言、无效 JSON 或非对象值时返回角色详情入口引导。V2 `plugin:starry/role` 记录包含标题、完整 `assetLocators`、profile/backend/account 隔离的快照引用和 requestId；它是会话选择的唯一来源。角色会话不向 Gateway 发 resolve，不使用工作区默认资源。
 
 完整分页按 Unicode 标量重组，绑定、根版本、使用资格在准备前后校验。每步重新核验授权、根版本和 `use-access` 覆盖集合，两个接缝共享同一步冻结的快照、可信模型、预算与授权代次。正文、probe、已注入集合和预算只在本地核心处理，不发送到账号 API。断网、撤权、坏摘要、版本变化及无效记录均不新增注入；V1 开发记录要求从网页显式重新准备，不能猜历史正文或回退其他角色。撤权清除插件凭证与本插件账号缓存，不追溯删除宿主历史。
 

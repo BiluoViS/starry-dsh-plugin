@@ -24,6 +24,8 @@ export interface RoleCommandInput {
   signal?: AbortSignal;
 }
 
+const ROLE_COMMAND_GUIDANCE = "这是 Starry 网页自动使用的角色接入命令，不接受聊天文本。请打开左侧 Starry，从角色详情开始对话；普通聊天直接输入消息即可。";
+
 /** The receiving session owns each intent. Browser reloads poll it rather than creating another session. */
 export class RoleCommands {
   private runtimes = new Map<string, LocalRoleRuntime>();
@@ -55,7 +57,15 @@ export class RoleCommands {
 
   async handle({ rawInput, agent, signal }: RoleCommandInput): Promise<{ kind: "success" | "error"; text: string }> {
     try {
-      const input = JSON.parse(rawInput);
+      let input;
+      try { input = JSON.parse(rawInput); }
+      catch (error) {
+        if (error instanceof SyntaxError) return { kind: "error", text: ROLE_COMMAND_GUIDANCE };
+        throw error;
+      }
+      if (typeof input !== "object" || input === null || Array.isArray(input)) {
+        return { kind: "error", text: ROLE_COMMAND_GUIDANCE };
+      }
       if (input.version !== 2 || typeof input.requestId !== "string" ||
           !/^[a-zA-Z0-9-]{1,128}$/.test(input.requestId)) throw new Error("请更新 Starry 网页并重新准备角色");
       const key = agent.id + "\0" + input.requestId;
