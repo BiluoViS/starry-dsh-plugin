@@ -6,7 +6,7 @@ Starry 的 DeepSeek Harness（DSH）宿主适配器。
 
 - `system-prompt/assemble`：取得角色卡文本并加入 `starry:character-card` section。
 - `agent/pre-step`：提交本步新用户文本、已注入条目集合和可用预算；返回的世界书条目作为 `user/message` 会话事件持久化。
-- 角色 Skill：完整固定包挂入 DSH 原生 SkillRegistry，仅对该角色会话可见；原生目录、工具和手动调用保持宿主行为。
+- 角色 Skill：完整固定包挂入 DSH 原生 SkillRegistry，仅对该角色会话可见；统一 Skill 列表补齐冷会话配置，实际调用使用宿主工具和作用域。
 - 任意超时、网络错误、4xx/5xx 或监听器异常均 fail-open：本步不注入，但不阻断对话。
 - 角色缓存链路不向 Starry API 发送对话内容；普通 Gateway 沿既有协议接收匹配文本。DSH 自己管理正常模型请求，插件不读取或保存 LLM key。
 
@@ -56,8 +56,28 @@ CLI 使用自己的用户配置与 `login`，不复制 DSH 的 OAuth 凭证，�
 
 通用 client 协议仍允许显式 `characterCardId/worldbookIds`，供非 DSH 调用方和独立服务测试使用；这不是 DSH 的绑定来源。
 
-侧栏“角色”区域位于工作区上方；选择角色打开“我的”，角色会话列表由
-`plugin:starry/role` 的标题投影生成，点击恢复正常会话。云端角色需要先保存到
+侧栏“角色”区域位于工作区上方；标题右侧的小人加号打开“我的”选择角色。每个角色默认工作区显示为
+带小人图标的可折叠分组，名称显示角色名，内部列出多个会话，点击恢复正常会话。
+分组使用真实工作区成员关系与角色身份，普通会话不按同名标题归入角色区；
+折叠偏好保留，恢复当前会话时展开所属分组。角色会话不在工作区列表重复展示。
+小人图标沿用原生文件夹的蓝色描边与浅色填充；行高、悬停展开三角及右侧
+菜单/新建会话与工作区对齐。新建会话保留当前角色的资源选择，并重新检查
+授权、准备资源，沿用来源会话所在工作区，不创建另一个同名分组。
+角色选择、绑定展开及会话回放统一最多接受 256 项角色卡和世界书资源；
+分组新建保留原会话的完整选择，包括当前未绑定的显式世界书。
+角色专用工作区在原生工作区列表不重复显示；普通项目工作区和其中的普通会话仍正常显示。
+角色行统一使用官方 `contextMenu.button` 渲染「…」菜单；
+空白角色会话的菜单包含“打开角色详情”入口。置顶、归档、恢复、重命名和分支
+均由宿主管理，不要求用户修改 DSH 安装包。插件通过公开 `sidebar.workspaces` 座位组合官方列表，
+在渲染前分离普通和角色会话，不再遮蔽重复 DOM 行。原生搜索同时筛选两个分区，
+排序、拖拽及归档偏好复用官方状态；运行时工作区和会话归属保留，卸载插件恢复完整原生列表。
+长列表每次展开五个非空会话，
+当前或需要关注的会话自动露出；归档会话恢复后才能打开。
+失焦时恢复静止样式，键盘焦点沿用宿主的输入方式标记；打开其他面板撤销会话高亮。
+新建按钮经只读角色接口读取原会话记录，不向原聊天提交读取命令。
+首次为某个角色开聊时，DSH 在宿主系统的“文档”目录下创建并注册
+`Starry/角色工作区/<稳定角色标识>/`；同一角色的后续新会话复用该工作区，
+旧会话不迁移。云端角色需要先保存到
 当前账号；插件使用独立 `starry-dsh` OAuth PKCE 授权，复用网页登录完成同意。
 角色链路不要求独立 Starry Native 或 Gateway 运行。握手与会话动作不传账号凭证。
 
@@ -83,6 +103,28 @@ Skill 使用标准 `SKILL.md` 与完整相对目录，不新建运行器。插�
 `assets.skill.package.read`，角色读取范围共十项，均为只读。
 Skill 所需脚本解释器、工具、MCP 或外部服务仍由 DSH 提供；
 声明工具缺失、同名冲突、无效 YAML 和触发限制会给出具体诊断。
+
+侧栏 **Skill**、角色分组 / 会话 / 工作区的 **查看 Skill** 菜单，以及
+`/starry-skills` 候选都打开同一列表。列表按所选会话展示角色绑定、
+通用 CLI、工作区与其他通用 Skill；角色分组内可切换会话。
+全局侧栏按钮的图标、文字、键盘激活及溢出菜单入口都恢复查看当前会话；
+菜单和斜杠查看操作保留其明确指定的会话或分组。
+同名项显示当前生效来源，优先级以宿主原生注册表的实际结果为准。
+
+角色目录只读当前会话的 V2 记录和本地不可变快照，不写聊天事件、
+不激活冷 agent，也不以列表读取授予资源使用权限。尚未运行的会话显示
+“已配置”，运行挂载并核验后才显示“当前生效”。列表在选择变化、角色准备、
+宿主相关生命周期事件与连接重置时刷新；打开期间每 30 秒刷新，也支持手动刷新。
+快照、宿主目录或工具不可用会保留具体原因；迟到结果不会覆盖另一角色的列表。
+
+`starry-character`、`starry-worldbook`、`starry-assets`、`starry-community`
+从用户级 CLI 的完整目录注册为共享管理 Skill，保留 references。
+它们通过 `starry_cli` 工具执行，使用 CLI 自己的账号；不会从角色名称、
+默认工作区或角色 OAuth 记录推断身份。工作区目录沿用宿主 cwd 与 preset 作用域。
+
+官方 DSH 0.2.2-rc.3 的原生斜杠 Skill 缓存不会因角色挂载自动失效，
+冷目录也不读取角色快照。插件提供独立的统一列表入口，不修改官方宿主、
+原生 `skill` source 或伪造宿主配置事件；原生斜杠候选仍受该缓存限制。
 
 ## How it works
 
@@ -185,34 +227,21 @@ Desktop DSH uses its supported `dshDesktop.browser` guest lease and an isolated
 native `webview`. Starry and its OAuth redirects share that guest's session
 partition; plugin consent uses a second approved guest in that same partition
 to keep the role page alive. Every guest navigates only after its initial
-`about:blank#lease` dom-ready. Provider pages are top-level documents. The unpatched official
-host retains storage only within its current process. With the storage-policy
-repair below, Starry retains its origin's storage across desktop restarts.
+`about:blank#lease` dom-ready. Provider pages are top-level documents. The official
+host retains guest storage only within its current process.
 Browser DSH uses an iframe and opens OAuth in a separate
 browser window, returning to the original page after the callback completes.
-Save webpage edits before switching panels, because the webpage is unmounted.
+The most recently opened role page stays mounted when returning to chat. Opening
+a different role page releases it, so save edits before switching roles.
 Refresh and opening the page in the system browser are available in the toolbar.
 
-The desktop host needs a storage-policy fix to retain login across restarts.
-`node scripts/desktop-storage-policy.mjs --patch-file <output.patch>` reads and
-verifies the installed host and prepares that fix. Only Starry's canonical
-webpage origin receives a stable `persist:starry-site-…` partition; other
-workspaces and the host's lease and sandbox checks retain their existing policy.
-The command does not modify or re-sign the installed desktop application.
-Apply the patch to DSH's `lib/main.js` bundle before its host packaging process;
-the verified module is `lib/types/browser-guests.js`. The bundled crypto import
-is verified before preparing the patch. Changing a signed `app.asar` in place invalidates its resource
-seal. The policy verification is not an Electron login/restart acceptance test.
-The old temporary partition cannot be recovered after its process exits.
-
-On this development Mac, the user-authorized repair was installed and re-signed
-on 2026-11-17. An actual Chromium localStorage marker at `http://127.0.0.1:6193`
-survived a complete desktop exit and a new process, then was removed. DSH was
-finally launched normally with the temporary inspector disabled. This verifies
-storage retention; the first login in the new partition is still required.
-The official signed backup and installation receipt are under
-`~/Library/Application Support/Starry/dsh-backups/20261117-storage-policy/`.
-An official DSH upgrade may overwrite the host policy and require reapplying it.
+On the official Starry site in DSH Desktop, sign in and choose **记住此设备（14 天）**
+to opt into Web sign-in restoration. Starry uses a dedicated device key stored
+by the desktop renderer and establishes a new Web session directly in the guest
+on restart. Signing out, changing accounts, revoking the Web session under
+**我的设备**, or reaching the expiry ends that authorization. This does not preserve
+the whole guest partition or grant the role reader any Web permissions.
+Availability requires the coordinated Starry Web and Go API release.
 
 The browser settings card exposes `injectRatio`, `baseUrl`, and `apiKey`, plus connection health. It loads in a separate service scope, so an unavailable settings card does not block the webpage panel. DSH keeps third-party settings namespaces behind an allowlist; to expose the card on a local installation:
 
