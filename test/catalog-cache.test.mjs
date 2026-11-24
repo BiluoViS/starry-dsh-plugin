@@ -5,6 +5,8 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { CatalogReader, accountLibrary } from "../lib/dsh/catalog-reader.js";
 import { SnapshotCache } from "../lib/dsh/snapshot-cache.js";
+import { ROLE_RECORD } from "../lib/dsh/role.js";
+import { serveRoleSelection } from "../lib/dsh/role-selection.js";
 
 const cardId = "10000000-0000-4000-8000-000000000001";
 const bookId = "10000000-0000-4000-8000-000000000002";
@@ -59,6 +61,53 @@ test("complete graph includes authoritative bindings, full entries and one root 
   assert.ok(requests.every(path => !path.includes("完整正文") && !path.includes("聊天")));
   await assert.rejects(new CatalogReader(fixtureTransport(), signal).graph("1002", [card]), /账号不一致/);
   await assert.rejects(new CatalogReader(fixtureTransport(), signal).graph("1001", [card], { [card]: "4" }), /版本已变化/);
+});
+
+test("large bound graphs can be read from a session and prepared again without losing resources", async () => {
+  for (const count of [129, 256]) {
+    const bookIds = Array.from({ length: count - 1 }, (_, i) =>
+      "20000000-0000-4000-8000-" + String(i).padStart(12, "0"));
+    // The final explicitly selected book has no current character binding.
+    const boundBooks = bookIds.slice(0, -1);
+    const bindings = boundBooks.map((id, i) => ({
+      id: "30000000-0000-4000-8000-" + String(i).padStart(12, "0"), readingVersion: "5",
+      metadata: { character_id: cardId, worldbook_id: id, enabled: true },
+    }));
+    const coverage = [{ type: "character", id: cardId }, ...bookIds.map(id => ({ type: "worldbook", id }))];
+    const transport = async path => {
+      const url = new URL(path, "https://fixture");
+      if (url.pathname.endsWith("/use-access")) return { allowed: true, purpose: "use", resources: coverage };
+      if (url.pathname.endsWith("/bindings")) {
+        const start = Number(url.searchParams.get("cursor") || 0), next = start + 50;
+        return { readingVersion: "5", items: bindings.slice(start, next),
+          page: next < bindings.length ? { hasMore: true, nextCursor: String(next), endReason: "limit" } : complete };
+      }
+      if (url.pathname.endsWith("/skills") || url.pathname.endsWith("/entries")) {
+        return { readingVersion: "5", items: [], page: complete };
+      }
+      const id = url.pathname.split("/").at(-1);
+      assert.ok(id === cardId || bookIds.includes(id));
+      return pageContent(id, { name: id });
+    };
+    const selected = [card, `${library}#worldbook/${bookIds.at(-1)}`];
+    const graph = await new CatalogReader(transport, signal).graph("1001", selected);
+    assert.equal(graph.assetLocators.length, count);
+    const response = serveRoleSelection(new Request("http://fixture/api/starry.role-selection?session=large"),
+      () => ({ snapshotEvents: () => [{ type: ROLE_RECORD, data: {
+        version: 2, title: "Many books", assetLocators: graph.assetLocators,
+        snapshot: { profileId: "desktop", backendId: "https://fixture", accountId: "1001", id: "a".repeat(64) },
+      } }] }));
+    assert.equal(response.status, 200);
+    const selection = (await response.json()).role;
+    const prepared = await new CatalogReader(transport, signal).graph("1001",
+      selection.assetLocators, selection.expectedVersions);
+    assert.deepEqual(prepared.assetLocators, graph.assetLocators);
+    assert.deepEqual(prepared.payload, graph.payload);
+    if (count === 256) {
+      await assert.rejects(new CatalogReader(transport, signal).graph("1001",
+        [...graph.assetLocators, `${library}#worldbook/${bookId}`]), /账号不一致/);
+    }
+  }
 });
 
 test("Unicode paging reconstructs text and structured JSON without UTF16 offset drift", async () => {

@@ -51,7 +51,9 @@ import type {
 } from "../client/index.js";
 import type { BindableSession } from "./inject.js";
 import { conversationRole, roleAppearanceProjection, roleProjection } from "./role.js";
+import { ROLE_SELECTION_ROUTE, serveRoleSelection } from "./role-selection.js";
 import { RoleCommands } from "./role-commands.js";
+import { prepareRoleWorkspace, ROLE_WORKSPACE_ROUTE, type RoleWorkspaceRegistry } from "./role-workspace.js";
 import type { Credentials } from "./oauth.js";
 import type { FrozenRoleStep } from "./local-runtime.js";
 import { NativeSkills } from "./native-skills.js";
@@ -361,6 +363,19 @@ export function apply(ctx: Context, config: Config) {
     on: ctx.on.bind(ctx) as AdapterCtx["on"],
     logger: ctx.logger,
   };
+  void ctx.inject(["connection", "workspaceRegistry"], (workspaceCtx) => {
+    const { connection, workspaceRegistry } = workspaceCtx as unknown as {
+      connection: { fetch: { register(route: {
+        path: string; methods: string[]; requestBody: "buffered"; fetch(request: Request): Promise<Response>;
+      }): unknown } };
+      workspaceRegistry: RoleWorkspaceRegistry;
+    };
+    connection.fetch.register({
+      path: ROLE_WORKSPACE_ROUTE, methods: ["POST"], requestBody: "buffered",
+      fetch: request => prepareRoleWorkspace(request, workspaceRegistry,
+        error => adapter.logger.warn(`starry: role workspace unavailable: ${message(error)}`)),
+    });
+  });
   void ctx.inject(["sessionProjections"], async (projectionCtx) => {
     const { sessionProjections } = projectionCtx as unknown as {
       sessionProjections: {
@@ -632,6 +647,18 @@ export function apply(ctx: Context, config: Config) {
   let roleCommands: RoleCommands | undefined;
   let nativeSkills: NativeSkills | undefined;
   let cliBinary: string | undefined;
+  void ctx.inject(["connection", "sessions"], selectionCtx => {
+    const { connection, sessions } = selectionCtx as unknown as {
+      connection: { fetch: { register(route: {
+        path: string; methods: string[]; requestBody: "buffered"; fetch(request: Request): Promise<Response>;
+      }): () => void } };
+      sessions: { get(id: string): BindableSession | undefined };
+    };
+    selectionCtx.effect(() => connection.fetch.register({
+      path: ROLE_SELECTION_ROUTE, methods: ["GET"], requestBody: "buffered",
+      fetch: request => Promise.resolve(serveRoleSelection(request, id => sessions.get(id))),
+    }));
+  });
   let toolLookup: ((name: string, agent?: object) => unknown) | undefined;
   void ctx.inject(["tools", "loader"], cliCtx => {
     const root = ctx as unknown as { root?: { baseUrl?: string }; baseUrl?: string };

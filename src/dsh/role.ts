@@ -1,7 +1,7 @@
 import type { BindableSession } from "./inject.js";
 import type { SnapshotRef } from "./snapshot-cache.js";
 import { backendOrigin } from "./oauth.js";
-import { accountLibrary, locatorTarget } from "./catalog-reader.js";
+import { accountLibrary, locatorTarget, MAX_ROLE_ASSETS } from "./catalog-reader.js";
 
 export const ROLE_RECORD = "plugin:starry/role";
 export const ROLE_PROJECTION = "starry.role";
@@ -40,7 +40,7 @@ export function parseRoleSelection(raw: unknown): RoleSelection {
   const value = raw as RoleSelection;
   if (value.version !== 2 || typeof value.accountId !== "string" || !/^[0-9]+$/.test(value.accountId) ||
       typeof value.backendId !== "string" || !Array.isArray(value.assetLocators) ||
-      value.assetLocators.length > 128 || value.assetLocators.length === 0 ||
+      value.assetLocators.length > MAX_ROLE_ASSETS || value.assetLocators.length === 0 ||
       value.assetLocators.filter(locator => typeof locator === "string" && locator.includes("#character/")).length !== 1 ||
       new Set(value.assetLocators).size !== value.assetLocators.length ||
       !value.expectedVersions || typeof value.expectedVersions !== "object" || Array.isArray(value.expectedVersions)) {
@@ -69,7 +69,7 @@ export function parseConversationRole(value: unknown): ConversationRole {
   if (data.version === 1) throw new Error("旧角色会话需要从 Starry 页面重新准备");
   if (data.version !== 2 || typeof data.title !== "string"
     || !data.title.trim() || data.title.length > 256
-    || !Array.isArray(data.assetLocators) || data.assetLocators.length > (data.version === 2 ? 256 : 128)) {
+    || !Array.isArray(data.assetLocators) || data.assetLocators.length > MAX_ROLE_ASSETS) {
     throw new Error("角色参数无效");
   }
   const locators = data.assetLocators;

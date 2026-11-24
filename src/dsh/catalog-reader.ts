@@ -5,6 +5,7 @@ import { boundSkill, type BoundSkill } from "./skill-package.js";
 export type ReadingRequest = (path: string, signal: AbortSignal) => Promise<Record<string, unknown>>;
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
 const MAX_GRAPH_BYTES = 32 << 20;
+export const MAX_ROLE_ASSETS = 256;
 
 export interface SnapshotGraph {
   payload: SnapshotPayload;
@@ -170,7 +171,7 @@ export class CatalogReader {
     const library = accountLibrary(accountId);
     if (selected.some(locator => !locator.startsWith(library + "#")) ||
         selected.filter(locator => locator.includes("#character/")).length !== 1 ||
-        selected.length > 128 || new Set(selected).size !== selected.length) {
+        selected.length > MAX_ROLE_ASSETS || new Set(selected).size !== selected.length) {
       throw new Error("角色库与插件授权账号不一致");
     }
     selected.forEach(locatorTarget);
@@ -207,7 +208,7 @@ export class CatalogReader {
       ...selected.filter(locator => locator.includes("#worldbook/")),
     ])];
     const locators = [cardLocator, ...books];
-    if (locators.length > 256) throw new Error("Character dependency graph exceeds limit");
+    if (locators.length > MAX_ROLE_ASSETS) throw new Error("Character dependency graph exceeds limit");
     const versions = { [cardLocator]: cardVersion };
     const assets: SnapshotPayload["assets"] = [{ locator: cardLocator, content: { ...card.content, id: card.metadata.id } }];
     for (const locator of books) {

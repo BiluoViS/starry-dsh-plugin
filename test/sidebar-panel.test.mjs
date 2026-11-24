@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import { runInNewContext } from "node:vm";
+import { createHash, webcrypto } from "node:crypto";
 import test from "node:test";
 import { Context, symbols } from "@deepseek-ai/cordis";
 
@@ -17,15 +18,31 @@ function loadClient(savedUrl, stored = new Map(), desktop = null, runtime = {}) 
     typeof value === "function" ? value() : value,
     () => {},
   ],
+    useMemo: compute => compute(),
+    useSyncExternalStore: (_subscribe, snapshot) => snapshot(),
     useRef: value => { const ref = { current: value }; refs.push(ref); return ref; },
     useEffect: effect => { const cleanup = effect(); if (cleanup) cleanups.push(cleanup); },
   };
   runInNewContext(clientSource, {
     URL,
+    URLSearchParams,
+    TextEncoder,
+    CustomEvent: class {
+      constructor(type, options) { this.type = type; this.detail = options.detail; }
+    },
     Promise,
+    AbortController,
     console,
+    fetch: runtime.fetch,
+    document: runtime.document,
+    ResizeObserver: runtime.ResizeObserver,
+    Date: runtime.Date || Date,
     window: {
       dshDesktop: desktop,
+      crypto: runtime.crypto,
+      indexedDB: runtime.indexedDB,
+      location: runtime.location,
+      btoa,
       setTimeout: runtime.setTimeout || setTimeout,
       clearTimeout,
       sessionStorage: {
@@ -36,15 +53,21 @@ function loadClient(savedUrl, stored = new Map(), desktop = null, runtime = {}) 
       clearInterval: runtime.clearInterval || (() => {}),
       addEventListener: (name, listener) => listeners.set(name, listener),
       removeEventListener: name => listeners.delete(name),
+      dispatchEvent: event => listeners.get(event.type)?.(event),
       localStorage: {
         getItem: key => stored.get(key), setItem: (key, value) => stored.set(key, value),
         removeItem: key => stored.delete(key),
       },
       __ModuleLoader__: { load: entry => {
         api = entry.factory(name => {
-          if (name === "react") return runtime.react || react;
-          if (name === "react/jsx-runtime") return { jsx, jsxs: jsx };
-          if (name === "@deepseek-ai/dsh-client-ui-primitives") return {};
+          if (name === "react") return { ...react, ...runtime.react };
+          if (name === "react-dom") return { createPortal: (child, container) => ({ child, container }) };
+          if (name === "react/jsx-runtime") return { jsx, jsxs: jsx, Fragment: "Fragment" };
+          if (name === "@deepseek-ai/dsh-client-ui-primitives") return {
+            relativeTime: () => ({ unit: "now", n: 0 }),
+            IconTriangleRightFillRegular: "triangle", IconNewChatOutlineRegular: "new-chat",
+            IconPinFillRegular: "pin", StateDot: "state-dot",
+          };
           throw new Error(`Unexpected require: ${name}`);
         });
       } },
@@ -56,20 +79,63 @@ function loadClient(savedUrl, stored = new Map(), desktop = null, runtime = {}) 
 function registerClient(api) {
   const registrations = new Map();
   const pendingSettings = [];
+  const cleanups = [];
   const ctx = {
-    slots: {
-      inject: (_name, register) => register(),
-      register: (options, renderer) => {
-        const key = `${options.name}:${options.key || options.id}`;
-        registrations.set(key, { options, renderer });
-        return () => registrations.delete(key);
-      },
-    },
-    inject: (services, apply) => pendingSettings.push({ services, apply }),
+    slots: testSlots(registrations),
+    effect: effect => { const cleanup = effect(); if (cleanup) cleanups.push(cleanup); return cleanup; },
+    inject: (services, apply) => pendingSettings.push({ services, apply: values => apply({ ...ctx, ...values }) }),
     layout: { selectPanel: id => { ctx.selected = id; } },
   };
   assert.equal(api.apply(ctx), undefined, "Cordis apply must not return a disposer");
-  return { registrations, pendingSettings, ctx };
+  return { registrations, pendingSettings, ctx, cleanups };
+}
+
+function testSlots(registrations, native = {}) {
+  const ledger = new Map(), listeners = new Map();
+  const slots = {
+    inject: (_name, register) => register(),
+    subscribe: (name, listener) => {
+      const set = listeners.get(name) || new Set();
+      listeners.set(name, set); set.add(listener);
+      return () => set.delete(listener);
+    },
+    entries: name => ledger.get(name) || [],
+    entriesOfSlot: name => {
+      const entries = slots.entries(name);
+      return name === "sidebar.workspaces" ? entries.slice(0, 1) : entries;
+    },
+    register: (options, renderer) => {
+      const key = `${options.name}:${options.key || options.id}`;
+      const entry = { ...options, options, component: renderer };
+      const entries = [...slots.entries(options.name), entry]
+        .sort((a, b) => (a.options.priority || 0) - (b.options.priority || 0));
+      ledger.set(options.name, entries);
+      registrations.set(key, { options, renderer });
+      const notify = () => queueMicrotask(() => listeners.get(options.name)?.forEach(fn => fn()));
+      notify();
+      return () => {
+        ledger.set(options.name, slots.entries(options.name).filter(value => value !== entry));
+        if (registrations.get(key)?.renderer === renderer) registrations.delete(key);
+        notify();
+      };
+    },
+  };
+  slots.disposeNative = slots.register({ name: "sidebar.workspaces", children: {
+    "sidebar.workspaces.directoryFlow": { kind: "single", scope: "root" },
+    "sidebar.workspaces.session.row.action": { kind: "list", scope: "root" },
+  }, ...native }, native.component || (() => null));
+  return slots;
+}
+
+function renderSidebar(registrations, props = {}) {
+  const entry = registrations.get("sidebar.workspaces:undefined").renderer(props);
+  const role = entry.props.roleProps;
+  return entry.type({ ...entry.props,
+    useSessions: select => select(role.sessions.getSnapshot()),
+    useWorkspaces: select => select(role.workspaces.getSnapshot()),
+    useStore: select => select({ sessionOrderByAccount: {}, archivedFilter: "all" }),
+    actions: {}, t: key => key, ...props,
+  });
 }
 
 test("official sidebar entry and main panel register without settings or remote access", () => {
@@ -82,11 +148,22 @@ test("official sidebar entry and main panel register without settings or remote 
 });
 
 test("role entry creates an ordinary session, requires plugin acceptance, then navigates", async () => {
-  const api = loadClient("https://starry.example/");
-  const { registrations, pendingSettings } = registerClient(api);
   const calls = [];
   const role = { version: 2, title: "Ada", backendId: "https://api.starry.example", accountId: "1001",
     assetLocators: ["account:alice#character/ada"], expectedVersions: {} };
+  let workspaceAvailable = true;
+  const api = loadClient("https://starry.example/", new Map(), null, {
+    fetch: async (url, options) => {
+      assert.equal(url, "api/starry.role-workspace");
+      assert.equal(options.method, "POST");
+      assert.deepEqual(JSON.parse(options.body), role);
+      calls.push("workspace");
+      return workspaceAvailable
+        ? Response.json({ workspaceId: "role-workspace" })
+        : Response.json({ message: "无法准备角色工作区" }, { status: 500 });
+    },
+  });
+  const { registrations, pendingSettings } = registerClient(api);
   const page = registrations.get("main:starry").renderer();
   const frame = page.props.children.at(-1);
   const replies = [];
@@ -107,7 +184,7 @@ test("role entry creates an ordinary session, requires plugin acceptance, then n
         active: { id: "active", retainedBy: { mainView: 1 }, updatedAt: 1 },
         recent: { id: "recent", retainedBy: {}, updatedAt: 2 },
       } }), subscribe: () => () => {} },
-      create: async options => { assert.equal(options.workspaceId, "selected-workspace"); calls.push("create"); return "normal-session"; },
+      create: async options => { assert.equal(options.workspaceId, "role-workspace"); calls.push("create"); return "normal-session"; },
       using: async (id, options, callback) => {
         assert.equal(id, "normal-session");
         assert.equal(options.source, "controllerOperation");
@@ -137,30 +214,36 @@ test("role entry creates an ordinary session, requires plugin acceptance, then n
   } };
   receive(event);
   await new Promise(resolve => setImmediate(resolve));
-  assert.deepEqual(calls, ["create", "submit", "commit", "rename:Ada", "released", "acknowledged", "open:normal-session"]);
+  assert.deepEqual(calls, ["workspace", "create", "submit", "commit", "rename:Ada", "released", "acknowledged", "open:normal-session"]);
   assert.equal(replies.at(-1).ok, true);
   calls.length = 0;
   accepted = false;
   receive({ ...event, data: { ...event.data, requestId: "request-2" } });
   await new Promise(resolve => setImmediate(resolve));
-  assert.deepEqual(calls, ["create", "submit"]);
+  assert.deepEqual(calls, ["workspace", "create", "submit"]);
   assert.equal(replies.at(-1).ok, false);
   assert.equal(replies.at(-1).message, "角色库不可用");
   receive({ ...event, origin: "https://attacker.example" });
-  assert.deepEqual(calls, ["create", "submit"], "foreign page cannot launch a role session");
+  assert.deepEqual(calls, ["workspace", "create", "submit"], "foreign page cannot launch a role session");
+  calls.length = 0;
+  workspaceAvailable = false;
+  receive({ ...event, data: { ...event.data, requestId: "request-3" } });
+  await new Promise(resolve => setImmediate(resolve));
+  assert.deepEqual(calls, ["workspace"], "failed provisioning cannot use an existing project");
+  assert.equal(replies.at(-1).message, "无法准备角色工作区");
 });
 
 test("retries and a reloaded page reuse the same receiving session while preparation continues", async () => {
   const stored = new Map();
   const role = { version: 2, title: "Ada", backendId: "https://api.starry.example", accountId: "1001",
     assetLocators: ["account:alice#character/ada"], expectedVersions: {} };
-  let created = 0, submits = 0, commits = 0, renamed = 0, opened = 0, completeStatus;
+  let prepared = 0, created = 0, submits = 0, commits = 0, renamed = 0, opened = 0, completeStatus;
   const gate = new Promise(resolve => { completeStatus = resolve; });
   const operation = {
     workspaces: { list: { getSnapshot: () => ({ phase: "ready", items: [{ workspaceId: "only-workspace", sessionIds: [] }] }) } },
     sessions: {
       list: { getSnapshot: () => ({ phase: "ready", ids: ["receiving"], byId: {} }) },
-      create: async options => { assert.equal(options.workspaceId, "only-workspace"); created++; return "receiving"; },
+      create: async options => { assert.equal(options.workspaceId, "role-workspace"); created++; return "receiving"; },
       using: async (_id, _options, use) => use({ ready: Promise.resolve({
         session: { rename: async () => { renamed++; return { ok: true }; } },
       }) }),
@@ -181,6 +264,10 @@ test("retries and a reloaded page reuse the same receiving session while prepara
   function page() {
     const api = loadClient("https://starry.example/", stored, null, {
       setTimeout: callback => { callback(); return 1; },
+      fetch: async () => {
+        prepared++;
+        return Response.json({ workspaceId: "role-workspace" });
+      },
     });
     const registered = registerClient(api);
     registered.pendingSettings.find(entry => entry.services.includes("sessions")).apply(operation);
@@ -210,6 +297,7 @@ test("retries and a reloaded page reuse the same receiving session while prepara
   reloaded.send();
   await new Promise(resolve => setImmediate(resolve));
   assert.equal(created, 1, "sessionStorage restores the original receiver after browser module reload");
+  assert.equal(prepared, 1, "retrying the same request does not provision another workspace");
   assert.equal(commits, 1, "a committed session is not committed twice");
   assert.equal(renamed, 2);
   assert.equal(opened, 1);
@@ -217,23 +305,21 @@ test("retries and a reloaded page reuse the same receiving session while prepara
 });
 
 test("Cordis role launcher waits for the command namespace and releases it when unavailable", async () => {
-  const api = loadClient("https://starry.example/");
   const root = new Context();
   const registrations = new Map();
   const calls = [];
+  const api = loadClient("https://starry.example/", new Map(), null, {
+    fetch: async () => {
+      calls.push("workspace");
+      return Response.json({ workspaceId: "workspace" });
+    },
+  });
   const replies = [];
   const role = { version: 2, title: "Ada", backendId: "https://api.starry.example", accountId: "1001",
     assetLocators: ["account:alice#character/ada"], expectedVersions: {} };
   try {
     await root.plugin(ctx => {
-      ctx.provide("slots", {
-        inject: (_name, register) => register(),
-        register: (options, renderer) => {
-          const key = `${options.name}:${options.key || options.id}`;
-          registrations.set(key, { options, renderer });
-          return () => registrations.delete(key);
-        },
-      });
+      ctx.provide("slots", testSlots(registrations));
       ctx.provide("layout", { selectPanel() {} });
       ctx.provide("connection", {});
       ctx.provide("uiWorkspace", { openSession: id => calls.push(`open:${id}`) });
@@ -279,13 +365,14 @@ test("Cordis role launcher waits for the command namespace and releases it when 
     });
     await request("ready-namespace");
     assert.equal(replies.at(-1).ok, true);
-    assert.deepEqual(calls, ["create", "submit", "commit", "rename:Ada", "open:normal-session"]);
+    assert.deepEqual(calls, ["workspace", "create", "submit", "commit", "rename:Ada", "open:normal-session"]);
 
+    const callsBeforeDisposal = calls.length;
     await commands.dispose();
     await request("removed-namespace");
     assert.equal(replies.at(-1).ok, false);
     assert.equal(replies.at(-1).message, "DSH 会话服务尚未准备好");
-    assert.equal(calls.length, 5, "disposing the namespace also releases the launcher");
+    assert.equal(calls.length, callsBeforeDisposal, "disposing the namespace also releases the launcher");
     assert.equal(registrations.has("main:starry"), true, "Starry page remains available");
   } finally {
     await root.fiber.dispose();

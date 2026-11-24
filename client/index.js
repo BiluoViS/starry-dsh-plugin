@@ -65,6 +65,7 @@ window.__ModuleLoader__.load({
     var WEB_URL_KEY = "@starry/dsh-plugin/web-url:v2";
     var LEGACY_WEB_URL_KEY = "@starry/dsh-plugin/web-url";
     var DEFAULT_WEB_URL = "https://dustarry.com/";
+    var MAX_ROLE_ASSETS = 256;
     var LEGACY_DEFAULT_WEB_URL = "http://127.0.0.1:6193/";
     var PROFILE_CACHE_KEY = "@starry/dsh-plugin/profile";
     var profileSnapshot = null;
@@ -1324,11 +1325,11 @@ window.__ModuleLoader__.load({
           }
           return JSON.parse(response.text);
         }
-        startRoleConversation = async function (intent, progress) {
+        startRoleConversation = async function (intent, progress, workspaceId) {
           var role = intent.role, requestId = intent.requestId;
           if (!role || role.version !== 2 || typeof role.title !== "string"
             || !role.title.trim() || role.title.length > 256 || !Array.isArray(role.assetLocators)
-            || role.assetLocators.length === 0 || role.assetLocators.length > 128) {
+            || role.assetLocators.length === 0 || role.assetLocators.length > MAX_ROLE_ASSETS) {
             throw new Error("角色参数无效");
           }
           var fingerprint = JSON.stringify(role);
@@ -1336,23 +1337,20 @@ window.__ModuleLoader__.load({
           if (saved && saved.fingerprint !== fingerprint) throw new Error("同一准备请求不能切换角色");
           var sessionId = saved && saved.sessionId;
           if (!sessionId) {
-            var workspaces = operationCtx.workspaces.list.getSnapshot();
-            var sessions = operationCtx.sessions.list.getSnapshot();
-            if (workspaces.phase !== "ready" || sessions.phase !== "ready") {
-              throw new Error("DSH 工作区尚未准备好，请稍后重试");
+            if (!workspaceId) {
+              var answer = await fetch("api/starry.role-workspace", {
+                method: "POST", headers: { "content-type": "application/json" },
+                body: fingerprint,
+              });
+              var workspace = await answer.json().catch(function () { return null; });
+              if (!alive) throw new Error("DSH 会话服务已断开，请重试");
+              if (!answer.ok || !workspace || typeof workspace.workspaceId !== "string" || !workspace.workspaceId) {
+                throw new Error(workspace && workspace.message || "DSH 角色工作区服务不可用，请重试");
+              }
+              workspaceId = workspace.workspaceId;
             }
-            var current = sessions.ids.map(function (id) { return sessions.byId[id]; })
-              .find(function (session) { return session && session.retainedBy && session.retainedBy.mainView > 0; });
-            var workspace = current && workspaces.items.find(function (item) { return item.sessionIds.includes(current.id); });
-            if (!workspace) {
-              var recent = sessions.ids.map(function (id) { return sessions.byId[id]; })
-                .filter(function (session) { return session && workspaces.items.some(function (item) { return item.sessionIds.includes(session.id); }); })
-                .sort(function (a, b) { return b.updatedAt - a.updatedAt; })[0];
-              workspace = recent && workspaces.items.find(function (item) { return item.sessionIds.includes(recent.id); });
-            }
-            if (!workspace && workspaces.items.length === 1) workspace = workspaces.items[0];
-            if (!workspace) throw new Error("请先在 DSH 中选择工作区，再开始角色对话");
-            sessionId = await operationCtx.sessions.create({ workspaceId: workspace.workspaceId });
+            if (!alive) throw new Error("DSH 会话服务已断开，请重试");
+            sessionId = await operationCtx.sessions.create({ workspaceId: workspaceId });
             rememberConversation(requestId, { sessionId: sessionId, fingerprint: fingerprint,
               createdAt: Date.now(), backendId: role.backendId, accountId: role.accountId });
           }
