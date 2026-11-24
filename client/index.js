@@ -66,7 +66,6 @@ window.__ModuleLoader__.load({
     var WEB_URL_KEY = "@starry/dsh-plugin/web-url:v2";
     var LEGACY_WEB_URL_KEY = "@starry/dsh-plugin/web-url";
     var DEFAULT_WEB_URL = "https://dustarry.com/";
-    var MAX_ROLE_ASSETS = 256;
     var LEGACY_DEFAULT_WEB_URL = "http://127.0.0.1:6193/";
     var PROFILE_CACHE_KEY = "@starry/dsh-plugin/profile";
     var ROLE_PANEL = "starry-character";
@@ -93,6 +92,62 @@ window.__ModuleLoader__.load({
     var CONSENT_KEY = "@starry/dsh-plugin/pending-roles";
     var consentSnapshot = null;
     var consentListeners = new Set();
+    var DEVICE_ORIGIN = "https://dustarry.com";
+    var DEVICE_API = "https://api.dustarry.com";
+    var deviceWork = null;
+    var deviceRecord = null;
+    var deviceRestoreAttempted = false;
+    var deviceRestoreRetryAt = 0;
+    var MAX_ROLE_ASSETS = 256;
+
+    function deviceAvailable(origin) {
+      return origin === DEVICE_ORIGIN && window.location && window.location.protocol === "dsh-app:"
+        && window.location.hostname === "app" && Boolean(window.indexedDB && window.crypto && window.crypto.subtle);
+    }
+
+    function deviceBytes(value) {
+      return window.btoa(String.fromCharCode.apply(null, new Uint8Array(value)))
+        .replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "");
+    }
+
+    function deviceStore(mode, operation) {
+      return new Promise(function (resolve, reject) {
+        var opening = window.indexedDB.open("starry-dsh-device-v1", 1);
+        opening.onupgradeneeded = function () { opening.result.createObjectStore("login"); };
+        opening.onerror = function () { reject(opening.error); };
+        opening.onsuccess = function () {
+          var database = opening.result;
+          var transaction = database.transaction("login", mode);
+          var request = operation(transaction.objectStore("login"));
+          transaction.oncomplete = function () { database.close(); resolve(request.result); };
+          transaction.onabort = function () { database.close(); reject(transaction.error); };
+        };
+      });
+    }
+
+    function readDevice() {
+      if (!deviceRecord) deviceRecord = deviceStore("readonly", function (store) { return store.get(DEVICE_ORIGIN); })
+        .catch(function (error) { deviceRecord = null; throw error; });
+      return deviceRecord;
+    }
+
+    function writeDevice(value) {
+      var written = deviceStore("readwrite", function (store) {
+        return value ? store.put(value, DEVICE_ORIGIN) : store.delete(DEVICE_ORIGIN);
+      });
+      return written.then(function () { deviceRecord = Promise.resolve(value); });
+    }
+
+    function clearDeviceFor(account) {
+      deviceRestoreAttempted = true;
+      var pending = deviceWork || Promise.resolve();
+      var next = pending.catch(function () { return null; }).then(async function () {
+        var current = await readDevice();
+        if (current && current.accountId === account) await writeDevice(null);
+      }).finally(function () { if (deviceWork === next) deviceWork = null; });
+      deviceWork = next;
+      return next;
+    }
 
     function publishConsent(value) {
       consentSnapshot = value;
@@ -295,10 +350,12 @@ window.__ModuleLoader__.load({
         var disposed = false, acquired = null, unsubscribe = null, timer = null;
         var polling = false, requestedAvatar = null;
         var origin = new URL(props.url).origin;
+        var loginEnabled = props.deviceControl && deviceAvailable(origin);
+        var websiteAccount = "", websiteDevice = null, restoreAttempt = null;
         function report(error) {
           if (!disposed) props.onError("Starry 网页加载失败：" + error.message);
         }
-        function request(message, responseType) {
+        function request(message, responseType, timeoutMs) {
           var guest = guestRef.current;
           if (!guest || new URL(guest.getURL()).origin !== origin) return Promise.resolve(null);
           // This script reads only our display protocol, never DOM account
@@ -322,15 +379,100 @@ window.__ModuleLoader__.load({
             + "&&box.avatar.avatarKey===" + JSON.stringify(message.avatarKey || "")
             + "){var saved=box.avatar;box.avatar=null;return saved;}"
             + "return new Promise(function(resolve){"
-            + "var timeout=setTimeout(function(){window.removeEventListener('message',receive);resolve(null)},1500);"
+            + "var timeout=setTimeout(function(){window.removeEventListener('message',receive);resolve(null)},"
+            + (timeoutMs || 1500) + ");"
             + "function receive(event){if(event.source!==window||event.origin!==location.origin"
             + "||!event.data||event.data.version!==1||event.data.type!=="
-            + JSON.stringify(responseType) + ")return;"
+            + JSON.stringify(responseType) + "||(" + JSON.stringify(message.requestId || "") + "&&event.data.requestId!=="
+            + JSON.stringify(message.requestId || "") + "))return;"
             + "clearTimeout(timeout);window.removeEventListener('message',receive);resolve(event.data)}"
             + "window.addEventListener('message',receive);window.postMessage("
             + JSON.stringify(message) + ",location.origin)})})()";
           return guest.executeJavaScript(script);
         }
+        function deviceRequest(action, payload, timeout) {
+          var id = window.crypto.randomUUID();
+          return request(Object.assign({ type: "starry.device." + action, version: 1, requestId: id }, payload),
+            "starry.device." + action + ".result", timeout);
+        }
+        function reportDevice() {
+          if (disposed || !loginEnabled) return;
+          props.onDeviceState(websiteAccount ? (websiteDevice ? "remembered" : "available") : "");
+        }
+        async function inspectDevice() {
+          if (!loginEnabled || deviceWork) return;
+          var current = await readDevice();
+          if (disposed || !active.current || deviceWork) return;
+          if (current && (current.expiresAt <= Date.now() ||
+              (websiteAccount && current.accountId !== websiteAccount))) {
+            await clearDeviceFor(current.accountId);
+            current = null;
+          }
+          websiteDevice = current;
+          reportDevice();
+          var guest = guestRef.current, documentId = guestDocument.current;
+          if (!current || websiteAccount || deviceRestoreAttempted || deviceWork
+            || Date.now() < deviceRestoreRetryAt
+            || (restoreAttempt && restoreAttempt.guest === guest && restoreAttempt.documentId === documentId)) return;
+          deviceRestoreRetryAt = Date.now() + 5000;
+          deviceWork = (async function () {
+            var probe = await deviceRequest("probe");
+            if (!probe || disposed || !active.current || guestRef.current !== guest
+              || guestDocument.current !== documentId || deviceRestoreAttempted || probe.status === "pending") return;
+            if (probe.status === "signed-in") {
+              deviceRestoreAttempted = true;
+              if (probe.accountId !== current.accountId) await writeDevice(null);
+              return;
+            }
+            if (probe.status !== "anonymous" || !/^[A-Za-z0-9_-]{43}$/.test(probe.challenge)) return;
+            var signedAt = Date.now();
+            var text = ["starry.dsh.restore.v1", origin, DEVICE_API, current.keyId, probe.challenge, signedAt].join("\n");
+            var signature = await window.crypto.subtle.sign({ name: "ECDSA", hash: "SHA-256" },
+              current.privateKey, new TextEncoder().encode(text));
+            if (disposed || !active.current || guestRef.current !== guest
+              || guestDocument.current !== documentId || deviceRestoreAttempted) return;
+            // The guest consumes its verifier once, including unavailable replies.
+            // Retry requires a new guest document; focus/poll must not reissue sessions.
+            restoreAttempt = { guest: guest, documentId: documentId };
+            var result = await deviceRequest("restore", {
+              keyId: current.keyId, probeId: probe.requestId, signedAt: signedAt, signature: deviceBytes(signature),
+            }, 10500);
+            if (result && (result.status === "restored" || result.status === "revoked")) {
+              deviceRestoreAttempted = true;
+              if (result.status === "revoked") await writeDevice(null);
+            }
+          })();
+          var work = deviceWork;
+          try { await work; }
+          finally { if (deviceWork === work) deviceWork = null; }
+        }
+        if (loginEnabled) props.deviceControl.current = function () {
+          if (deviceWork || !websiteAccount || websiteDevice || !active.current) return;
+          var account = websiteAccount;
+          props.onDeviceState("working");
+          var work = (async function () {
+            var pair = await window.crypto.subtle.generateKey({ name: "ECDSA", namedCurve: "P-256" }, false, ["sign", "verify"]);
+            var rawKey = await window.crypto.subtle.exportKey("raw", pair.publicKey);
+            var keyId = deviceBytes(await window.crypto.subtle.digest("SHA-256", rawKey));
+            if (disposed || account !== websiteAccount || !active.current) return;
+            var result = await deviceRequest("enroll", { publicKey: deviceBytes(rawKey) }, 10500);
+            if (!result || !result.ok || result.accountId !== account || result.keyId !== keyId ||
+                !Number.isSafeInteger(result.expiresAt) || result.expiresAt <= Date.now()) {
+              throw new Error("未能记住此设备，请确认已登录后重试。");
+            }
+            websiteDevice = { keyId: keyId, privateKey: pair.privateKey, accountId: account, expiresAt: result.expiresAt };
+            await writeDevice(websiteDevice);
+            deviceRestoreAttempted = true;
+          })();
+          deviceWork = work;
+          void work.catch(function (error) {
+            websiteDevice = null;
+            if (!disposed) props.onError(error.message);
+          }).finally(function () {
+            if (deviceWork === work) deviceWork = null;
+            reportDevice();
+          });
+        };
         async function poll() {
           if (disposed || polling || !active.current) return;
           polling = true;
@@ -340,11 +482,22 @@ window.__ModuleLoader__.load({
               var roleScript = "(function(){if(location.origin!==" + JSON.stringify(origin) + ")return null;"
                 + "if(!window.__starryConversationMailbox){var box=window.__starryConversationMailbox={pending:[]};"
                 + "window.addEventListener('message',function(e){if(e.source!==window||e.origin!==location.origin"
-                + "||!e.data||e.data.version!==1||!['starry.conversation.start','starry.conversation.disconnect'].includes(e.data.type))return;"
+                + "||!e.data||e.data.version!==1||!['starry.conversation.start','starry.conversation.disconnect','starry.device.clear'].includes(e.data.type))return;"
                 + "if(JSON.stringify(e.data).length<=150000&&box.pending.length<8)box.pending.push(e.data);});}"
                 + "return window.__starryConversationMailbox.pending.splice(0,8);})()";
               var intent = await guest.executeJavaScript(roleScript);
               if (Array.isArray(intent) && !disposed) intent.forEach(function (value) {
+                if (value.type === "starry.device.clear") {
+                  if (loginEnabled && /^[0-9]+$/.test(value.accountId)) {
+                    void clearDeviceFor(value.accountId).then(function () {
+                      if (disposed || new URL(guest.getURL()).origin !== origin) return;
+                      return guest.executeJavaScript("if(location.origin===" + JSON.stringify(origin)
+                        + ")window.postMessage(" + JSON.stringify({ type: "starry.device.cleared", version: 1,
+                          accountId: value.accountId }) + ",location.origin)");
+                    }).catch(report);
+                  }
+                  return;
+                }
                 void handleConversationRequest(value, function (reply) {
                 if (!disposed && new URL(guest.getURL()).origin === origin) {
                   return guest.executeJavaScript("if(location.origin===" + JSON.stringify(origin)
@@ -358,6 +511,10 @@ window.__ModuleLoader__.load({
             var value = await request({ type: "starry.profile.connect", version: 1 }, "starry.profile");
             if (disposed || !value || typeof value.accountId !== "string"
               || typeof value.avatarKey !== "string" || typeof value.username !== "string") return;
+            websiteAccount = value.accountId;
+            if (loginEnabled) void inspectDevice().catch(function (error) {
+              if (!disposed) console.warn("Starry device login unavailable:", error.name);
+            });
             if (!value.accountId) {
               publishProfile(null);
               window.localStorage.removeItem(PROFILE_CACHE_KEY);
@@ -406,6 +563,7 @@ window.__ModuleLoader__.load({
         }).catch(report);
         return function () {
           disposed = true;
+          if (loginEnabled) props.deviceControl.current = null;
           if (timer !== null) window.clearInterval(timer);
           if (unsubscribe) unsubscribe();
           if (acquired) desktop.release(acquired.lease).catch(function (error) {
@@ -425,6 +583,7 @@ window.__ModuleLoader__.load({
         guestRef.current = guest;
         if (!guest || !lease) return;
         function ready() {
+          guestDocument.current++;
           if (guest.getURL() === "about:blank#" + lease.lease) {
             guest.loadURL(props.url).catch(function (error) {
               props.onError("Starry 网页加载失败：" + error.message);
@@ -634,6 +793,14 @@ window.__ModuleLoader__.load({
             children: [
               reactJsxRuntime.jsx("strong", { children: props.label || "Starry" }),
               props.toolbarAction,
+              deviceState[0] ? reactJsxRuntime.jsx("button", {
+                type: "button",
+                disabled: deviceState[0] !== "available",
+                title: "独立授权此 DSH 安装恢复 Starry 网页登录；退出账号或撤销会话会停止恢复。",
+                onClick: function () { if (deviceControl.current) deviceControl.current(); },
+                children: deviceState[0] === "remembered" ? "已记住此设备"
+                  : deviceState[0] === "working" ? "正在授权…" : "记住此设备（14 天）",
+              }) : null,
               reactJsxRuntime.jsx("button", {
                 type: "button", onClick: function () { setRevision(revision + 1); },
                 children: "刷新",
@@ -2237,6 +2404,7 @@ window.__ModuleLoader__.load({
             if (response.status === "error") throw new Error(response.message || "角色准备失败");
             if (response.status !== "ready" && response.status !== "committed") throw new Error("角色准备状态无效");
             if (response.status === "ready") await command(sessionId, { requestId: requestId, action: "commit" });
+            window.dispatchEvent(new CustomEvent(SKILLS_CHANGED, { detail: String(sessionId) }));
             var renamed = await binding.session.rename(role.title);
             if (!renamed.ok) throw new Error("角色已接入，但会话命名失败");
           });

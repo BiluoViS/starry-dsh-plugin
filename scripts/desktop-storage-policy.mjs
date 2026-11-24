@@ -51,7 +51,7 @@ export function readDesktopMain(archive) {
 }
 
 /** Exercise the actual installed manager with its ownership checks intact. */
-export async function verifyDesktopStorage(source) {
+export async function verifyDesktopStorage(source, { persistent = true } = {}) {
   const start = source.indexOf("var DesktopBrowserGuests = class");
   const end = source.indexOf("//#endregion", start);
   if (start < 0 || end < 0) throw new Error("Guest manager boundary not found");
@@ -79,20 +79,25 @@ export async function verifyDesktopStorage(source) {
   const owner = new EventEmitter();
   const first = new Manager(() => "http://127.0.0.1:63255");
   const second = new Manager(() => "http://127.0.0.1:63255");
-  const identity = "@starry/dsh-plugin:http://127.0.0.1:6193";
+  const identity = "@starry/dsh-plugin:https://dustarry.com";
   const lease = first.acquire(owner, identity);
   const consentLease = first.acquire(owner, identity);
   assert.equal(lease.partition, consentLease.partition);
   assert.notEqual(lease.lease, consentLease.lease);
   const restartedLease = second.acquire(owner, identity);
-  assert.match(lease.partition, /^persist:starry-site-[a-f0-9]{64}$/);
-  assert.equal(lease.partition, restartedLease.partition);
+  if (persistent) {
+    assert.match(lease.partition, /^persist:starry-site-[a-f0-9]{64}$/);
+    assert.equal(lease.partition, restartedLease.partition);
+    assert.throws(() => first.acquire(owner, identity + "/foreign-path"));
+  } else {
+    assert.match(lease.partition, /^dsh-sidebar-browser-/);
+    assert.notEqual(lease.partition, restartedLease.partition);
+  }
   assert.notEqual(lease.lease, restartedLease.lease);
   assert.notEqual(lease.partition,
-    second.acquire(owner, "@starry/dsh-plugin:https://other.example").partition);
+    second.acquire(owner, "@starry/dsh-plugin:http://127.0.0.1:6193").partition);
   assert.notEqual(first.acquire(owner, "ordinary-workspace").partition,
     second.acquire(owner, "ordinary-workspace").partition);
-  assert.throws(() => first.acquire(owner, identity + "/foreign-path"));
   first.bind({ webContents: owner }, () => () => {});
   let prevented = false;
   owner.emit("will-attach-webview", { preventDefault() { prevented = true; } }, {}, {

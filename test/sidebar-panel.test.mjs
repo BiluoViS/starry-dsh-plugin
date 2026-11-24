@@ -1077,6 +1077,264 @@ test("desktop uses the supported native guest, while web keeps its iframe", () =
   }
 });
 
+test("desktop restart recovers via a non-exportable device key, then clears it on logout", async () => {
+  const origin = "https://dustarry.com";
+  let stored, activeAccount = "1000", enrolledKey, signed = 0, cleared = false, intent = [];
+  const verifier = webcrypto.getRandomValues(new Uint8Array(32));
+  const challenge = createHash("sha256").update(Buffer.from(verifier).toString("base64url")).digest("base64url");
+  const indexedDB = {
+    open() {
+      const opening = { result: { close() {}, transaction() {
+        const transaction = { objectStore: () => ({
+          get: () => ({ result: stored }),
+          put(value) { stored = value; return {}; },
+          delete() { stored = undefined; return {}; },
+        }) };
+        queueMicrotask(() => transaction.oncomplete());
+        return transaction;
+      } } };
+      queueMicrotask(() => opening.onsuccess());
+      return opening;
+    },
+  };
+  const mount = async (host = { protocol: "dsh-app:", hostname: "app" }) => {
+    const state = [], refs = [], effects = [];
+    let cursor = 0, refCursor = 0, timer, renderingGuest = false;
+    const react = {
+      useState(value) { if (!renderingGuest) return [typeof value === "function" ? value() : value, () => {}];
+        const at = cursor++; if (!(at in state)) state[at] = typeof value === "function" ? value() : value;
+        return [state[at], next => { state[at] = next; }]; },
+      useRef(value) { return renderingGuest ? refs[refCursor++] ||= { current: value } : { current: value }; },
+      useEffect(effect) { if (renderingGuest) effects.push(effect); },
+    };
+    const browser = {
+      acquire: async () => ({ lease: "fixture-lease", partition: "temporary-guest" }),
+      release: async () => {},
+      onOpenRequested: () => () => {},
+    };
+    const api = loadClient(origin, new Map(), { protocolVersion: 1, browser }, {
+      react, crypto: webcrypto, indexedDB, location: host, setInterval: callback => { timer = callback; return 1; },
+    });
+    const page = registerClient(api).registrations.get("main:starry").renderer();
+    const native = page.props.children.at(-1);
+    renderingGuest = true;
+    function render() { cursor = 0; refCursor = 0; effects.length = 0; return native.type(native.props); }
+    render();
+    const dispose = effects[0]();
+    await new Promise(setImmediate);
+    const guest = {
+      getURL: () => origin + "/",
+      addEventListener() {},
+      removeEventListener() {},
+      async executeJavaScript(script) {
+        if (script.includes("__starryConversationMailbox")) return intent.splice(0);
+        if (script.includes('"type":"starry.device.cleared"')) { cleared = true; return null; }
+        const matches = [...script.matchAll(/window\.postMessage\((\{.*?\}),location\.origin\)/g)];
+        const message = JSON.parse(matches.at(-1)[1]);
+        assert.equal(Object.hasOwn(message, "verifier"), false, "Web verifier never crosses to the renderer");
+        if (message.type === "starry.device.enroll") {
+          const raw = Buffer.from(message.publicKey, "base64url");
+          enrolledKey = await webcrypto.subtle.importKey("raw", raw, { name: "ECDSA", namedCurve: "P-256" }, false, ["verify"]);
+          return { ok: true, keyId: createHash("sha256").update(raw).digest("base64url"),
+            accountId: activeAccount, expiresAt: Date.now() + 600000 };
+        }
+        if (message.type === "starry.device.probe") return { status: "anonymous", requestId: message.requestId, challenge };
+        if (message.type === "starry.device.restore") {
+          signed++;
+          const payload = ["starry.dsh.restore.v1", origin, "https://api.dustarry.com", stored.keyId, challenge, message.signedAt];
+          assert.equal(await webcrypto.subtle.verify({ name: "ECDSA", hash: "SHA-256" },
+            enrolledKey, Buffer.from(message.signature, "base64url"), Buffer.from(payload.join("\n"))), true);
+          activeAccount = stored.accountId;
+          return { status: "restored" };
+        }
+        return { accountId: activeAccount, avatarKey: "", username: activeAccount ? "Alice" : "" };
+      },
+    };
+    render().props.ref(guest);
+    const tick = async () => { timer(); await new Promise(setImmediate); };
+    return { native, tick, dispose };
+  };
+  let app = await mount();
+  await app.tick();
+  assert.equal(stored, undefined, "just opening the authenticated page never enrolls the device");
+  app.native.props.deviceControl.current();
+  for (let attempt = 0; !stored && attempt < 20; attempt++) {
+    await new Promise(resolve => setTimeout(resolve, 5));
+  }
+  assert.equal(stored.privateKey.extractable, false);
+  app.dispose();
+  activeAccount = "";
+  app = await mount({ protocol: "https:", hostname: "app" });
+  await app.tick();
+  assert.equal(signed, 0, "regular browser renderer cannot invoke device login");
+  app.dispose();
+  app = await mount();
+  await app.tick();
+  for (let attempt = 0; !activeAccount && attempt < 20; attempt++) {
+    await new Promise(resolve => setTimeout(resolve, 5));
+  }
+  assert.equal(activeAccount, "1000");
+  await app.tick();
+  assert.equal(signed, 1, "focus and poll do not keep issuing new sessions");
+  intent = [{ type: "starry.device.clear", version: 1, accountId: "1000" }];
+  await app.tick();
+  assert.equal(stored, undefined);
+  assert.equal(cleared, true, "device removal is acknowledged to the guest");
+  app.dispose();
+});
+
+async function deviceRetryFixture(t, initialReply) {
+  const origin = "https://dustarry.com";
+  const pair = await webcrypto.subtle.generateKey({ name: "ECDSA", namedCurve: "P-256" }, false, ["sign", "verify"]);
+  let clock = Date.now(), rendering = null, reply = initialReply, restores = 0, probes = 0, intent = [];
+  let stored = { privateKey: pair.privateKey, keyId: "device-key", accountId: "1000", expiresAt: clock + 600000 };
+  const indexedDB = { open() {
+    const opening = { result: { close() {}, transaction() {
+      const transaction = { objectStore: () => ({
+        get: () => ({ result: stored }),
+        put(value) { stored = value; return {}; },
+        delete() { stored = undefined; return {}; },
+      }) };
+      queueMicrotask(() => transaction.oncomplete());
+      return transaction;
+    } } };
+    queueMicrotask(() => opening.onsuccess());
+    return opening;
+  } };
+  const api = loadClient(origin, new Map(), {
+    protocolVersion: 1, browser: {
+      acquire: async () => ({ lease: webcrypto.randomUUID(), partition: "temporary" }),
+      release: async () => {}, onOpenRequested: () => () => {},
+    },
+  }, {
+    crypto: webcrypto, indexedDB, location: { protocol: "dsh-app:", hostname: "app" },
+    Date: class extends Date { static now() { return clock; } },
+    setInterval(callback) { rendering.timer = callback; return 1; },
+    react: {
+      useState(value) {
+        if (!rendering) return [typeof value === "function" ? value() : value, () => {}];
+        const at = rendering.stateCursor++;
+        if (!(at in rendering.states)) rendering.states[at] = typeof value === "function" ? value() : value;
+        const owner = rendering;
+        return [owner.states[at], next => { owner.states[at] = next; }];
+      },
+      useRef(value) { return rendering ? rendering.refs[rendering.refCursor++] ||= { current: value } : { current: value }; },
+      useEffect(effect) { if (rendering) rendering.effects.push(effect); },
+    },
+  });
+  const native = registerClient(api).registrations.get("main:starry").renderer().props.children.at(-1);
+  async function mount() {
+    const owner = { states: [], refs: [], effects: [], stateCursor: 0, refCursor: 0, timer: null };
+    function render() {
+      rendering = owner; owner.stateCursor = owner.refCursor = 0; owner.effects.length = 0;
+      return native.type(native.props);
+    }
+    render();
+    const dispose = owner.effects[0]();
+    t.after(dispose);
+    await new Promise(setImmediate);
+    const events = new Map();
+    let handled = false;
+    const guest = {
+      getURL: () => origin + "/",
+      addEventListener: (type, callback) => events.set(type, callback),
+      removeEventListener: type => events.delete(type),
+      async executeJavaScript(script) {
+        if (script.includes("__starryConversationMailbox")) return intent.splice(0);
+        if (script.includes('"type":"starry.device.cleared"')) return null;
+        const messages = [...script.matchAll(/window\.postMessage\((\{.*?\}),location\.origin\)/g)];
+        const message = JSON.parse(messages.at(-1)[1]);
+        if (message.type === "starry.device.probe") {
+          probes++;
+          return handled ? { status: "settled" }
+            : { status: "anonymous", requestId: message.requestId, challenge: "a".repeat(43) };
+        }
+        if (message.type === "starry.device.restore") {
+          handled = true; restores++;
+          return typeof reply === "function" ? reply() : reply;
+        }
+        return { accountId: "", avatarKey: "", username: "" };
+      },
+    };
+    render().props.ref(guest);
+    async function tick() {
+      owner.timer();
+      for (let i = 0; i < 20; i++) await new Promise(resolve => setTimeout(resolve, 2));
+    }
+    return { tick, dispose, navigate() { handled = false; events.get("dom-ready")(); } };
+  }
+  return { mount, advance() { clock += 5001; }, setReply(value) { reply = value; },
+    clear() { intent.push({ type: "starry.device.clear", version: 1, accountId: "1000" }); },
+    get restores() { return restores; }, get probes() { return probes; }, get stored() { return stored; } };
+}
+
+for (const [name, initialReply] of [
+  ["unavailable", { status: "unavailable" }], ["timeout", null],
+  ["guest rejection", () => { throw new Error("guest gone"); }],
+]) {
+  test(`device restore retries after ${name} in a fresh guest without reloading the plugin`, async t => {
+    const fixture = await deviceRetryFixture(t, initialReply);
+    let app = await fixture.mount();
+    await app.tick();
+    assert.equal(fixture.restores, 1);
+    fixture.advance();
+    await app.tick();
+    assert.equal(fixture.restores, 1, "the consumed verifier is never retried in the same document");
+    app.dispose();
+    app = await fixture.mount();
+    fixture.setReply({ status: "restored" });
+    await app.tick();
+    assert.equal(fixture.restores, 2, "the same loaded plugin can retry using a fresh guest");
+    app.dispose();
+    fixture.advance();
+    app = await fixture.mount();
+    await app.tick();
+    assert.equal(fixture.restores, 2, "successful restore stays terminal even if the profile reply is delayed");
+    assert.ok(fixture.stored, "transient errors and success retain the device key");
+  });
+}
+
+test("device retry is limited across guests and permits a new document after navigation", async t => {
+  const fixture = await deviceRetryFixture(t, { status: "unavailable" });
+  let app = await fixture.mount();
+  await app.tick();
+  app.dispose();
+  app = await fixture.mount();
+  await app.tick();
+  assert.equal(fixture.restores, 1, "fresh guests obey the retry interval");
+  fixture.advance();
+  await app.tick();
+  assert.equal(fixture.restores, 2);
+  fixture.setReply({ status: "revoked" });
+  app.navigate();
+  fixture.advance();
+  await app.tick();
+  assert.equal(fixture.restores, 3);
+  assert.equal(fixture.stored, undefined, "revocation clears the device key");
+  fixture.advance();
+  app.dispose();
+  app = await fixture.mount();
+  await app.tick();
+  assert.equal(fixture.restores, 3, "revocation cannot be undone by a fresh guest");
+});
+
+test("logout during an outstanding restore prevents a new guest from retrying it", async t => {
+  let finish;
+  const fixture = await deviceRetryFixture(t, () => new Promise(resolve => { finish = resolve; }));
+  let app = await fixture.mount();
+  await app.tick();
+  assert.equal(fixture.restores, 1);
+  fixture.clear();
+  await app.tick();
+  app.dispose();
+  fixture.advance();
+  app = await fixture.mount();
+  finish({ status: "unavailable" });
+  await app.tick();
+  assert.equal(fixture.stored, undefined);
+  assert.equal(fixture.restores, 1, "late failure must not reset the explicit logout state");
+});
+
 test("native guest bootstraps its lease, preserves its page during OAuth, caches avatars and releases on unmount", async () => {
   const states = [], refs = [], effects = [];
   const lease = { lease: "approved-lease", partition: "approved-partition" };

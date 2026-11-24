@@ -42,5 +42,7 @@ test("review patch contains no credential transfer or lease-policy changes", () 
 test("installed desktop allows separate page and consent leases in the same approved partition", {
   skip: !existsSync("/Applications/DeepSeek Harness.app/Contents/Resources/app.asar"),
 }, async () => {
-  await verifyDesktopStorage(readDesktopMain("/Applications/DeepSeek Harness.app/Contents/Resources/app.asar"));
+  const installed = readDesktopMain("/Applications/DeepSeek Harness.app/Contents/Resources/app.asar");
+  await verifyDesktopStorage(installed, { persistent: false });
+  await verifyDesktopStorage(patchDesktopBrowserStorage(installed));
 });
