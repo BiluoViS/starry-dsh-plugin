@@ -51,14 +51,16 @@ import type {
 } from "../client/index.js";
 import type { BindableSession } from "./inject.js";
 import { conversationRole, roleAppearanceProjection, roleProjection } from "./role.js";
-import { ROLE_SELECTION_ROUTE, serveRoleSelection } from "./role-selection.js";
 import { ROLE_BACKGROUND_ROUTE, serveRoleBackground } from "./role-background.js";
+import { ROLE_SELECTION_ROUTE, serveRoleSelection } from "./role-selection.js";
 import { RoleCommands } from "./role-commands.js";
 import { prepareRoleWorkspace, ROLE_WORKSPACE_ROUTE, type RoleWorkspaceRegistry } from "./role-workspace.js";
 import type { Credentials } from "./oauth.js";
 import type { FrozenRoleStep } from "./local-runtime.js";
 import { NativeSkills } from "./native-skills.js";
 import { registerCliTool } from "./cli-tool.js";
+import { SKILL_CATALOG_ROUTE, serveSkillCatalog, listHostSessionSkills,
+  type HostSkillSummary, type HostSkillServices, type HostSkillPresets } from "./skill-catalog.js";
 import {
   entryToUserMessage,
   flattenText,
@@ -648,14 +650,27 @@ export function apply(ctx: Context, config: Config) {
   let roleCommands: RoleCommands | undefined;
   let nativeSkills: NativeSkills | undefined;
   let cliBinary: string | undefined;
-  void ctx.inject(["connection", "sessions"], selectionCtx => {
-    const { connection, sessions } = selectionCtx as unknown as {
+  let findAgent: ((id: string) => object | undefined) | undefined;
+  let hostSkills: ((id: string, signal: AbortSignal) => Promise<HostSkillSummary[]>) | undefined;
+  void ctx.inject(["agents"], agentsCtx => {
+    const agents = (agentsCtx as unknown as { agents: { get(id: string): object | undefined } }).agents;
+    findAgent = id => agents.get(id);
+    agentsCtx.effect(() => () => { findAgent = undefined; });
+  });
+  void ctx.inject(["skills", "agents", "sessionQuery", "workingDirectory"], catalogCtx => {
+    const services = catalogCtx as unknown as HostSkillServices;
+    hostSkills = (id, signal) => listHostSessionSkills(services,
+      catalogCtx.get("agentPresets") as HostSkillPresets | undefined, id, signal);
+    catalogCtx.effect(() => () => { hostSkills = undefined; });
+  });
+  void ctx.inject(["connection", "sessions"], (mediaCtx) => {
+    const { connection, sessions } = mediaCtx as unknown as {
       connection: { fetch: { register(route: {
         path: string; methods: string[]; requestBody: "buffered"; fetch(request: Request): Promise<Response>;
       }): () => void } };
       sessions: { get(id: string): BindableSession | undefined };
     };
-    selectionCtx.effect(() => connection.fetch.register({
+    mediaCtx.effect(() => connection.fetch.register({
       path: ROLE_BACKGROUND_ROUTE, methods: ["GET"], requestBody: "buffered",
       fetch: request => {
         const commands = roleCommands;
@@ -664,9 +679,27 @@ export function apply(ctx: Context, config: Config) {
           (backend, account, signal) => commands.runtime(backend).auth.operation(account, signal));
       },
     }));
-    selectionCtx.effect(() => connection.fetch.register({
+    mediaCtx.effect(() => connection.fetch.register({
       path: ROLE_SELECTION_ROUTE, methods: ["GET"], requestBody: "buffered",
       fetch: request => Promise.resolve(serveRoleSelection(request, id => sessions.get(id))),
+    }));
+    mediaCtx.effect(() => connection.fetch.register({
+      path: SKILL_CATALOG_ROUTE, methods: ["GET"], requestBody: "buffered",
+      fetch: request => serveSkillCatalog(request, {
+        findSession: id => sessions.get(id),
+        configured: async (role, id) => {
+          if (!roleCommands || !nativeSkills) throw new Error("角色 Skill 服务尚未就绪");
+          return await nativeSkills.configuredRole(role, roleCommands.runtime(role.snapshot.backendId), findAgent?.(id));
+        },
+        cli: async id => {
+          if (!nativeSkills) throw new Error("Skill 服务尚未就绪");
+          return await nativeSkills.configuredCli(findAgent?.(id));
+        },
+        host: async (id, signal) => {
+          if (!hostSkills) throw new Error("宿主 Skill 目录尚未就绪");
+          return await hostSkills(id, signal);
+        },
+      }),
     }));
   });
   let toolLookup: ((name: string, agent?: object) => unknown) | undefined;

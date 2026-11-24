@@ -24,7 +24,9 @@ const root = new Context();
 root.baseUrl = pathToFileURL(join(scratch, "selected-profile") + "/").href;
 const profileId = join(scratch, "selected-profile") + "/";
 const values = new Map();
-let handler, registrations = 0, measured = 100;
+const fetchRoutes = new Map();
+let measured = 100;
+let downloadedBackground;
 const credentials = {
   resolve: async ref => values.has(ref) ? { value: values.get(ref), source: "fixture" } : undefined,
   describe: async () => ({ configured: false, writable: true }),
@@ -134,6 +136,41 @@ try {
   assert.equal(records[0].ignorable, true, "record uses the actual host's plugin grammar");
   const role = conversationRole(session);
   assert.equal(role.snapshot.profileId, profileId, "cache is scoped by boot profile, not package baseUrl");
+  const selectionRoute = fetchRoutes.get("/api/starry.role-selection");
+  assert.ok(selectionRoute, "the host installs the role reader with real connection/session services");
+  const eventCount = session.snapshotEvents().length;
+  const credentialsResolve = credentials.resolve;
+  try {
+    credentials.resolve = async () => assert.fail("Reading selection must not resolve OAuth credentials");
+    const selected = await selectionRoute.fetch(new Request(
+      `http://localhost/api/starry.role-selection?session=${session.id}`));
+    assert.equal(selected.status, 200);
+    assert.deepEqual((await selected.json()).role, { ...selection, assetLocators: role.assetLocators });
+    assert.equal(session.snapshotEvents().length, eventCount, "reading cannot append a chat execution event");
+  } finally {
+    credentials.resolve = credentialsResolve;
+  }
+  if (!process.env.STARRY_E2E_OWNER_TOKEN) {
+    const view = fetchRoutes.get("/api/starry.role-background");
+    assert.ok(view, "the desktop session and connection services install the background route");
+    const response = await view.fetch(new Request(`http://localhost/api/starry.role-background?session=${session.id}`));
+    assert.equal(response.status, 200);
+    assert.equal(response.headers.get("content-type"), "image/png");
+    downloadedBackground = Buffer.from(await response.arrayBuffer());
+    assert.ok(downloadedBackground.byteLength > 0);
+    const originalResolve = credentials.resolve, originalFetch = globalThis.fetch;
+    try {
+      credentials.resolve = async () => assert.fail("Local background display must not resolve OAuth credentials");
+      globalThis.fetch = async () => assert.fail("Local background display must not contact a remote service");
+      const cached = await view.fetch(new Request(
+        `http://localhost/api/starry.role-background?session=${session.id}&cache=1`));
+      assert.equal(cached.status, 200);
+      assert.ok(downloadedBackground.equals(Buffer.from(await cached.arrayBuffer())));
+    } finally {
+      credentials.resolve = originalResolve;
+      globalThis.fetch = originalFetch;
+    }
+  }
   const assembly = () => root.waterfall("system-prompt/assemble", {}, { agent }, async () => ({
     sections: [{ name: "host:base", text: "Host prompt" }], variables: { model: "current-host-model" },
   }));
@@ -194,6 +231,24 @@ try {
   assert.equal((await preStep(claimed)).messages.length, withSkills ? 2 : 1, "restored book/uid identity prevents duplicates");
   await plugin.dispose();
   assert.equal(root.commands.find(agent, "starry-role"), undefined);
+  if (downloadedBackground) {
+    const reloadedPlugin = await root.plugin(ctx => apply(ctx, config));
+    const originalResolve = credentials.resolve, originalFetch = globalThis.fetch;
+    try {
+      credentials.resolve = async () => assert.fail("Reloaded background cache must work without OAuth");
+      globalThis.fetch = async () => assert.fail("Reloaded background cache must work offline");
+      const response = await fetchRoutes.get("/api/starry.role-background").fetch(new Request(
+        `http://localhost/api/starry.role-background?session=${session.id}&cache=1`));
+      assert.equal(response.status, 200);
+      assert.ok(downloadedBackground.equals(Buffer.from(await response.arrayBuffer())),
+        "a new plugin/controller restores disk bytes through the actual host route");
+    } finally {
+      credentials.resolve = originalResolve;
+      globalThis.fetch = originalFetch;
+      await reloadedPlugin.dispose();
+    }
+  }
+  await commandService.dispose();
   await services.dispose();
   const untouched = await assembly();
   assert.equal(untouched.sections.length, 1, "unloading removes production listeners");

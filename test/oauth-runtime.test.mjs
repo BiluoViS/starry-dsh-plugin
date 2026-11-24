@@ -22,6 +22,8 @@ const skillBindingId = "20000000-0000-4000-8000-000000000006";
 const card = accountLibrary("1001") + "#character/" + cardId;
 const book = accountLibrary("1001") + "#worldbook/" + bookId;
 const complete = { hasMore: false, nextCursor: "", endReason: "complete" };
+const backgroundPNG = Buffer.from(
+  "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+aR1sAAAAASUVORK5CYII=", "base64");
 const resources = [{ type: "character", id: cardId }, { type: "worldbook", id: bookId }];
 const readScopes = ["identity.read", "catalog.character.read", "catalog.worldbook.read",
   "catalog.skill.read",
@@ -90,6 +92,11 @@ async function fixture(t) {
       state.revoked = true;
       return json({});
     }
+    if (url.pathname === "/fixture/background") {
+      assert.equal(req.headers.authorization, undefined);
+      res.setHeader("Content-Type", "image/png");
+      return res.end(backgroundPNG);
+    }
     if (state.revoked || req.headers.authorization !== "Bearer " + state.tokens.at(-1)?.access_token) {
       res.statusCode = 401;
       return json({ success: false });
@@ -97,6 +104,10 @@ async function fixture(t) {
     if (url.pathname === "/api/v1/integration-context") {
       return envelope({ principal: { ownerUserId: state.account, credentialKind: "oauth_refresh",
         credentialId: "credential", integrationId: "integration", grantVersion: state.grantVersion, scopes: state.scopes } });
+    }
+    if (url.pathname === `/api/v1/reading/catalog/characters/${cardId}/media/background`) {
+      return envelope({ role: "background", hash: createHash("sha256").update(backgroundPNG).digest("hex"),
+        href: state.origin + "/fixture/background" });
     }
     if (url.pathname.endsWith("/use-access")) {
       if (state.useDenied) {
@@ -472,6 +483,7 @@ test("installed desktop runs the real command lifecycle, durable role record and
   assert.equal(code, 0, output);
   assert.equal(verified.length, 10);
   assert.equal(state.requests.filter(request => request.path.endsWith("/bindings")).length, 1);
+  assert.equal(state.requests.filter(request => request.path === "/fixture/background").length, 1);
   assert.ok(state.requests.every(request => !JSON.stringify(request).includes("PRIVATE_CHAT") &&
     !JSON.stringify(request).includes("alreadyInjected")));
 });

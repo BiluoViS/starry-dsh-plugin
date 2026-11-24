@@ -1537,6 +1537,158 @@ window.__ModuleLoader__.load({
       window.dispatchEvent(new CustomEvent(SKILLS_CHANGED, { detail: sessionId }));
     }
 
+    function selectSkillTarget(value) {
+      skillTarget = value;
+      skillTargetListeners.forEach(function (listener) { listener(); });
+    }
+
+    function StarrySkillIcon(props) {
+      var trigger = react.useRef(null);
+      function bind(element) {
+        if (trigger.current) {
+          trigger.current.element.removeEventListener("click", trigger.current.reset, true);
+          trigger.current = null;
+        }
+        var button = element && element.closest("button, [role='menuitem']");
+        if (!button) return;
+        var reset = function () { selectSkillTarget(null); };
+        button.addEventListener("click", reset, true);
+        trigger.current = { element: button, reset: reset };
+      }
+      return reactJsxRuntime.jsx("svg", { ref: bind,
+        width: props.size || 18, height: props.size || 18,
+        viewBox: "0 0 24 24", fill: "none", stroke: "currentColor", strokeWidth: 1.7,
+        "aria-hidden": true,
+        children: reactJsxRuntime.jsx("path", { d: "M4 3h12a2 2 0 0 1 2 2v16H6a2 2 0 0 1-2-2V3Zm0 14h14M8 7h6M8 11h5" }),
+      });
+    }
+
+    function skillSessionChoices(snapshot, workspaces, target, current) {
+      if (target && target.groupKey) {
+        var group = roleWorkspaceGroups(snapshot, workspaces, new Set())
+          .find(function (item) { return item.key === target.groupKey && item.workspaceId === target.workspaceId; });
+        return group ? group.sessions : [];
+      }
+      if (target && target.workspaceId) {
+        var workspace = workspaces.items.find(function (item) { return item.workspaceId === target.workspaceId; });
+        return workspace ? workspace.sessionIds.map(function (id) { return snapshot.byId[id]; }).filter(Boolean) : [];
+      }
+      var id = target && target.sessionId || current;
+      return id && snapshot.byId[id] ? [snapshot.byId[id]] : [];
+    }
+
+    function StarrySkills(props) {
+      var snapshot = react.useSyncExternalStore(
+        function (listener) { return props.sessions.list.subscribe(listener); },
+        function () { return props.sessions.list.getSnapshot(); });
+      var workspaces = react.useSyncExternalStore(
+        function (listener) { return props.workspaces.list.subscribe(listener); },
+        function () { return props.workspaces.list.getSnapshot(); });
+      var current = react.useSyncExternalStore(
+        function (listener) { return props.selection.subscribe(listener); },
+        function () { return props.selection.getSnapshot().sessionId; });
+      var target = react.useSyncExternalStore(function (listener) {
+        skillTargetListeners.add(listener);
+        return function () { skillTargetListeners.delete(listener); };
+      }, function () { return skillTarget; });
+      var chosen = react.useState(null), revision = react.useState(0), result = react.useState(null);
+      var choices = skillSessionChoices(snapshot, workspaces, target, current);
+      var requested = chosen[0] && chosen[0].target === target ? chosen[0].id : target && target.sessionId || current;
+      var session = choices.find(function (item) { return item.id === requested; }) || choices[0];
+      var sessionId = session && session.id;
+      var data = result[0] && result[0].sessionId === sessionId ? result[0] : null;
+      react.useEffect(function () {
+        if (!sessionId) return;
+        var alive = true, request = null, ticket = 0;
+        async function refresh() {
+          var generation = ++ticket;
+          if (request) request.abort();
+          request = new AbortController();
+          var signal = request.signal;
+          result[1](function (previous) { return { sessionId: sessionId, loading: true,
+            catalog: previous && previous.sessionId === sessionId ? previous.catalog : null }; });
+          try {
+            var catalog = await props.sessions.using(sessionId, { source: "controllerOperation" }, async function (reference) {
+              await reference.ready;
+              signal.throwIfAborted();
+              var response = await fetch("api/starry.skills?session=" + encodeURIComponent(sessionId), {
+                credentials: "same-origin", cache: "no-store", signal: signal,
+              });
+              var body = await response.json();
+              if (!response.ok) throw new Error(body.message || "无法读取 Skill 列表");
+              if (body.sessionId !== sessionId) throw new Error("Skill 会话标识不一致");
+              return body;
+            });
+            if (alive && generation === ticket) result[1]({ sessionId: sessionId, catalog: catalog });
+          } catch (error) {
+            if (alive && generation === ticket && !signal.aborted) {
+              result[1]({ sessionId: sessionId, error: error.message || "无法读取 Skill 列表" });
+            }
+          }
+        }
+        void refresh();
+        var timer = window.setInterval(function () { void refresh(); }, 30000);
+        function changed(event) { if (!event.detail || event.detail === sessionId) void refresh(); }
+        window.addEventListener(SKILLS_CHANGED, changed);
+        return function () {
+          alive = false; if (request) request.abort();
+          window.clearInterval(timer); window.removeEventListener(SKILLS_CHANGED, changed);
+        };
+      }, [sessionId, session, revision[0]]);
+      var catalog = data && data.catalog;
+      var labels = { role: "角色 Skill", cli: "通用 CLI Skill", workspace: "工作区 Skill", general: "通用 Skill" };
+      var activation = { always: "始终触发", on_demand: "按需触发", manual: "手动触发" };
+      return reactJsxRuntime.jsxs("section", { className: "starry-skills", children: [
+        reactJsxRuntime.jsxs("div", { className: "starry-skills-toolbar", children: [
+          reactJsxRuntime.jsx("strong", { children: "Skill" }),
+          choices.length > 1 ? reactJsxRuntime.jsx("select", { value: sessionId, "aria-label": "查看会话的 Skill",
+            onChange: function (event) { chosen[1]({ target: target, id: event.target.value }); },
+            children: choices.map(function (item) {
+              return reactJsxRuntime.jsx("option", { value: item.id, children: item.displayTitle }, item.id);
+            }) }) : reactJsxRuntime.jsx("span", { children: session && session.displayTitle || "未选择会话" }),
+          reactJsxRuntime.jsx("button", { type: "button", disabled: !sessionId || Boolean(data && data.loading),
+            onClick: function () { revision[1](function (value) { return value + 1; }); }, children: "刷新" }),
+          reactJsxRuntime.jsx("button", { type: "button", onClick: function () { props.back(); }, children: "返回对话" }),
+        ] }),
+        reactJsxRuntime.jsx("p", { className: "starry-skills-note",
+          children: "角色 Skill 随会话隔离；通用 CLI 使用独立登录。调用名称以当前会话的生效项为准。" }),
+        !sessionId ? reactJsxRuntime.jsx("p", { children: "请先打开一个会话，再查看它的 Skill。" }) : null,
+        data && data.loading ? reactJsxRuntime.jsx("p", { role: "status", children: "正在刷新 Skill…" }) : null,
+        data && data.error ? reactJsxRuntime.jsx("p", { role: "alert", children: data.error }) : null,
+        catalog && catalog.warnings.map(function (warning) {
+          return reactJsxRuntime.jsx("p", { role: "alert", children: warning }, warning);
+        }),
+        catalog && Object.keys(labels).map(function (source) {
+          var rows = catalog.skills.filter(function (item) { return item.source === source; });
+          return reactJsxRuntime.jsxs("div", { className: "starry-skills-section", children: [
+            reactJsxRuntime.jsx("h3", { children: labels[source] + " · " + rows.length }),
+            rows.length ? reactJsxRuntime.jsx("div", { className: "starry-skills-list",
+              children: rows.map(function (item, index) {
+                var state = item.effective ? "当前生效" : !item.enabled ? "已停用"
+                  : !item.mounted ? "已配置" : item.shadowedBy ? "同名项优先" : "当前不可调用";
+                return reactJsxRuntime.jsxs("div", { className: "starry-skills-row", children: [
+                  reactJsxRuntime.jsxs("div", { className: "starry-skills-row-title", children: [
+                    reactJsxRuntime.jsx("strong", { children: item.name }),
+                    reactJsxRuntime.jsx("span", { children: state }),
+                    item.activation && reactJsxRuntime.jsx("span", { children: activation[item.activation] }),
+                    item.effective && item.invocation && reactJsxRuntime.jsx("span", {
+                      children: [item.invocation.modelInvocable ? "模型可用" : "",
+                        item.invocation.userInvocable ? "手动可用" : ""].filter(Boolean).join(" · ") }),
+                  ] }),
+                  reactJsxRuntime.jsx("p", { children: item.description }),
+                  !item.effective && reactJsxRuntime.jsx("small", { children: item.shadowedBy
+                    ? "当前同名项来自 " + item.shadowedBy.provider + " · " + item.shadowedBy.source
+                    : item.reason || "请重新准备角色或检查工具授权" }),
+                  item.path && reactJsxRuntime.jsx("small", { className: "starry-skills-path", children: item.path }),
+                ] }, item.name + ":" + index);
+              }) }) : reactJsxRuntime.jsx("p", { className: "starry-skills-note",
+                children: source === "role" ? catalog.role ? "当前角色未绑定 Skill。" : "当前会话未关联角色。"
+                  : "此来源没有可用 Skill。" }),
+          ] }, source);
+        }),
+      ] });
+    }
+
     function useBackgroundPreference(sessionId) {
       var state = react.useState(function () { return backgroundEnabled(sessionId); });
       react.useEffect(function () {
@@ -2488,6 +2640,28 @@ window.__ModuleLoader__.load({
       });
       ctx.inject(["sessions", "workspaces", "uiWorkspace"], function (sidebarCtx) {
         sidebarCtx.inject(["contextMenus"], function (menuCtx) {
+          ["session", "workspace"].forEach(function (kind) {
+            menuCtx.effect(function () {
+              return menuCtx.contextMenus.register({
+                id: "starry.skills." + kind, target: kind, order: 51,
+                observe: function () { return [sidebarCtx.sessions.list, sidebarCtx.workspaces.list]; },
+                resolve: function (target) {
+                  var intent = kind === "session" ? { sessionId: target.sessionId }
+                    : { workspaceId: target.workspaceId, groupKey: target.starryGroupKey };
+                  var choices = skillSessionChoices(sidebarCtx.sessions.list.getSnapshot(),
+                    sidebarCtx.workspaces.list.getSnapshot(), intent);
+                  if (!choices.length) return [];
+                  return [{ id: "view-skills", label: "查看 Skill", run: function () {
+                    var fresh = skillSessionChoices(sidebarCtx.sessions.list.getSnapshot(),
+                      sidebarCtx.workspaces.list.getSnapshot(), intent);
+                    if (!fresh.length) return;
+                    selectSkillTarget(intent);
+                    ctx.layout.selectPanel(SKILL_PANEL);
+                  } }];
+                },
+              });
+            });
+          });
           menuCtx.effect(function () {
             return menuCtx.contextMenus.register({
               id: "starry.role.open", target: "session", order: 50,
@@ -2517,6 +2691,44 @@ window.__ModuleLoader__.load({
             onOpen: function (id) { sidebarCtx.uiWorkspace.openSession(id); },
           });
         });
+      });
+      ctx.inject(["sessions", "workspaces", "uiWorkspace", "layout", "connection"], function (skillCtx) {
+        skillCtx.slots.inject("main", function () {
+          return skillCtx.slots.register({ name: "main", key: SKILL_PANEL }, function () {
+            return reactJsxRuntime.jsx(StarrySkills, { sessions: skillCtx.sessions, workspaces: skillCtx.workspaces,
+              selection: skillCtx.uiWorkspace.selection, back: function () { skillCtx.layout.selectPanel(null); } });
+          });
+        });
+        skillCtx.inject(["inputTriggers"], function (triggerCtx) {
+          triggerCtx.effect(function () {
+            return triggerCtx.inputTriggers.registerSource({
+              trigger: "/", name: "starry-skills", order: 3,
+              candidates: async function (_session, options) {
+                return options.signal.aborted || !("starry-skills 查看 Skill".toLowerCase().includes(options.query.toLowerCase()))
+                  ? [] : [{ name: "starry-skills", description: "查看当前会话的角色、CLI 与工作区 Skill" }];
+              },
+              onPick: function (event) {
+                selectSkillTarget({ sessionId: event.session.sessionId });
+                skillCtx.layout.selectPanel(SKILL_PANEL);
+                return { text: "" };
+              },
+            });
+          });
+        });
+        skillCtx.inject(["remote"], function (remoteCtx) {
+          ["agent-preset/selected", "plugin-manager/changed", "agent/created", "agent/disposed"].forEach(function (event) {
+            remoteCtx.remote.$on(event, function () {
+              window.dispatchEvent(new CustomEvent(SKILLS_CHANGED, { detail: null }));
+            });
+          });
+          remoteCtx.on("connection/reset", function () {
+            window.dispatchEvent(new CustomEvent(SKILLS_CHANGED, { detail: null }));
+          });
+        });
+      });
+      ctx.slots.inject("sidebar.panellist", function () {
+        return ctx.slots.register({ name: "sidebar.panellist", id: SKILL_PANEL, order: 1,
+          label: function () { return "Skill"; } }, StarrySkillIcon);
       });
       ctx.slots.inject("main", function () {
         return ctx.slots.register({ name: "main", key: "starry" }, StarryWebPage);

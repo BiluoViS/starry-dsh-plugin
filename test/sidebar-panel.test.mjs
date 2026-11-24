@@ -145,6 +145,164 @@ test("official sidebar entry and main panel register without settings or remote 
   assert.equal(registrations.get("main:starry").options.key, "starry");
   assert.ok(pendingSettings.some(entry => entry.services.join() === "slots,sessions,uiWorkspace,layout"));
   assert.equal(registrations.has("settings.plugin.item"), false);
+  assert.equal(registrations.get("sidebar.panellist:starry-skills").options.label(), "Skill");
+});
+
+test("unified Skill view reads a retained session, refreshes and discards late replies after selection changes", async () => {
+  let active = "one", callbacks = [], intervals = [], states = [], stateIndex = 0;
+  const replies = new Map(), reads = [];
+  const api = loadClient(null, new Map(), null, {
+    fetch: async (url, options) => {
+      const id = new URL(url, "https://dsh.example/").searchParams.get("session");
+      reads.push({ id, options });
+      return await new Promise(resolve => replies.set(id, resolve));
+    },
+    setInterval: fn => { intervals.push(fn); return intervals.length; },
+    react: {
+      useState: initial => {
+        const index = stateIndex++;
+        if (!(index in states)) states[index] = initial;
+        return [states[index], next => { states[index] = typeof next === "function" ? next(states[index]) : next; }];
+      },
+      useEffect: effect => { callbacks.push(effect); },
+    },
+  });
+  const { registrations, pendingSettings } = registerClient(api);
+  const snapshot = { ids: ["one", "two"], byId: {
+    one: { id: "one", displayTitle: "会话一", projectionValues: {} },
+    two: { id: "two", displayTitle: "会话二", projectionValues: {} },
+  } };
+  const held = [], released = [];
+  pendingSettings.find(entry => entry.services.join() === "sessions,workspaces,uiWorkspace,layout,connection").apply({
+    sessions: { list: { getSnapshot: () => snapshot }, using: async (id, _options, callback) => {
+      held.push(id);
+      try { return await callback({ ready: Promise.resolve() }); }
+      finally { released.push(id); }
+    } },
+    workspaces: { list: { getSnapshot: () => ({ items: [], archivedSessionIds: [] }) } },
+    uiWorkspace: { selection: { getSnapshot: () => ({ sessionId: active }) } },
+  });
+  const panel = registrations.get("main:starry-skills");
+  const render = () => {
+    stateIndex = 0;
+    const node = panel.renderer();
+    return node.type(node.props);
+  };
+  render();
+  const stopFirst = callbacks.pop()();
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(reads[0].id, "one");
+  active = "two";
+  stopFirst();
+  render();
+  const stopSecond = callbacks.pop()();
+  await new Promise(resolve => setImmediate(resolve));
+  const catalog = id => ({ sessionId: id, role: null, warnings: [], skills: [] });
+  replies.get("two")({ ok: true, json: async () => catalog("two") });
+  await new Promise(resolve => setImmediate(resolve));
+  replies.get("one")({ ok: true, json: async () => catalog("one") });
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(states[2].sessionId, "two", "late results cannot overwrite the current session");
+  assert.equal(reads[0].options.signal.aborted, true);
+  intervals[1]();
+  await new Promise(resolve => setImmediate(resolve));
+  assert.deepEqual(reads.map(item => item.id), ["one", "two", "two"]);
+  assert.deepEqual(held, ["one", "two", "two"]);
+  replies.get("two")({ ok: true, json: async () => catalog("two") });
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(released.length, held.length);
+  stopSecond();
+});
+
+test("Skill group menus select only that live character group and expose a separate slash viewer", async () => {
+  const api = loadClient();
+  const { registrations, pendingSettings, ctx } = registerClient(api);
+  const role = (id, char) => ({ id, displayTitle: id, projectionValues: {
+    "starry.role": "同名角色", "starry.role-appearance": { library: "account:a", id: char },
+  } });
+  const snapshot = { ids: ["one", "two"], byId: { one: role("one", "a"), two: role("two", "b") } };
+  const workspaces = { items: [{ workspaceId: "shared", path: "/Documents", sessionIds: ["one", "two"] }],
+    pinnedSessionIds: [], archivedSessionIds: [] };
+  const services = {
+    sessions: { list: { getSnapshot: () => snapshot } }, workspaces: { list: { getSnapshot: () => workspaces } },
+    uiWorkspace: { selection: { getSnapshot: () => ({ sessionId: "one" }) } },
+  };
+  pendingSettings.find(entry => entry.services.join() === "sessions,workspaces,uiWorkspace").apply(services);
+  const menus = new Map();
+  pendingSettings.find(entry => entry.services.join() === "contextMenus").apply({
+    contextMenus: { register: entry => { menus.set(entry.id, entry); return () => menus.delete(entry.id); } },
+  });
+  const groupKey = JSON.stringify(["shared", "account:a", "b"]);
+  const target = { workspaceId: "shared", starryGroupKey: groupKey };
+  const action = menus.get("starry.skills.workspace").resolve(target)[0];
+  assert.equal(action.label, "查看 Skill");
+  action.run();
+  assert.equal(ctx.selected, "starry-skills");
+  pendingSettings.find(entry => entry.services.join() === "sessions,workspaces,uiWorkspace,layout,connection").apply(services);
+  const node = registrations.get("main:starry-skills").renderer();
+  const view = node.type(node.props);
+  assert.equal(view.props.children[0].props.children[1].props.children, "two");
+  snapshot.byId.two = { ...snapshot.byId.two, projectionValues: {} };
+  assert.equal(menus.get("starry.skills.workspace").resolve(target).length, 0,
+    "group identity is rechecked instead of falling back to another role");
+  let source;
+  pendingSettings.find(entry => entry.services.join() === "inputTriggers").apply({
+    inputTriggers: { registerSource: entry => { source = entry; return () => { source = null; }; } },
+  });
+  const options = { query: "starry", signal: new AbortController().signal };
+  assert.equal((await source.candidates({ sessionId: "one" }, options)).length, 1);
+  assert.equal(source.name, "starry-skills");
+  assert.equal(source.onPick({ session: { sessionId: "one" } }).text, "");
+});
+
+test("global Skill button and overflow menu activation reset explicit targets for text and keyboard clicks", () => {
+  const { registrations, pendingSettings, ctx } = registerClient(loadClient(null, new Map(), null, {
+    react: { useEffect: () => {} },
+  }));
+  const snapshot = { ids: ["one", "two"], byId: {
+    one: { id: "one", displayTitle: "会话一" },
+    two: { id: "two", displayTitle: "会话二" },
+  } };
+  const services = {
+    sessions: { list: { getSnapshot: () => snapshot } },
+    workspaces: { list: { getSnapshot: () => ({ items: [], archivedSessionIds: [] }) } },
+    uiWorkspace: { selection: { getSnapshot: () => ({ sessionId: "two" }) } },
+  };
+  pendingSettings.find(entry => entry.services.join() === "sessions,workspaces,uiWorkspace").apply(services);
+  const menus = new Map();
+  pendingSettings.find(entry => entry.services.join() === "contextMenus").apply({
+    contextMenus: { register: entry => { menus.set(entry.id, entry); return () => menus.delete(entry.id); } },
+  });
+  pendingSettings.find(entry => entry.services.join() === "sessions,workspaces,uiWorkspace,layout,connection").apply(services);
+  const selectedTitle = () => {
+    const node = registrations.get("main:starry-skills").renderer();
+    return node.type(node.props).props.children[0].props.children[1].props.children;
+  };
+  const icon = registrations.get("sidebar.panellist:starry-skills").renderer({});
+  const handlers = new Map();
+  const button = {
+    addEventListener: (type, handler, capture) => {
+      assert.equal(type, "click"); assert.equal(capture, true);
+      handlers.set(handler, handler);
+    },
+    removeEventListener: (type, handler, capture) => {
+      assert.equal(type, "click"); assert.equal(capture, true);
+      handlers.delete(handler);
+    },
+  };
+  icon.props.ref({ closest: selector => {
+    assert.equal(selector, "button, [role='menuitem']");
+    return button;
+  } });
+  for (const target of ["label", "keyboard", "overflow-menu"]) {
+    menus.get("starry.skills.session").resolve({ sessionId: "one" })[0].run();
+    assert.equal(selectedTitle(), "会话一", "explicit menu targets remain supported");
+    for (const handler of handlers.values()) handler({ target, detail: target === "keyboard" ? 0 : 1 });
+    ctx.layout.selectPanel("starry-skills");
+    assert.equal(selectedTitle(), "会话二", "global activation restores the current session");
+  }
+  icon.props.ref(null);
+  assert.equal(handlers.size, 0, "unmount removes the parent listener");
 });
 
 test("native role tab retains its guest across tabs and follows the native content bounds", () => {
