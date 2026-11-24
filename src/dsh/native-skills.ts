@@ -1,9 +1,12 @@
 import type { Context } from "@deepseek-ai/cordis";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import { readFile } from "node:fs/promises";
 import type { FrozenRoleStep, LocalRoleRuntime } from "./local-runtime.js";
 import { textList, type BoundSkill } from "./skill-package.js";
 import type { ConversationRole } from "./role.js";
+import { CLI_SKILL_NAMES } from "./cli-runtime.js";
+
+export { CLI_SKILL_NAMES } from "./cli-runtime.js";
 export interface ConfiguredSkill {
   name: string;
   description: string;
@@ -42,6 +45,8 @@ export class NativeSkills {
   private pending = new Map<object, Promise<Definition[]>>();
   private disposed = false;
   private modules: Promise<any[]> | undefined;
+  private cliDisposer: (() => void) | undefined;
+  private cliParser: any;
 
   constructor(
     private readonly ctx: SkillContext,
@@ -65,6 +70,54 @@ export class NativeSkills {
       || JSON.stringify(current.assetLocators) !== JSON.stringify(role.assetLocators)) {
       throw new Error("会话角色已变化，请刷新 Skill 列表");
     }
+  }
+
+  /** Shared management skills use the independent CLI identity, never the character's name or account. */
+  async registerCli(binary: string): Promise<void> {
+    const [, { FileSystemSkillProvider }] = await this.hostModules();
+    if (this.disposed) return;
+    this.cliDisposer?.();
+    this.cliDisposer = this.ctx.skills.registerProvider(control => {
+      const parser = new FileSystemSkillProvider(this.ctx, control, {
+        providerName: "starry-cli", includeDefaultRoots: false,
+        customSkillDirs: [dirname(binary)], watch: false,
+      });
+      this.cliParser = parser;
+      return {
+        name: "starry-cli",
+        list: async (options: { scope?: object; signal?: AbortSignal } = {}) => {
+          const observation = await parser.list(options);
+          const candidates = Array.isArray(observation) ? observation : observation.candidates;
+          // Tool visibility can change without a registry revision; do not cache the winning catalog.
+          return { complete: false, candidates: this.toolAvailable("starry_cli", options.scope)
+            ? candidates.filter((item: Definition) => CLI_SKILL_NAMES.includes(item.name as any))
+              .map((item: Definition) => ({ ...item, source: "starry-cli" }))
+            : [] };
+        },
+        get: async (candidate: any, options: { scope?: object; signal?: AbortSignal } = {}) => {
+          if (!this.toolAvailable("starry_cli", options.scope)) throw new Error("当前会话未提供 starry_cli 工具");
+          const parsed = await parser.get(candidate, options);
+          if (!parsed) return undefined;
+          if (!this.toolAvailable("starry_cli", options.scope)) throw new Error("当前会话未提供 starry_cli 工具");
+          return { ...parsed, source: "starry-cli", content:
+            "DSH 执行规则：本 Skill 的所有 Starry CLI 命令必须通过 starry_cli 工具调用，argv 不含可执行文件名。" +
+            "不要通过 shell 调用 starry-cli；CLI 登录与当前角色账号独立，不得从角色名称或角色记录推断 CLI 身份。\n\n" + parsed.content };
+        },
+      };
+    });
+  }
+
+  async configuredCli(agent?: object): Promise<ConfiguredSkill[]> {
+    const observation = this.cliParser ? await this.cliParser.list({}) : [];
+    const candidates: Definition[] = Array.isArray(observation) ? observation : observation.candidates;
+    const available = this.toolAvailable("starry_cli", agent);
+    return CLI_SKILL_NAMES.map(name => {
+      const candidate = candidates.find(item => item.name === name);
+      return { name, description: candidate?.description ?? "Starry CLI 管理技能", source: "cli",
+        path: candidate?.path, enabled: true, mounted: Boolean(candidate && available),
+        ...(!candidate ? { reason: "CLI Skill 文件尚未就绪" }
+          : !available ? { reason: "当前会话未提供 starry_cli 工具" } : {}) };
+    });
   }
 
   async configuredRole(role: ConversationRole, runtime: LocalRoleRuntime, agent?: object): Promise<ConfiguredSkill[]> {
@@ -232,6 +285,9 @@ export class NativeSkills {
 
   async dispose(): Promise<void> {
     this.disposed = true;
+    this.cliDisposer?.();
+    this.cliDisposer = undefined;
+    this.cliParser = undefined;
     await Promise.allSettled(this.pending.values());
     for (const agent of [...this.mounts.keys()]) await this.remove(agent);
   }

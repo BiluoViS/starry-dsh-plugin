@@ -55,6 +55,7 @@ import { RoleCommands } from "./role-commands.js";
 import type { Credentials } from "./oauth.js";
 import type { FrozenRoleStep } from "./local-runtime.js";
 import { NativeSkills } from "./native-skills.js";
+import { registerCliTool } from "./cli-tool.js";
 import {
   entryToUserMessage,
   flattenText,
@@ -630,7 +631,27 @@ export function apply(ctx: Context, config: Config) {
 
   let roleCommands: RoleCommands | undefined;
   let nativeSkills: NativeSkills | undefined;
+  let cliBinary: string | undefined;
   let toolLookup: ((name: string, agent?: object) => unknown) | undefined;
+  void ctx.inject(["tools", "loader"], cliCtx => {
+    const root = ctx as unknown as { root?: { baseUrl?: string }; baseUrl?: string };
+    const profileUrl = root.root?.baseUrl ?? root.baseUrl;
+    if (!profileUrl) return;
+    const loader = (cliCtx as unknown as { loader: { internal: {
+      import(specifier: string, parent: string, attributes: object): Promise<any>;
+    } } }).loader;
+    const controller = new AbortController();
+    cliCtx.effect(() => () => { controller.abort(); cliBinary = undefined; });
+    void registerCliTool(cliCtx, specifier => loader.internal.import(specifier, profileUrl, {}), controller.signal)
+      .then(async binary => {
+        if (controller.signal.aborted) return;
+        cliBinary = binary;
+        await nativeSkills?.registerCli(binary);
+      })
+      .catch(error => {
+        if (!controller.signal.aborted) adapter.logger.warn(`starry: CLI unavailable: ${message(error)}`);
+      });
+  });
   void ctx.inject(["tools"], toolsCtx => {
     const tools = (toolsCtx as unknown as { tools: { get(name: string, agent?: object): unknown } }).tools;
     toolLookup = (name, agent) => tools.get(name, agent);
@@ -648,6 +669,8 @@ export function apply(ctx: Context, config: Config) {
       (name, agent) => Boolean(toolLookup?.(name, agent)),
       agent => conversationRole((agent as AgentLike).session));
     nativeSkills = bridge;
+    if (cliBinary) void bridge.registerCli(cliBinary).catch(error =>
+      adapter.logger.warn(`starry: CLI Skills unavailable: ${message(error)}`));
     skillsCtx.effect(() => async () => {
       if (nativeSkills === bridge) nativeSkills = undefined;
       await bridge.dispose();

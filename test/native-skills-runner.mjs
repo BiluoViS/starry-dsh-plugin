@@ -77,6 +77,13 @@ try {
     "revocation removes the candidate before get can expose content");
   assert.equal(checks > beforeRevoked, true, "catalog cache cannot bypass a fresh rights check");
   valid = true;
+  const cliRoot = join(scratch, "cli");
+  for (const name of ["starry-character", "starry-worldbook", "starry-assets", "starry-community"]) {
+    await mkdir(join(cliRoot, name, "references"), { recursive: true });
+    await writeFile(join(cliRoot, name, "SKILL.md"), `---\nname: ${name}\ndescription: Shared CLI\n---\nCLI_BODY`);
+    await writeFile(join(cliRoot, name, "references", "detail.md"), "CLI_REFERENCE");
+  }
+  await bridge.registerCli(join(cliRoot, "starry-cli"));
   const globalPlugin = await root.plugin({ inject: ["skills"], apply(ctx) {
     ctx.skills.register({ name: "test-manual", description: "Shared", source: "runtime", content: "GENERAL_BODY" });
     ctx.skills.registerProvider(() => ({
@@ -106,12 +113,20 @@ try {
   assert.equal((await root.skills.get("test-manual", { scope: other })).content, "GENERAL_BODY");
   assert.equal(await root.skills.get("workspace-only", { scope: agent }), undefined);
   assert.equal((await root.skills.get("workspace-only", { scope: agent, cwd: "/fixture/workspace" })).content, "WORKSPACE_BODY");
+  for (const owner of [agent, second, other]) {
+    const cli = await root.skills.get("starry-character", { scope: owner });
+    assert.match(cli.content, /必须通过 starry_cli/);
+    assert.match(cli.content, /不得从角色名称或角色记录推断 CLI 身份/);
+    assert.equal(await readFile(join(cli.resourceBase.path, "references/detail.md"), "utf8"), "CLI_REFERENCE");
+  }
   selected.set(agent, roleTwo);
   assert.equal(await root.skills.get("test-on-demand", { scope: agent }), undefined,
     "a replaced durable selection cannot retain the old role's skill");
   await assert.rejects(bridge.renderAlways(agent), /会话角色已变化/);
   selected.set(agent, role);
   permitted = false;
+  assert.equal(await root.skills.get("starry-character", { scope: agent }), undefined,
+    "tool revocation removes shared CLI candidates");
   assert.equal(await root.skills.get("test-on-demand", { scope: agent }), undefined,
     "missing native skill tool removes the role's on-demand candidate");
   assert.equal((await root.skills.list({ scope: agent })).some(item => item.name === "test-on-demand"), false);
@@ -120,6 +135,7 @@ try {
   await bridge.remove(agent);
   assert.equal((await root.skills.list({ scope: agent })).some(item => item.provider === "starry"), false);
   await bridge.dispose();
+  assert.equal(await root.skills.get("starry-character", { scope: other }), undefined);
   await globalPlugin.dispose();
   await plugin.dispose();
   const missingController = new AbortController();

@@ -27,6 +27,18 @@
 
 ## 2. 安装
 
+Starry CLI 是独立用户级程序，不能放入 `dshHomePath()` 或 profile 目录。
+`postinstall` 与运行时工具初始化共用 `ensureCli()`；下载固定 GitHub Release，
+核验摘要/平台/版本后安装完整目录。CLI 配置和登录不继承插件 OAuth。
+复用时核验发行清单与程序一致、四个 SKILL.md 及其直接引用的 references、
+能力文件声明的可执行格式宿主。自动发现残缺包时安装完整发行；
+显式 `STARRY_CLI_BIN` 残缺时明确报错，不静默替换、不修改用户配置。
+`starry_cli` 经当前 profile 的 loader 加载宿主 `dsh-tools` peer，
+在可卸载的 tools 子作用域注册；不修改全局 PATH 或 `process.env`。
+CLI 的四个管理 Skill 在当前 profile 的 skills 子作用域共享注册，完整目录与
+references 保留；实际命令经 `starry_cli` 执行，不从角色推断 CLI 登录身份。
+角色 Skill 只挂载到该会话的 agent scope。
+
 `/starry-role` 是网页内部自动调用的命令，注册时设置 `hidden: true`；
 官方宿主忽略该字段，命令仍可能显示在斜杠候选列表中。
 手动误用只返回中文入口引导，授权、资源及协议错误仍保留具体原因。
