@@ -312,6 +312,42 @@ test("cancelled authorization stays cancelled on retries and removes the consent
   assert.equal((await handle("commit")).kind, "error");
 });
 
+test("failed snapshot cleanup blocks reuse until a later attempt succeeds", async t => {
+  const state = await fixture(t);
+  const root = await mkdtemp(join(tmpdir(), "starry-cleanup-retry-"));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const auth = new PluginOAuth("desktop", state.origin, memoryCredentials());
+  await auth.authorize(state.open, "1001");
+  const runtime = new LocalRoleRuntime(root, auth);
+  t.after(() => runtime.dispose());
+  const selection = { version: 2, title: "Ada", backendId: state.origin, accountId: "1001",
+    assetLocators: [card], expectedVersions: { [card]: "5" } };
+  const role = await runtime.prepare(selection);
+  const frozen = await runtime.beginStep(role);
+  const cache = new SnapshotCache(root, role.snapshot);
+  const originalClear = SnapshotCache.prototype.clear;
+  let failRemoval = true;
+  const clear = t.mock.method(SnapshotCache.prototype, "clear", async function () {
+    if (failRemoval) throw new Error("temporary removal failure");
+    await originalClear.call(this);
+  });
+  auth.invalidate();
+  const requests = state.requests.length;
+  await assert.rejects(runtime.beginStep(role), /temporary removal failure/);
+  await assert.rejects(runtime.prepare(selection), /temporary removal failure/);
+  await assert.rejects(runtime.resolve(frozen, {}), /状态已变化/);
+  await cache.load(role.snapshot);
+  assert.equal(state.requests.length, requests);
+  assert.equal(clear.mock.callCount(), 2);
+
+  failRemoval = false;
+  await assert.rejects(runtime.beginStep(role), /snapshot/i);
+  assert.equal(clear.mock.callCount(), 3);
+  const fresh = await runtime.prepare(selection);
+  assert.match((await runtime.resolve(await runtime.beginStep(fresh), {})).card.systemText, /PERSONA_LOCAL_ONLY/);
+  assert.equal(state.requests.filter(req => req.path.endsWith("/bindings")).length, 2);
+});
+
 test("Node request state is idempotent and commit writes one session-owned record", async t => {
   const state = await fixture(t);
   const root = await mkdtemp(join(tmpdir(), "starry-command-"));

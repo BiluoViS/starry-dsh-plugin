@@ -16,6 +16,7 @@ export class LocalRoleRuntime {
   private preparing = new Map<string, Promise<PreparedConversationRole>>();
   private caches = new Map<string, SnapshotCache>();
   private cleanup: Promise<void> = Promise.resolve();
+  private cleanupFailed = false;
   private paused = false;
   private readonly unsubscribe: () => void;
 
@@ -26,18 +27,35 @@ export class LocalRoleRuntime {
   ) {
     this.unsubscribe = auth.onInvalidated(accounts => {
       this.core.reset();
-      const pending = [...this.preparing.values()];
-      const previous = this.cleanup;
-      const caches = [...new Set([...this.caches.keys(), ...accounts])].map(account => this.cache(account));
-      this.cleanup = (async () => {
-        await previous;
-        await Promise.allSettled(pending);
-        for (const cache of caches) await cache.clear();
-      })();
-      // Preserve a failed clear as a barrier for the next prepare, while
-      // avoiding an unhandled rejection from an event callback.
-      void this.cleanup.catch(() => undefined);
+      for (const account of accounts) this.cache(account);
+      this.scheduleCleanup();
     });
+  }
+
+  private scheduleCleanup(): void {
+    const pending = [...this.preparing.values()];
+    const caches = [...this.caches.values()];
+    const previous = this.cleanup;
+    this.cleanupFailed = false;
+    const cleanup = (async () => {
+      // A failed removal must not prevent the next serialized attempt.
+      await previous.catch(() => undefined);
+      await Promise.allSettled(pending);
+      for (const cache of caches) await cache.clear();
+    })();
+    this.cleanup = cleanup;
+    void cleanup.catch(() => {
+      if (this.cleanup === cleanup) this.cleanupFailed = true;
+    });
+  }
+
+  private async waitForCleanup(): Promise<void> {
+    if (this.cleanupFailed) this.scheduleCleanup();
+    let current: Promise<void>;
+    do {
+      current = this.cleanup;
+      await current;
+    } while (current !== this.cleanup);
   }
 
   private cache(accountId: string): SnapshotCache {
@@ -65,8 +83,11 @@ export class LocalRoleRuntime {
 
   async prepare(selection: RoleSelection, signal?: AbortSignal): Promise<PreparedConversationRole> {
     if (this.paused || selection.backendId !== this.auth.backendId) throw new Error("Starry 后端已变化，请重新授权");
-    await this.cleanup;
-    const key = JSON.stringify([this.auth.generation, selection]);
+    const generation = this.auth.generation;
+    await this.waitForCleanup();
+    if (this.paused) throw new Error("Starry 插件已停用");
+    this.auth.assertCurrent(generation);
+    const key = JSON.stringify([generation, selection]);
     const existing = this.preparing.get(key);
     if (existing) return await existing;
     const request = this.prepareOnce(selection, signal);
@@ -123,7 +144,10 @@ export class LocalRoleRuntime {
 
   async beginStep(role: ConversationRole): Promise<FrozenRoleStep> {
     if (this.paused) throw new Error("Starry 插件已停用");
-    await this.cleanup;
+    const generation = this.auth.generation;
+    await this.waitForCleanup();
+    if (this.paused) throw new Error("Starry 插件已停用");
+    this.auth.assertCurrent(generation);
     const authorization = await this.auth.operation(role.snapshot.accountId);
     const graph = await this.cache(authorization.accountId).load(role.snapshot);
     if (JSON.stringify(graph.assetLocators) !== JSON.stringify(role.assetLocators)) throw new Error("角色记录与快照不一致");
@@ -152,7 +176,7 @@ export class LocalRoleRuntime {
     try {
       await this.auth.disconnect(accountId);
     } finally {
-      await this.cleanup;
+      await this.waitForCleanup();
     }
   }
 
