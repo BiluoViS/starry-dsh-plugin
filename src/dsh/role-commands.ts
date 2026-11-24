@@ -1,7 +1,7 @@
 import type { BindableSession } from "./inject.js";
 import { LocalRoleRuntime } from "./local-runtime.js";
 import { ApiError, AuthorizationRequired, PluginOAuth, backendOrigin, type Credentials } from "./oauth.js";
-import { conversationRole, parseRoleSelection, ROLE_RECORD, type PreparedConversationRole, type RoleSelection } from "./role.js";
+import { parseConversationRole, parseRoleSelection, ROLE_RECORD, type PreparedConversationRole, type RoleSelection } from "./role.js";
 import type { FrozenRoleStep } from "./local-runtime.js";
 
 interface RequestState {
@@ -25,6 +25,15 @@ export interface RoleCommandInput {
 }
 
 const ROLE_COMMAND_GUIDANCE = "这是 Starry 网页自动使用的角色接入命令，不接受聊天文本。请打开左侧 Starry，从角色详情开始对话；普通聊天直接输入消息即可。";
+
+/** An explicit preparation may replace an invalid record; only a validated
+ * matching request can short-circuit as already committed. */
+function isCommittedRequest(session: BindableSession, requestId: string): boolean {
+  const record = [...session.snapshotEvents()].reverse().find(event => event.type === ROLE_RECORD);
+  const data = record?.data as { version?: number; requestId?: string } | undefined;
+  if (data?.version !== 2 || data.requestId !== requestId) return false;
+  return parseConversationRole(data).requestId === requestId;
+}
 
 /** The receiving session owns each intent. Browser reloads poll it rather than creating another session. */
 export class RoleCommands {
@@ -91,8 +100,7 @@ export class RoleCommands {
         const selection = parseRoleSelection(input.role);
         const fingerprint = JSON.stringify(selection);
         if (state && state.fingerprint !== fingerprint) throw new Error("同一请求不能切换角色");
-        const previous = conversationRole(agent.session);
-        if (previous?.version === 2 && previous.requestId === input.requestId) {
+        if (isCommittedRequest(agent.session, input.requestId)) {
           return { kind: "success", text: JSON.stringify({ status: "committed" }) };
         }
         if (!state || state.status === "error" && !state.cancelled) {
@@ -158,8 +166,7 @@ export class RoleCommands {
         runtime.auth.assertCurrent(step.authorization.generation);
         signal?.throwIfAborted();
         committed.controller.signal.throwIfAborted();
-        const previous = conversationRole(agent.session);
-        if (previous?.version !== 2 || previous.requestId !== input.requestId) {
+        if (!isCommittedRequest(agent.session, input.requestId)) {
           await this.append(agent.session, ROLE_RECORD, role);
         }
         })();

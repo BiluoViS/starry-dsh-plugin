@@ -123,7 +123,6 @@ export class LocalRoleRuntime {
 
   async beginStep(role: ConversationRole): Promise<FrozenRoleStep> {
     if (this.paused) throw new Error("Starry 插件已停用");
-    if (role.version !== 2) throw new Error("旧角色会话需要从 Starry 页面重新准备");
     await this.cleanup;
     const authorization = await this.auth.operation(role.snapshot.accountId);
     const graph = await this.cache(authorization.accountId).load(role.snapshot);

@@ -174,7 +174,7 @@ test("current Workspace Host feeds production seams and applies binding changes 
   assert.doesNotMatch(changed, /PERSONA_ALPHA/);
   await bind(cardB, false);
   assert.deepEqual((await assemble()).sections.map((section) => section.name), ["host:base"]);
-  // Existing V1 records retain their selection but require explicit preparation.
+  // Unprepared records must fail before reaching the workspace Gateway.
   agent.session.events.push({ type: "plugin:starry/role", data: {
     version: 1, title: "Host Ada",
     assetLocators: [`local#character/${cardA}`, `local#worldbook/${book}`],

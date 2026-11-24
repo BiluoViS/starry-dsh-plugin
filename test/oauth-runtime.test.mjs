@@ -322,7 +322,11 @@ test("Node request state is idempotent and commit writes one session-owned recor
   });
   t.after(() => commands.dispose());
   await commands.runtime(state.origin).auth.authorize(state.open, "1001");
-  const agent = { id: "normal-session", session: { events: [], snapshotEvents() { return this.events; } } };
+  const unprepared = { type: "plugin:starry/role", data: {
+    version: 1, title: "Unprepared", assetLocators: ["local#character/old"],
+    requestId: "request-1",
+  } };
+  const agent = { id: "normal-session", session: { events: [unprepared], snapshotEvents() { return this.events; } } };
   const role = { version: 2, title: "Ada", backendId: state.origin, accountId: "1001", assetLocators: [card], expectedVersions: {} };
   const handle = async action => {
     const result = await commands.handle({ agent, rawInput: JSON.stringify({ version: 2, requestId: "request-1", action, role }) });
@@ -335,7 +339,9 @@ test("Node request state is idempotent and commit writes one session-owned recor
   await commands.requests.get(agent.id + "\0request-1").task;
   assert.equal((await handle("status")).status, "ready");
   assert.deepEqual((await Promise.all([handle("commit"), handle("commit")])).map(result => result.status), ["committed", "committed"]);
-  assert.equal(agent.session.events.length, 1);
+  assert.equal(agent.session.events.length, 2);
+  assert.equal(agent.session.events[0], unprepared, "preparation preserves durable history");
+  assert.equal(agent.session.events[1].data.version, 2);
   assert.equal((await handle("submit")).status, "committed");
   assert.equal(state.requests.filter(req => req.path.endsWith("/bindings")).length, 1);
   assert.equal((await commands.handle({ agent: { id: "other", session: { snapshotEvents: () => [] } },

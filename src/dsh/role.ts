@@ -6,12 +6,6 @@ import { accountLibrary, locatorTarget } from "./catalog-reader.js";
 export const ROLE_RECORD = "plugin:starry/role";
 export const ROLE_PROJECTION = "starry.role";
 
-export interface LegacyConversationRole {
-  version: 1;
-  title: string;
-  assetLocators: string[];
-}
-
 export interface RoleSelection {
   version: 2;
   title: string;
@@ -29,7 +23,12 @@ export interface PreparedConversationRole {
   requestId?: string;
 }
 
-export type ConversationRole = LegacyConversationRole | PreparedConversationRole;
+export type ConversationRole = PreparedConversationRole;
+
+export function roleCharacter(role: ConversationRole) {
+  const character = role.assetLocators.map(locatorTarget).find(target => target.type === "character")!;
+  return { id: character.id, library: accountLibrary(role.snapshot.accountId) };
+}
 
 function title(raw: unknown): string {
   if (typeof raw !== "string" || !raw.trim() || raw.length > 256) throw new Error("角色名称无效");
@@ -67,7 +66,8 @@ export function parseConversationRole(value: unknown): ConversationRole {
   if (typeof value !== "object" || value === null) throw new Error("角色参数无效");
   const data = value as { version?: number; title?: string; assetLocators?: string[];
     snapshot?: SnapshotRef; requestId?: string };
-  if ((data.version !== 1 && data.version !== 2) || typeof data.title !== "string"
+  if (data.version === 1) throw new Error("旧角色会话需要从 Starry 页面重新准备");
+  if (data.version !== 2 || typeof data.title !== "string"
     || !data.title.trim() || data.title.length > 256
     || !Array.isArray(data.assetLocators) || data.assetLocators.length > (data.version === 2 ? 256 : 128)) {
     throw new Error("角色参数无效");
@@ -80,7 +80,6 @@ export function parseConversationRole(value: unknown): ConversationRole {
     || new Set(locators).size !== locators.length) {
     throw new Error("角色资源地址无效");
   }
-  if (data.version === 1) return { version: 1, title: data.title.trim(), assetLocators: [...locators] };
   const ref = data.snapshot;
   if (!ref || typeof ref.profileId !== "string" || !ref.profileId || ref.profileId.length > 4096 ||
       typeof ref.backendId !== "string" || backendOrigin(ref.backendId) !== ref.backendId ||
@@ -105,20 +104,59 @@ export function conversationRole(session: BindableSession): ConversationRole | n
   return null;
 }
 
-/** Catalog presentation is derived from the durable record, never a second map. */
+function roleTitle(value: unknown): string {
+  try { return parseConversationRole(value).title; }
+  catch { return "角色需要重新准备"; }
+}
+
+function parseRoleTitle(value: unknown): string | null {
+  if (value === null || typeof value === "string") return value;
+  throw new Error("invalid Starry role title");
+}
+
+/** Display-only title fold. Invalid selections remain visible and later
+ * prepared records can replace them when the complete log is replayed. */
 export const roleProjection = {
   key: ROLE_PROJECTION,
-  stateVersion: 2,
-  stateSchema: { parse: (value: unknown) => value === null ? null : parseConversationRole(value) },
-  init: () => null as ConversationRole | null,
-  apply: (state: ConversationRole | null, event: { type: string; data?: unknown }) =>
-    event.type === ROLE_RECORD ? parseConversationRole(event.data) : state,
+  stateVersion: 3,
+  stateSchema: { parse: parseRoleTitle },
+  init: () => null as string | null,
+  apply: (state: string | null, event: { type: string; data?: unknown }) =>
+    event.type === ROLE_RECORD ? roleTitle(event.data) : state,
   wire: {
     summary: true,
-    viewSchema: { parse: (value: unknown) => {
-      if (value === null || typeof value === "string") return value;
-      throw new Error("invalid Starry role title");
-    } },
-    view: (state: ConversationRole | null) => state?.title ?? null,
+    viewSchema: { parse: parseRoleTitle },
+    view: (state: string | null) => state,
+  },
+};
+
+type RoleAppearance = ReturnType<typeof roleCharacter>;
+
+function parseRoleAppearance(value: unknown): RoleAppearance | null {
+  if (value === null) return null;
+  if (!value || typeof value !== "object") throw new Error("invalid Starry role appearance");
+  const { id, library } = value as RoleAppearance;
+  if (typeof library !== "string" || typeof id !== "string") {
+    throw new Error("invalid Starry role appearance");
+  }
+  locatorTarget(`${library}#character/${id}`);
+  return { id, library };
+}
+
+/** Editor address only. The delivery route independently reads the owning session. */
+export const roleAppearanceProjection = {
+  key: "starry.role-appearance",
+  stateVersion: 1,
+  stateSchema: { parse: parseRoleAppearance },
+  init: () => null as RoleAppearance | null,
+  apply(state: RoleAppearance | null, event: { type: string; data?: unknown }) {
+    if (event.type !== ROLE_RECORD) return state;
+    try { return roleCharacter(parseConversationRole(event.data)); }
+    catch { return null; }
+  },
+  wire: {
+    summary: true,
+    viewSchema: { parse: parseRoleAppearance },
+    view: (state: RoleAppearance | null) => state,
   },
 };

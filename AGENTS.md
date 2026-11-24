@@ -1,6 +1,6 @@
 # AGENTS.md — @starry/dsh-plugin 安装与维护规则
 
-本仓库是 Starry 的 DSH 宿主适配器。修改时以 `CONTRACT.md`、当前生产代码和测试为准，不恢复历史 session-binding 或请求整包改写方案。
+本仓库是 Starry 的 DSH 宿主适配器。修改时以 `CONTRACT.md`、当前生产代码和测试为准。
 
 ## 1. 架构边界
 
@@ -12,7 +12,7 @@
 - 对话内容不离开本机；插件不读取 LLM key。
 - 会话日志使用当前 DSH 的 `snapshotEvents()`，写角色记录使用当前宿主 peer 的 `appendPluginRecord`。禁止误用旧 CLI 安装包或只提供 `events` 的 mock 证明宿主接线。
 - 缓存按宿主 `dshHomePath()`、启动根的 profile URL、后端 origin 与已验证账号隔离。授权与根版本每步重核；两个接缝共享冻结状态。坏摘要在重新准备时清除本插件对应快照并完整重取；磁盘读取/写入错误不得冒充缓存命中。
-- **服务端在 `D:\Starry-1.07\starry_injection_service`(Dart),与本仓是协议两端。**
+- **服务端在同级 `starry_injection_service`（Dart），与本仓是协议两端。**
   改协议必须两侧一起改,并实际跑一次端到端注入 —— 两侧各自单测全绿也可能契约
   对不上。服务端那侧的约束见它自己的 `AGENTS.md`。
 - `src/client/types.ts` 是宿主无关协议。显式裸 `characterCardId/worldbookIds` 只服务非 DSH 调用方；DSH 角色会话使用完整库地址，不按当前打开的库猜 ID。
@@ -104,7 +104,7 @@ node "$STARRY/scripts/restart-dsh.mjs" --dry-run
 node "$STARRY/scripts/restart-dsh.mjs" --delay 10
 ```
 
-实现是纯 Node 跨平台脚本（无新依赖）：Windows 用 PowerShell `Get-CimInstance` 枚举进程、`taskkill /T [/F]` 终止，POSIX 用 `ps`/SIGTERM→SIGKILL；`spawn(...,{detached:true}).unref()` 脱离调用进程组。旧 bash 重启脚本已删除。
+实现是纯 Node 跨平台脚本（无新依赖）：Windows 用 PowerShell `Get-CimInstance` 枚举进程、`taskkill /T [/F]` 终止，POSIX 用 `ps`/SIGTERM→SIGKILL；`spawn(...,{detached:true}).unref()` 脱离调用进程组。
 
 重启会中断当前会话，执行前必须取得用户同意。脚本返回后不要继续轮询；当前会话随重启结束属于预期行为。
 

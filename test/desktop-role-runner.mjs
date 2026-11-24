@@ -7,14 +7,15 @@ import { pathToFileURL } from "node:url";
 // Electron's own Node can load the actual packaged modules from app.asar.
 // The command adapter must use the host loader, never native dynamic import.
 const host = "/Applications/DeepSeek Harness.app/Contents/Resources/app.asar/dsh/node_modules/@deepseek-ai/";
-const { Context, symbols } = await import(host + "cordis/lib/index.js");
+const { Context } = await import(host + "cordis/lib/index.js");
+const { CommandRuntime } = await import(host + "dsh-commands/lib/index.js");
 const { Session, appendPluginRecord } = await import(host + "dsh-session/lib/index.js");
 const { createUserMessage } = await import(host + "dsh-llm/lib/index.js");
 const { SessionProjectionRegistry } = await import(host + "dsh-session-projection/lib/index.js");
 const { apply } = await import("../lib/dsh/index.js");
 const { PluginOAuth } = await import("../lib/dsh/oauth.js");
 const { accountLibrary } = await import("../lib/dsh/catalog-reader.js");
-const { ROLE_RECORD, conversationRole } = await import("../lib/dsh/role.js");
+const { ROLE_RECORD, ROLE_PROJECTION, conversationRole } = await import("../lib/dsh/role.js");
 
 const backend = process.argv[2];
 const withSkills = process.argv[3] === "skills";
@@ -32,11 +33,12 @@ const credentials = {
 };
 const session = Session.create("starry-native-session");
 session.requestContext = () => ({ contextWindow: 10000 });
-const agent = { id: session.id, session };
+const agent = { id: session.id, ctx: root, session };
 const selection = { version: 2, title: "Ada", backendId: backend, accountId: "1001",
   assetLocators: [accountLibrary("1001") + "#character/20000000-0000-4000-8000-000000000001"], expectedVersions: {} };
 const config = { injectRatio: 0.7 };
 try {
+  await root.plugin(SessionProjectionRegistry);
   if (withSkills) {
     const { SkillRegistry } = await import(host + "dsh-skill/lib/index.js");
     await root.plugin(SkillRegistry);
@@ -44,7 +46,7 @@ try {
   const plugin = await root.plugin(ctx => {
     apply(ctx.extend({ baseUrl: pathToFileURL(join(scratch, "different-plugin-directory") + "/").href }), config);
   });
-  assert.equal(handler, undefined, "optional command service must not block seam registration");
+  assert.equal(root.get("commands"), undefined, "optional command service must not block seam registration");
   const services = await root.plugin(ctx => {
     ctx.provide("loader", { internal: {
       async import(specifier, parentURL, attributes) {
@@ -58,17 +60,28 @@ try {
     ctx.provide("dshHomePath", (...segments) => join(scratch, ...segments));
     ctx.provide("credentials", credentials);
     ctx.provide("tokenMeter", { measure: () => ({ totalTokens: measured }) });
-    ctx.provide("commands", {
-      ctx, [symbols.tracker]: { property: "ctx", associate: "commands" },
-      register(definition) {
-        registrations++;
-        assert.equal(definition.recordInput, false);
-        handler = definition.handler;
-        this.ctx.effect(() => () => { handler = undefined; });
-      },
-    });
+    ctx.provide("sessions", { get: id => id === session.id ? session : undefined });
+    ctx.provide("connection", { fetch: { register(route) {
+      fetchRoutes.set(route.path, route);
+      return () => fetchRoutes.delete(route.path);
+    } } });
   });
-  assert.equal(registrations, 1);
+  const commandService = await root.plugin(CommandRuntime);
+  assert.equal(root.commands.find(agent, "starry-role").recordInput, false);
+  // The official rc.3 misses hidden metadata; the plugin still rejects manual
+  // input below. Hosts which understand hidden must also omit it from discovery.
+  const registeredRole = root.commands.find(agent, "starry-role");
+  assert.equal(
+    root.commands.list(agent).some(command => command.name === "starry-role"),
+    registeredRole.hidden !== true,
+  );
+  const handler = async ({ rawInput, agent }) => {
+    const execution = await root.commands.execute(agent, "/starry-role " + rawInput, [], new AbortController().signal);
+    return execution.result;
+  };
+  const manual = await handler({ agent, rawInput: "帮我准备角色" });
+  assert.equal(manual.kind, "error");
+  assert.match(manual.text, /角色详情开始对话/);
   const auth = new PluginOAuth(profileId, backend, credentials);
   await auth.authorize(async url => {
     const ownerToken = process.env.STARRY_E2E_OWNER_TOKEN;
@@ -126,6 +139,25 @@ try {
   }));
   const first = await assembly();
   assert.match(first.sections.find(section => section.name === "starry:character-card").text, /PERSONA_LOCAL_ONLY/);
+  const repairSession = Session.create("starry-repair-session");
+  appendPluginRecord(repairSession, ROLE_RECORD, {
+    version: 1, title: "Unprepared", assetLocators: ["local#character/old"],
+  });
+  assert.throws(() => conversationRole(repairSession), /重新准备/);
+  const unavailable = root.sessionProjections.restore(
+    {}, repairSession.snapshotEvents(), 0, repairSession.header, repairSession.inheritedEventCount,
+  );
+  assert.match(unavailable.snapshot.values[ROLE_PROJECTION], /重新准备/);
+  assert.equal(unavailable.snapshot.values["starry.role-appearance"], null);
+  appendPluginRecord(repairSession, ROLE_RECORD, role);
+  const repairedProjection = root.sessionProjections.restore(
+    {}, repairSession.snapshotEvents(), 0, repairSession.header, repairSession.inheritedEventCount,
+  );
+  assert.equal(repairedProjection.snapshot.values[ROLE_PROJECTION], role.title);
+  assert.deepEqual(repairedProjection.snapshot.values["starry.role-appearance"], {
+    id: "20000000-0000-4000-8000-000000000001", library: accountLibrary("1001"),
+  });
+  assert.deepEqual(conversationRole(repairSession), role);
   measured = 10000;
   config.injectRatio = 0;
   const claimed = [createUserMessage({
@@ -161,7 +193,7 @@ try {
   await assembly();
   assert.equal((await preStep(claimed)).messages.length, withSkills ? 2 : 1, "restored book/uid identity prevents duplicates");
   await plugin.dispose();
-  assert.equal(handler, undefined);
+  assert.equal(root.commands.find(agent, "starry-role"), undefined);
   await services.dispose();
   const untouched = await assembly();
   assert.equal(untouched.sections.length, 1, "unloading removes production listeners");

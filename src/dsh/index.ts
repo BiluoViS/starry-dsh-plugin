@@ -50,7 +50,7 @@ import type {
   ResolvedCard,
 } from "../client/index.js";
 import type { BindableSession } from "./inject.js";
-import { conversationRole, roleProjection } from "./role.js";
+import { conversationRole, roleAppearanceProjection, roleProjection } from "./role.js";
 import { RoleCommands } from "./role-commands.js";
 import type { Credentials } from "./oauth.js";
 import type { FrozenRoleStep } from "./local-runtime.js";
@@ -361,9 +361,13 @@ export function apply(ctx: Context, config: Config) {
     logger: ctx.logger,
   };
   void ctx.inject(["sessionProjections"], async (projectionCtx) => {
-    await (projectionCtx as unknown as {
-      sessionProjections: { register(definition: typeof roleProjection): Promise<unknown> };
-    }).sessionProjections.register(roleProjection);
+    const { sessionProjections } = projectionCtx as unknown as {
+      sessionProjections: {
+        register(definition: typeof roleProjection | typeof roleAppearanceProjection): Promise<unknown>;
+      };
+    };
+    await sessionProjections.register(roleProjection);
+    await sessionProjections.register(roleAppearanceProjection);
   });
   for (const service of ["settings", "workspaces", "tokenMeter"] as const) {
     void ctx.inject([service], (serviceCtx) => {
@@ -654,7 +658,7 @@ export function apply(ctx: Context, config: Config) {
   (ctx.on as AdapterCtx["on"])("agent/created", async ({ agent }: { agent: AgentLike }) => {
     try {
       const role = conversationRole(agent.session);
-      if (role?.version !== 2 || !roleCommands || !nativeSkills) return;
+      if (!role || !roleCommands || !nativeSkills) return;
       const runtime = roleCommands.runtime(role.snapshot.backendId);
       await nativeSkills.mount(agent, await runtime.beginStep(role), runtime);
     } catch (error) {
@@ -823,7 +827,6 @@ export function apply(ctx: Context, config: Config) {
         };
         roleSteps.set(agent, step);
         if (!roleCommands) throw new Error("DSH 插件授权服务尚未准备好");
-        if (role.version !== 2) throw new Error("旧角色会话需要从 Starry 页面重新准备");
         const runtime = roleCommands.runtime(role.snapshot.backendId);
         step.frozen = await runtime.beginStep(role);
         if ((step.frozen.graph.skills ?? []).some(skill => skill.enabled)) {
