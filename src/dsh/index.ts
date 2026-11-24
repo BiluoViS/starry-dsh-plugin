@@ -52,6 +52,7 @@ import type {
 import type { BindableSession } from "./inject.js";
 import { conversationRole, roleAppearanceProjection, roleProjection } from "./role.js";
 import { ROLE_SELECTION_ROUTE, serveRoleSelection } from "./role-selection.js";
+import { ROLE_BACKGROUND_ROUTE, serveRoleBackground } from "./role-background.js";
 import { RoleCommands } from "./role-commands.js";
 import { prepareRoleWorkspace, ROLE_WORKSPACE_ROUTE, type RoleWorkspaceRegistry } from "./role-workspace.js";
 import type { Credentials } from "./oauth.js";
@@ -654,6 +655,15 @@ export function apply(ctx: Context, config: Config) {
       }): () => void } };
       sessions: { get(id: string): BindableSession | undefined };
     };
+    selectionCtx.effect(() => connection.fetch.register({
+      path: ROLE_BACKGROUND_ROUTE, methods: ["GET"], requestBody: "buffered",
+      fetch: request => {
+        const commands = roleCommands;
+        if (!commands) return Promise.resolve(new Response(null, { status: 503 }));
+        return serveRoleBackground(request, id => sessions.get(id), commands.backgrounds,
+          (backend, account, signal) => commands.runtime(backend).auth.operation(account, signal));
+      },
+    }));
     selectionCtx.effect(() => connection.fetch.register({
       path: ROLE_SELECTION_ROUTE, methods: ["GET"], requestBody: "buffered",
       fetch: request => Promise.resolve(serveRoleSelection(request, id => sessions.get(id))),

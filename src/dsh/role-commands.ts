@@ -3,6 +3,7 @@ import { LocalRoleRuntime } from "./local-runtime.js";
 import { ApiError, AuthorizationRequired, PluginOAuth, backendOrigin, type Credentials } from "./oauth.js";
 import { parseConversationRole, parseRoleSelection, ROLE_RECORD, type PreparedConversationRole, type RoleSelection } from "./role.js";
 import type { FrozenRoleStep } from "./local-runtime.js";
+import { RoleBackgroundCache } from "./background-cache.js";
 
 interface RequestState {
   agentId: string;
@@ -37,6 +38,7 @@ function isCommittedRequest(session: BindableSession, requestId: string): boolea
 
 /** The receiving session owns each intent. Browser reloads poll it rather than creating another session. */
 export class RoleCommands {
+  readonly backgrounds: RoleBackgroundCache;
   private runtimes = new Map<string, LocalRoleRuntime>();
   private requests = new Map<string, RequestState>();
   private disconnected = new Set<string>();
@@ -48,7 +50,9 @@ export class RoleCommands {
     private readonly clientId: string,
     private readonly append: (session: BindableSession, type: string, data: unknown) => Promise<void>,
     private readonly prepareSkills?: (agent: object, step: FrozenRoleStep, runtime: LocalRoleRuntime) => Promise<void>,
-  ) {}
+  ) {
+    this.backgrounds = new RoleBackgroundCache(dshHome, profileId);
+  }
 
   runtime(backendId: string): LocalRoleRuntime {
     const backend = backendOrigin(backendId);
@@ -91,7 +95,12 @@ export class RoleCommands {
             state.controller.abort();
           }
         }
-        try { await runtime.disconnect(input.accountId); }
+        try {
+          await Promise.all([
+            this.backgrounds.clearAccount(backend, input.accountId),
+            runtime.disconnect(input.accountId),
+          ]);
+        }
         finally { if (this.runtimes.get(backend) === runtime) this.runtimes.delete(backend); }
         return { kind: "success", text: JSON.stringify({ status: "disconnected" }) };
       }
