@@ -20,6 +20,10 @@ const snapshot = {
         { worldbook_id: "book", entry_uid: "selective", keys: ["gate"], secondary_keys: ["ready"], selective: true, content: "双条件", use_probability: false },
         { worldbook_id: "book", entry_uid: "chain-start", keys: ["启动星链"], content: "连锁星链", use_probability: false },
         { worldbook_id: "book", entry_uid: "chain-end", keys: ["连锁星链"], content: "递归设定", use_probability: false },
+        { worldbook_id: "book", entry_uid: "targeted", keys: ["星河"], content: "角色限定",
+          use_probability: false, character_filter: { type: "include", character_ids: ["card"] } },
+        { worldbook_id: "book", entry_uid: "excluded", keys: ["星河"], content: "排除角色",
+          use_probability: false, character_filter: { type: "exclude", character_ids: ["card"] } },
       ],
     } },
   ],
@@ -52,6 +56,8 @@ test("official worker accepts dynamic snapshots and matches Dart VM for matching
     assert.match(result.card.systemText, /角色正文😀/);
     assert.equal(result.entries.find(entry => entry.uid === "unicode").content, "星河😀 {{user}} /raw/ ");
     assert.ok(result.entries.some(entry => entry.uid === "word"));
+    assert.ok(result.entries.some(entry => entry.uid === "targeted"));
+    assert.ok(!result.entries.some(entry => entry.uid === "excluded"));
     const changed = structuredClone(snapshot);
     changed.assets[0].content.description = "新的动态正文";
     assert.match((await worker.resolve(changed, base)).card.systemText, /新的动态正文/);
