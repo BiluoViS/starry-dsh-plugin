@@ -156,6 +156,23 @@ export class LocalRoleRuntime {
     return { role, graph, authorization };
   }
 
+  /** Read metadata from the selected local snapshot; this does not grant permission to invoke it. */
+  async configuredGraph(role: ConversationRole): Promise<SnapshotGraph> {
+    if (this.paused) throw new Error("Starry 插件已停用");
+    const generation = this.auth.generation;
+    await this.waitForCleanup();
+    this.auth.assertCurrent(generation);
+    const graph = await this.cache(role.snapshot.accountId).load(role.snapshot);
+    if (JSON.stringify(graph.assetLocators) !== JSON.stringify(role.assetLocators)) throw new Error("角色记录与快照不一致");
+    this.auth.assertCurrent(generation);
+    if (this.paused) throw new Error("Starry 插件已停用");
+    return graph;
+  }
+
+  configuredSkillDirectory(role: ConversationRole, bindingId: string): string {
+    return this.cache(role.snapshot.accountId).skillDirectory(role.snapshot, bindingId);
+  }
+
   async resolve(step: FrozenRoleStep, request: Omit<ResolveInjectionsRequest, "assetLocators">): Promise<ResolveInjectionsResult> {
     this.auth.assertCurrent(step.authorization.generation);
     step.authorization.signal.throwIfAborted();

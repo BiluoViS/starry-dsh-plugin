@@ -630,9 +630,9 @@ export function apply(ctx: Context, config: Config) {
 
   let roleCommands: RoleCommands | undefined;
   let nativeSkills: NativeSkills | undefined;
-  let toolLookup: ((name: string, agent: object) => unknown) | undefined;
+  let toolLookup: ((name: string, agent?: object) => unknown) | undefined;
   void ctx.inject(["tools"], toolsCtx => {
-    const tools = (toolsCtx as unknown as { tools: { get(name: string, agent: object): unknown } }).tools;
+    const tools = (toolsCtx as unknown as { tools: { get(name: string, agent?: object): unknown } }).tools;
     toolLookup = (name, agent) => tools.get(name, agent);
     toolsCtx.effect(() => () => { toolLookup = undefined; });
   });
@@ -645,7 +645,8 @@ export function apply(ctx: Context, config: Config) {
     } } }).loader;
     const bridge = new NativeSkills(skillsCtx as ConstructorParameters<typeof NativeSkills>[0],
       specifier => loader.internal.import(specifier, profileUrl, {}),
-      (name, agent) => Boolean(toolLookup?.(name, agent)));
+      (name, agent) => Boolean(toolLookup?.(name, agent)),
+      agent => conversationRole((agent as AgentLike).session));
     nativeSkills = bridge;
     skillsCtx.effect(() => async () => {
       if (nativeSkills === bridge) nativeSkills = undefined;

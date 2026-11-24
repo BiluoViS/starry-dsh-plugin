@@ -253,6 +253,12 @@ test("snapshot runtime prepares once, freezes both seams, never sends probe or a
   const [role, duplicate] = await Promise.all([runtime.prepare(selection), runtime.prepare(selection)]);
   assert.deepEqual(role, duplicate);
   assert.equal(state.requests.filter(req => req.path.endsWith("/bindings")).length, 1);
+  const beforeMetadata = state.requests.length;
+  const localGraph = await runtime.configuredGraph(role);
+  assert.deepEqual(localGraph.assetLocators, role.assetLocators);
+  assert.equal(state.requests.length, beforeMetadata, "cold directory metadata makes no API or credential operation");
+  await assert.rejects(runtime.configuredGraph({ ...role, assetLocators: [card] }), /快照不一致/);
+  assert.equal(state.requests.length, beforeMetadata);
   const frozen = await runtime.beginStep(role);
   const before = state.requests.length;
   const persona = await runtime.resolve(frozen, { model: "host-current-model" });
@@ -282,6 +288,7 @@ test("snapshot runtime prepares once, freezes both seams, never sends probe or a
   await assert.rejects(runtime.resolve(frozen, {}), /状态已变化/);
   await runtime.disconnect("1001");
   await assert.rejects(runtime.beginStep(role), /停用/);
+  await assert.rejects(runtime.configuredGraph(role), /停用/);
 });
 
 test("cancelled authorization stays cancelled on retries and removes the consent URL", async t => {

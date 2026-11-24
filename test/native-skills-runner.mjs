@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { mkdtemp, readFile, rm } from "node:fs/promises";
+import { mkdtemp, mkdir, readFile, writeFile, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { NativeSkills } from "../lib/dsh/native-skills.js";
@@ -14,7 +14,8 @@ const root = new Context();
 const scratch = await mkdtemp(join(tmpdir(), "starry-native-skills-"));
 const char = "30000000-0000-4000-8000-000000000001";
 const locator = accountLibrary("1001") + "#character/" + char;
-const agent = { id: "character-session" }, other = { id: "ordinary-session" };
+const agent = { id: "character-session" }, other = { id: "ordinary-session" }, second = { id: "second-character" };
+const selected = new Map();
 const controller = new AbortController();
 let checks = 0, permitted = true, valid = true;
 const file = (path, text) => ({ path, media_type: "text/markdown", content: Buffer.from(text).toString("base64") });
@@ -40,11 +41,14 @@ try {
     auth: { invalidationSignal: controller.signal },
     skillDirectory: (_, id) => cache.skillDirectory(snapshot, id),
     beginStep: async () => { checks++; if (!valid) throw new Error("revoked"); await cache.load(snapshot); return step; },
+    configuredGraph: async () => await cache.load(snapshot),
+    configuredSkillDirectory: (_, id) => cache.skillDirectory(snapshot, id),
   };
+  selected.set(agent, role);
   let bridge;
   const plugin = await root.plugin({ inject: ["skills"], apply(ctx) {
     bridge = new NativeSkills(ctx, specifier => import(host + specifier.split("/")[1] + "/lib/index.js"),
-      name => name === "skill" && permitted);
+      name => (name === "skill" || name === "starry_cli") && permitted, agent => selected.get(agent) ?? null);
   } });
   await bridge.mount(agent, step, runtime);
   assert.equal((await root.skills.list()).length, 0, "no global registration");
@@ -61,14 +65,62 @@ try {
   assert.match(renderSkillContent(loaded), /Base directory for this skill/);
   assert.equal(loaded.metadata.unknown, "retained", "DSH's YAML parser preserves unknown metadata");
   assert.match((await bridge.renderAlways(agent))[0].text, /BODY_always/);
+  const cold = await bridge.configuredRole(role, runtime);
+  assert.equal(cold.length, 3);
+  assert.equal(cold.every(item => !item.mounted), true, "cold metadata never activates an agent");
+  const mountedRows = await bridge.configuredRole(role, runtime, agent);
+  assert.equal(mountedRows.every(item => item.mounted), true, JSON.stringify({ mountedRows, loadedPath: loaded.path }));
   assert.equal(checks > 0, true, "provider loading revalidates grants and bytes");
   valid = false;
-  await assert.rejects(root.skills.get("test-on-demand", { scope: agent }), /revoked/);
+  const beforeRevoked = checks;
+  assert.equal(await root.skills.get("test-on-demand", { scope: agent }), undefined,
+    "revocation removes the candidate before get can expose content");
+  assert.equal(checks > beforeRevoked, true, "catalog cache cannot bypass a fresh rights check");
   valid = true;
+  const globalPlugin = await root.plugin({ inject: ["skills"], apply(ctx) {
+    ctx.skills.register({ name: "test-manual", description: "Shared", source: "runtime", content: "GENERAL_BODY" });
+    ctx.skills.registerProvider(() => ({
+      name: "workspace-fixture",
+      list: async options => options.cwd === "/fixture/workspace" ? [{
+        name: "workspace-only", description: "Workspace", source: "project-dsh",
+        rank: 100, provider: "workspace-fixture", locator: "workspace",
+      }] : [],
+      get: async () => ({ name: "workspace-only", description: "Workspace",
+        source: "project-dsh", provider: "workspace-fixture", content: "WORKSPACE_BODY",
+        invocation: { modelInvocable: true, userInvocable: true } }),
+    }));
+  } });
+  const graphTwo = structuredClone(graph);
+  graphTwo.skills[0].skill_snapshot.files[0] = file("SKILL.md",
+    "---\nname: test-always\ndescription: Second character\n---\nSECOND_CHARACTER_BODY");
+  const snapshotTwo = await cache.publish(graphTwo, controller.signal);
+  const roleTwo = { ...role, snapshot: snapshotTwo, title: "Same display name, separate snapshot" };
+  const stepTwo = { ...step, role: roleTwo, graph: graphTwo };
+  selected.set(second, roleTwo);
+  const runtimeTwo = { ...runtime, skillDirectory: (_, id) => cache.skillDirectory(snapshotTwo, id),
+    beginStep: async () => stepTwo };
+  await bridge.mount(second, stepTwo, runtimeTwo);
+  assert.match((await root.skills.get("test-always", { scope: second })).content, /SECOND_CHARACTER_BODY/);
+  assert.doesNotMatch((await root.skills.get("test-always", { scope: agent })).content, /SECOND_CHARACTER_BODY/);
+  assert.match((await root.skills.get("test-manual", { scope: agent })).content, /BODY_manual/);
+  assert.equal((await root.skills.get("test-manual", { scope: other })).content, "GENERAL_BODY");
+  assert.equal(await root.skills.get("workspace-only", { scope: agent }), undefined);
+  assert.equal((await root.skills.get("workspace-only", { scope: agent, cwd: "/fixture/workspace" })).content, "WORKSPACE_BODY");
+  selected.set(agent, roleTwo);
+  assert.equal(await root.skills.get("test-on-demand", { scope: agent }), undefined,
+    "a replaced durable selection cannot retain the old role's skill");
+  await assert.rejects(bridge.renderAlways(agent), /会话角色已变化/);
+  selected.set(agent, role);
+  permitted = false;
+  assert.equal(await root.skills.get("test-on-demand", { scope: agent }), undefined,
+    "missing native skill tool removes the role's on-demand candidate");
+  assert.equal((await root.skills.list({ scope: agent })).some(item => item.name === "test-on-demand"), false);
+  permitted = true;
   controller.abort();
   await bridge.remove(agent);
-  assert.equal((await root.skills.list({ scope: agent })).length, 0);
+  assert.equal((await root.skills.list({ scope: agent })).some(item => item.provider === "starry"), false);
   await bridge.dispose();
+  await globalPlugin.dispose();
   await plugin.dispose();
   const missingController = new AbortController();
   step.authorization.signal = missingController.signal;

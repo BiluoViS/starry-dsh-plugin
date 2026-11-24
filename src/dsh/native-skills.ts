@@ -3,6 +3,17 @@ import { join } from "node:path";
 import { readFile } from "node:fs/promises";
 import type { FrozenRoleStep, LocalRoleRuntime } from "./local-runtime.js";
 import { textList, type BoundSkill } from "./skill-package.js";
+import type { ConversationRole } from "./role.js";
+export interface ConfiguredSkill {
+  name: string;
+  description: string;
+  source: "role" | "cli";
+  path?: string;
+  enabled: boolean;
+  activation?: string;
+  mounted: boolean;
+  reason?: string;
+}
 
 interface Definition {
   name: string;
@@ -17,7 +28,9 @@ interface Definition {
 
 interface SkillContext extends Context {
   skills: { registerProvider(create: (control: { signal: AbortSignal; invalidate(): void }) => {
-    name: string; list(): Promise<unknown[]>; get(candidate: any): Promise<Definition | undefined>;
+    name: string;
+    list(options?: { scope?: object; signal?: AbortSignal }): Promise<unknown[] | { candidates: unknown[]; complete: boolean }>;
+    get(candidate: any, options?: { scope?: object; signal?: AbortSignal }): Promise<Definition | undefined>;
   }): () => void };
 }
 
@@ -25,7 +38,7 @@ export type HostImporter = (specifier: string) => Promise<any>;
 
 /** Adapt fixed packages into the host registry; parsing, discovery and calls remain native DSH behavior. */
 export class NativeSkills {
-  private mounts = new Map<object, { id: string; scope: { dispose(): Promise<void> }; always: Definition[] }>();
+  private mounts = new Map<object, { id: string; role: ConversationRole; scope: { dispose(): Promise<void> }; always: Definition[]; definitions: Definition[] }>();
   private pending = new Map<object, Promise<Definition[]>>();
   private disposed = false;
   private modules: Promise<any[]> | undefined;
@@ -33,8 +46,62 @@ export class NativeSkills {
   constructor(
     private readonly ctx: SkillContext,
     private readonly importer: HostImporter,
-    private readonly toolAvailable: (name: string, agent: object) => boolean,
+    private readonly toolAvailable: (name: string, agent?: object) => boolean,
+    private readonly selectedRole?: (agent: object) => ConversationRole | null,
   ) {}
+
+  private hostModules(): Promise<any[]> {
+    return this.modules ??= Promise.all([
+      this.importer("@deepseek-ai/dsh-scope"),
+      this.importer("@deepseek-ai/dsh-skill-filesystem"),
+      this.importer("@deepseek-ai/dsh-skill"),
+    ]);
+  }
+
+  private assertSelected(agent: object, role: ConversationRole): void {
+    if (!this.selectedRole) return;
+    const current = this.selectedRole(agent);
+    if (!current || JSON.stringify(current.snapshot) !== JSON.stringify(role.snapshot)
+      || JSON.stringify(current.assetLocators) !== JSON.stringify(role.assetLocators)) {
+      throw new Error("会话角色已变化，请刷新 Skill 列表");
+    }
+  }
+
+  async configuredRole(role: ConversationRole, runtime: LocalRoleRuntime, agent?: object): Promise<ConfiguredSkill[]> {
+    const graph = await runtime.configuredGraph(role);
+    const [, { FileSystemSkillProvider }] = await this.hostModules();
+    const lifecycle = new AbortController();
+    const parser = new FileSystemSkillProvider(this.ctx, {
+      signal: lifecycle.signal, invalidate: () => undefined,
+    }, { providerName: "starry", includeDefaultRoots: false, watch: false });
+    try {
+      const rows: ConfiguredSkill[] = [];
+      for (const skill of graph.skills ?? []) {
+        const row: ConfiguredSkill = { name: String(skill.skill_snapshot.display_name ?? skill.skill_id),
+          description: skill.purpose, source: "role", enabled: skill.enabled,
+          activation: skill.activation, mounted: false };
+        if (!skill.enabled) { rows.push({ ...row, reason: "绑定已停用" }); continue; }
+        const directory = runtime.configuredSkillDirectory(role, skill.id);
+        const path = join(directory, "SKILL.md");
+        const parsed = await parser.get({ source: "bundled", locator: { path, directory } }, {});
+        if (!parsed) { rows.push({ ...row, reason: "SKILL.md 无法解析，请重新准备角色" }); continue; }
+        const canonicalPath = parsed.path;
+        const missing = agent ? textList(skill.skill_snapshot.required_tools)
+          .filter(name => !this.toolAvailable(name, agent)) : [];
+        if (agent && skill.activation === "on_demand" && !this.toolAvailable("skill", agent)) missing.push("skill");
+        const mount = agent && this.mounts.get(agent);
+        const mounted = Boolean(mount && mount.id === role.snapshot.id
+          && mount.definitions.some(item => item.path === canonicalPath) && !missing.length);
+        rows.push({ ...row, name: parsed.name, description: parsed.description, path: canonicalPath, mounted,
+          ...missing.length ? { reason: `缺少工具：${missing.join("、")}` }
+            : !mounted ? { reason: "已配置；会话运行时核验权限并挂载" } : {} });
+      }
+      return rows;
+    } finally {
+      lifecycle.abort();
+      await parser.dispose();
+    }
+  }
 
   async mount(agent: object, step: FrozenRoleStep, runtime: LocalRoleRuntime): Promise<Definition[]> {
     const previous = this.mounts.get(agent);
@@ -64,12 +131,7 @@ export class NativeSkills {
     await this.remove(agent);
     const bindings = (step.graph.skills ?? []).filter(skill => skill.enabled);
     if (!bindings.length) return [];
-    this.modules ??= Promise.all([
-      this.importer("@deepseek-ai/dsh-scope"),
-      this.importer("@deepseek-ai/dsh-skill-filesystem"),
-      this.importer("@deepseek-ai/dsh-skill"),
-    ]);
-    const [{ createScope }, { FileSystemSkillProvider }] = await this.modules;
+    const [{ createScope }, { FileSystemSkillProvider }] = await this.hostModules();
     if (this.disposed) throw new Error("DSH Skill 服务已停用");
     const scope = createScope(this.ctx, agent);
     try {
@@ -113,14 +175,23 @@ export class NativeSkills {
       scoped.skills.registerProvider(() => ({
         name: "starry",
         list: async () => {
+          this.assertSelected(agent, step.role);
           await runtime.beginStep(step.role);
-          return candidates;
+          this.assertSelected(agent, step.role);
+          return { candidates: candidates.filter(candidate => {
+            const binding = definitions.get(candidate.locator)!.skill;
+            return textList(binding.skill_snapshot.required_tools).every(name => this.toolAvailable(name, agent))
+              && (binding.activation !== "on_demand" || this.toolAvailable("skill", agent));
+          }), complete: false };
         },
         get: async candidate => {
+          this.assertSelected(agent, step.role);
           await runtime.beginStep(step.role);
+          this.assertSelected(agent, step.role);
           const item = definitions.get(candidate.locator);
           if (!item) return undefined;
           const missing = textList(item.skill.skill_snapshot.required_tools).filter(name => !this.toolAvailable(name, agent));
+          if (item.skill.activation === "on_demand" && !this.toolAvailable("skill", agent)) missing.push("skill");
           if (missing.length) throw new Error(`Skill 工具授权已变化：${missing.join("、")}`);
           return item.definition;
         },
@@ -129,7 +200,8 @@ export class NativeSkills {
       if (this.disposed) throw new Error("DSH Skill 服务已停用");
       const always = [...definitions.values()].filter(item => item.skill.activation === "always")
         .map(item => item.definition);
-      this.mounts.set(agent, { id: step.role.snapshot.id, scope, always });
+      this.mounts.set(agent, { id: step.role.snapshot.id, role: step.role, scope, always,
+        definitions: [...definitions.values()].map(item => item.definition) });
       runtime.auth.invalidationSignal.addEventListener("abort", () => {
         if (this.mounts.get(agent)?.scope !== scope) return;
         void this.remove(agent).catch(error => {
@@ -146,6 +218,7 @@ export class NativeSkills {
   async renderAlways(agent: object): Promise<{ name: string; text: string }[]> {
     const mount = this.mounts.get(agent);
     if (!mount?.always.length) return [];
+    this.assertSelected(agent, mount.role);
     const [, , { renderSkillContent }] = await this.modules!;
     return mount.always.map(skill => ({ name: skill.name, text: renderSkillContent(skill) }));
   }
