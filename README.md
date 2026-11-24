@@ -164,11 +164,18 @@ Optional profile configuration:
 On DSH 0.2.2, the browser plugin registers **Starry**, **星团**, **广场**, and **我的** below New Session through
 `sidebar.panellist` and displays the webpage through the keyed `main` slot.
 DSH retains its sidebar and restores the conversation when a session is selected.
-The page defaults to `http://127.0.0.1:6193/`; the current local preview uses
-the hosted/dev Web build.
+The page defaults to `https://dustarry.com/`. The **角色** section sits directly
+above the workspace browser in the expanded desktop sidebar, with the same
+heading typography and alignment. It lists Starry role sessions and opens **我的**
+when the user chooses a role.
 Use **网页地址** in the panel to save another HTTP(S) address in the current browser;
 credentials and query parameters are rejected. This address is separate from the
-Gateway endpoint. A hosted account deployment must use its actual hosted URL.
+Gateway endpoint. For the local hosted/dev preview, enter `http://127.0.0.1:6193/`.
+Previously stored copies of that default now open the online site; other
+custom addresses are retained. Save the preview address again to keep using it.
+Role OAuth and catalog reads use the API origin identified by the webpage
+(`https://api.dustarry.com` for the default site). The API must register `starry-dsh`
+as described above; switching the webpage alone does not register the OAuth client.
 The footer avatar opens Starry's personal center. A single account thumbnail is
 cached locally by webpage origin, account and avatar identity. Unchanged avatars
 reuse those bytes; changing accounts or logging out clears the displayed avatar.

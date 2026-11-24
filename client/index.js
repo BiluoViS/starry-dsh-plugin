@@ -62,8 +62,10 @@ window.__ModuleLoader__.load({
      */
     var inject = ["slots", "layout"];
 
-    var WEB_URL_KEY = "@starry/dsh-plugin/web-url";
-    var DEFAULT_WEB_URL = "http://127.0.0.1:6193/";
+    var WEB_URL_KEY = "@starry/dsh-plugin/web-url:v2";
+    var LEGACY_WEB_URL_KEY = "@starry/dsh-plugin/web-url";
+    var DEFAULT_WEB_URL = "https://dustarry.com/";
+    var LEGACY_DEFAULT_WEB_URL = "http://127.0.0.1:6193/";
     var PROFILE_CACHE_KEY = "@starry/dsh-plugin/profile";
     var profileSnapshot = null;
     var profileListeners = new Set();
@@ -167,8 +169,14 @@ window.__ModuleLoader__.load({
     function destinationUrl(base, path) {
       var url = new URL(base);
       if (!path) return url.href;
-      if (url.hash.startsWith("#/")) url.hash = "#" + path;
-      else url.pathname = path;
+      var target = new URL(path, url.origin);
+      if (target.origin !== url.origin) throw new Error("Starry 网页路径无效");
+      if (url.hash.startsWith("#/")) url.hash = "#" + target.pathname + target.search + target.hash;
+      else {
+        url.pathname = target.pathname;
+        url.search = target.search;
+        url.hash = target.hash;
+      }
       return url.href;
     }
 
@@ -221,22 +229,42 @@ window.__ModuleLoader__.load({
 
     function readWebUrl() {
       try {
-        return validateWebUrl(window.localStorage.getItem(WEB_URL_KEY) || DEFAULT_WEB_URL);
+        var saved = window.localStorage.getItem(WEB_URL_KEY);
+        if (saved) return validateWebUrl(saved);
+        var legacy = window.localStorage.getItem(LEGACY_WEB_URL_KEY);
+        if (!legacy) return DEFAULT_WEB_URL;
+        legacy = validateWebUrl(legacy);
+        return legacy === LEGACY_DEFAULT_WEB_URL ? DEFAULT_WEB_URL : legacy;
       } catch (error) {
         console.warn("Starry webpage preference unavailable:", error.name);
         return DEFAULT_WEB_URL;
       }
     }
 
-    function StarryPanelIcon(props) {
-      return reactJsxRuntime.jsx("svg", {
-        width: props.size || 18, height: props.size || 18, viewBox: "0 0 24 24",
-        fill: "none", stroke: "currentColor", strokeWidth: 1.6, "aria-hidden": true,
-        children: reactJsxRuntime.jsx("path", {
-          d: "M12 3l2.5 6.5L21 12l-6.5 2.5L12 21l-2.5-6.5L3 12l6.5-2.5L12 3z",
-        }),
-      });
+    // Starry's starry_mark.svg (rasterized at 64px) and assets/dock PNGs.
+    // Inline them so DSH's single-file client needs no separate asset server.
+    var panelIconPng = {
+      brand: "iVBORw0KGgoAAAANSUhEUgAAAEAAAABACAYAAACqaXHeAAAAAXNSR0IArs4c6QAAAERlWElmTU0AKgAAAAgAAYdpAAQAAAABAAAAGgAAAAAAA6ABAAMAAAABAAEAAKACAAQAAAABAAAAQKADAAQAAAABAAAAQAAAAABGUUKwAAAKhElEQVR4AeWYe5CWZRmHV6AkxEBFQDkIaGPJQUrELKAGJy1g0uTQjGjZmJNOJKMllqOw2pQ5aaMDVlYjCtYkxOAkmIlEVkKKRtikBIlrEIigYkJSAXVdu9/Nvr37fu93Yvf7w9/M9T2n+zk/z/28uw0N9dW76V7qpk5167ml4/4EUje97RegS92WvqXjAXXuv6HeJ2AoCzCqnotQzQnoy4BfPkyDHnKY2qm6mWpOwHforZqFyxrkiWRKLTqilsqV1u1JhTdgSqUVi9hvJ19q0bm1VC63rqv8UXgW/gu74TLoDtWqGxUPFjBejXpRaV01FSup43GfBCthP7gAsgGugWOgGg2nUrRlvFK5KT8D25hWaeVq7ScUOlxKWO7d0240NMKvYQGoT0EswAXNOQ0NPyZ8DBphGGTpaDJnwAsQ9Q3XgBvVGdpVa2ndl6CU+mBwK2yBTXAHnAPdQc2CmMB1zTkNDT0Iz4MfwUvgKfsSpK+Ip/J82Aa24ZjeDx0iO87TsRR+D/4Jy+AsyNJiMmMBjGfpI2R6Il6FmeDEkxpPQn/kqegw5R396YzidXgCTisxInctFsB4ns6gcB08B+mrMT+vYkeVeUR/DnvA16Ec7cIoFsB4KbnwV8ObcEnC2BNXV/Wm9z+BX4cjyhyJz1dMPkLzypFX6hW4uRzj9rbRGW6GjTCwgs7GYRsTj9C8cjUYw63w9XIrtIed/8jwTuqty929GMcXiDjxfQWMm1eJBmHsqftMJZUOl633cQX8A8LZ9SPeGcrR/Rg56aYCxhdCObKPOG0fIK7THQ5dQWf6FCyFm8DP5KpeiCFUzNMMCg/ChISRA/P9Ludv/DXYOeknCxhfDaVk2/aRXOjLST8PPpGnw0yYD75EnrB/weNwIbhxJWVDK3OsTqJsL/wkw8YBbob4ssswac7yXXfSDxYwbl6ebNO2sxbYCV6bUbk7eVeBJ9U+1kN/KKp3UHIHaHxZEatl5DvYHkXKHaj1H4CjMmy8KpbLPPBrMdKWpWUbi0Ab287SYDJ3Qs+sQvI+BNGHfitTg8h9BDzaGnt83OVjITSMiOW+x3ly8rbhjo1OGU4qlFl+BVyZSE8knpRPnm1oa5t5WkhhY46BL5XtyHtz7BqmU+i9yfq2XkK+u98N8uSuxcD3E78TPF1qNsRAXIzkgtyiAdL222BdbW3LNvPk1dgCnYoYrSM/+vUTOleuZlrdyfDuz08XFEm7ezEBO/bo+Um7CmIgfjjpuCJtmTbaRp5tpE8RWZn6FblZk3PD9kC0aZ+5Oiaj9CLybGBkRlmxrNsLdaJjJ+PVirT9SKQtSy6a+fqJcjUVwyznrD+LPl4jrqOvWA9SY1uFtTzKsZuPEvcExUDckVByd7TRVjvrxtUhWlKe0k0pKz/Y/GCKfu9NlZed9H65CJXKI+2uOrEp4AAdzAYIGTfPMm1cEOtYt1Ktp0LyBC8nHZN/k3jfShvUXgf0DJxvogz1w2YiNMIq8GjHBE8g/gvwvoaMPwyWxQJZx/ybQUdpm+XIK3B2wXA2YUzecFYh/7AFvWhpHPgdvwD8wvOVSHaajjtRdVpL0Pw7rBB3YdL2ybRt24d92edYcAxJnVxIXE2YrLsiaVRJXA86HC4AV3ARrIVdkOygVNxj7VF3V5OTJ9msofxapo22pdpLlrswjukUUI2QLLdN/UMb+W2sk+hfwLfUyQ6CE8F0Xyglvxt0NDtgOzTBX0C/IX+D16ESeY8HgmOQU2EQeE36gOM6EpR9T4MnYWEhTtAsr9RYOABfhK3geAy3duInKRekSzKjyriduQMqwpZUdb+2oVPM0uNkummbYQ24EKHniIwBN2Y6VDW35BW4lUYWg8etliswlPppeS0quQJek2vBTZsAXoPksf8taU93u0oHNA6uAI+eO5AeSHJQxh8GlfQDES/XCdrXEOgGC+AgJPu5j3RVu029Q7KD30Fv6AqfhYFQjnyyJsJcWAX7wAF6H73Dvs0rIeTOm2eZNtpax3zbmAS2mdR4Ei+CtoHv/MVQs3QwTTA50dJO4j9NpMuNnoGh93cvTIGY4AbiIR2mk7BMG4+3dayblg5wCcSkI3yavMEFY69F1XonNdfB9akWHiO9MZVXKuln7PPgIN1NJxYDNh5K5rtQK0A763YG1QmuhN0QbRhq/y2wXJZCTZpLbQeQ1tfIsMN+6YKctE4zOVh3Na6D+T51EjaWaWNaJ/ZBUB8DPXrYRfgb8mLXiTY/d780ktKQVLpo8mxK3I0TMiz8LvB5uyGjLCvrLDJjMg7YCXikPQkxgRHET0+kVxHXZgyoM8GFCPsIm8jzwywtneMlqczjSd+Tyiua9Hm7v2hpi1N8ifJSd+wobDaDA3YR5kH8VTenkG+Zzk3eAu/1+0CNhrgGMWlDX5hb4EhIyydvB6SfvmvI+zt4tXM1ilI7GZ9j9YmCzadzbCzyDxLbchGcTFJOOCZ1KfGB4L/dXFRfjtUQ5RH6T827ID05sg5pDrFFh1It/mAa6fAvLmifRHmb6O3k2OGgNiX/n/EMSU9BsRX1aNrOA+BJSKsvGfeBx1/1huvANmPCEb5G3p3QE9RxLUGbXxfQT+33wBFge44z2onQxfg+xHcH0VY9QlTD9I61WrTExhIchNvSBaQHwIuQdT+T5u8i4SlaCf+BGGCEtjEHkgs4nLT59pGWi53c/Sj/OJE3wHaXQQ8oquWUaPiDohatBfcSdeDhpS3xufohZA3Q8l5wMTwEe8G+khwgvQomg89ZlvqT6fWyr5D2r4LtZ2kGmZ6ukl+G8cy5uzdCOC2ibeQOuqLJxepOOjkwj+0E8I1eD7abnHDEm8ifB/qCcmQfMdlTiHv0L8yp6PXQf5RUNyy2QgxsC/FvwjlwPGTJ+2bZSJgK18MSeAGKTdj2t8FC8NkNFfMpUZ4OPQ2OcW66ICNd7uI2O5EsZ+Sg98HL4CKJxy7r/sYCJkOP9x/hu3AmuHDqZLgBNsFYKFcDMHSRPYWHXZ4EV3UHJCdRSXwvddfCPXAR+LWXlLvtgiTbPC5pkBMfR9kueAjyrmlOE61FsROtOa2xLkR9ESaDn5J+HepFvf8e7/3g+7wbdoIfG7+HZ+GvoE2ePEHeT+VzV2oBXLQvQyP4lM2EkE6zVH9h2+7hGHq4Cj5coidPSJyAp0rY+px55F+BT6Zs+5Ielcqra/JUel8JTm41TIEsB7e4YKPdIkjLq3g5/Bn+DQsgTgzRQ/oKsbsPpTowUur+jWAsTkx/4FVZDr7JJ4GaBXECvtqc0/KXnafnUdgD3vVi3xY60G/AW+B11G4oFPuGoKitKjJOVdc3ZO1smOkLpoF3W0eor/g83ARKzx/aWIi4EJ8D/Ynte7w9BT53aYUfchGVPusARNq8dpPOUy9+aQ09DKdunADj1UrH6PPaIepKL1PhD+Dg98FdMBIqlXfcXRRflmrVh4od6gQ90jeCA2+Cc6EzVKPtVPLjqlbVcpWr7ltPP7bq2i0VfQqfrrGNmqrrOKrVbCo+UW3lQj2dXV1VywLUOnknrnevZQw1L15dO2f066Au9zdWrt4LkPW+x9g6JHzbL0CHrHJOJ0dTJnXT/wArazIvsIqH6wAAAABJRU5ErkJggg==",
+      home: "iVBORw0KGgoAAAANSUhEUgAAABgAAAAYCAYAAADgdz34AAAAAXNSR0IArs4c6QAAAW9JREFUSA3dVW2VAjEMrAQknIRzAA7AwZ0DcLA4OAlIQAISTgISkDDstLN5/aRd7t/1PV7bkMwk2TRxbnAB+ACw028zaNZXE+AN5bqQtI/Q0JDHV+HeARwBbPUj+EP/nRsQbTGAkwAIMtU05QCJuOjAvqaXyAB8zh4u6eDeTQGAbxGQqJ02AOfgjA/9K2EeuMy2U2R/Skwi8B8Ab1dI9t0CiYQ+vIT1DxcALA5+v40DQK+5uvke5SSwMCcS8GPeRoxlOOTIXFW/jGQtAZ25DjoTHG9FwJLNgWq6rahM1w4ZmnJ4jMU1XcmKqEzXDjGSc0wdV/KKa7o1GaFMbof/SMCHkrSMWrR6VEWZm64dyhQVLaMFlpn6q+GqAz5qSrlMbWX0obGF+4e2DwWDXQ747l0tnLAhxXrWZBzy7hWxZgqx7qan0Cnk4tA4RAN+GfS9nTZL4yydFUk8a8W3avMj1rdpc79ymCtgGe5rdo7bovKed24hapcJTLUAAAAASUVORK5CYII=",
+      square: "iVBORw0KGgoAAAANSUhEUgAAABkAAAAYCAYAAAAPtVbGAAAAAXNSR0IArs4c6QAAAZVJREFUSA21VQFxAjEQjIQ6KBJwQB20DqgDcAAOKqESkIAEJCABCdts2IO7NvkmT/szP/lL7nYvl/tNSgMPgCcAewAHAEcA64HwPlcBA8BJ75nEfdEdXgBeiA5g0+HedlE5Nq4cLIm9zJqP2bXxk8k0GQAsc40NiGMN5Le5ixIhWSwjgEUuAx0Ivmpm0rEAYCuiY3BXeUiwCAszDUd07T7tguR/2o5W7pIngDdtbzkz8WoYgA/iGsm7SJ6r3jMnAdxxgzETsBYWcIMhbycdlI/Js9KZ0i+0bMANRkpJncYKUjrsv9nWsuXc93jzC/PeqEmHuuRiwTZKHSg15YBzUq+KL7+Bxw2ZhAWhUatqjaGdaikMB4YGLG+4nexdxpSSs9k26ixWGX4nijXVws7G40bGawYE5cPRtKh5+AHMMpjaifkokCTsmkktk7COdZcRPTrmUpQyFhynXbtHgX28GuN0m3P1/x8VJpN2Y/dJ+2a7pdX+cDIf7xMR+ZuRfzsPfvS1bmRckJmQljqL3TJKQH9euz+68Qu0wKaspA+O7AAAAABJRU5ErkJggg==",
+      profile: "iVBORw0KGgoAAAANSUhEUgAAADAAAAAwCAYAAABXAvmHAAAAAXNSR0IArs4c6QAABDlJREFUaAXFWo1Z3TAMfCOwAR2hG5QNYIN2g7IBbEA3oBswAiMwAiMwgppLpEa+yI5e4pfn73ufncQ/d9JZcgKnU8ciIt9E5EFEfonIk/v91vt3InLTccl9UwGMAnsVkc8BcLZ8iMiLiHzfh2DjaLX0s4h8ZRE3+oH4z41QzhumFv/TAANCsC48AgubjNB+02e14ZclolKJLI6FAfRHxhxqhHslGc33Dg9n5kr3GRaNrI6FUqBrC6kUseF5/+D6oTYufV+tBaC+YPJdwBmAEoEXuTxz3/S1goeefYG2LxYGlQh7YxuJYMM9pdnv6Kgk2HCPZ00ZaP4Q8Aay4v1cztAs6mVzKPgGCUirLd9Ag6824TVqxeND7UsTh8Zms/464+ZsfR5q/jFMqO/CmZWt73hMeg/RlDeHsO1D+Xv5VK/I+nGncOTlbwbGXXqBsmHXRNWDInmh3Auks88eC/aeA9p3+v4q5if54OSIzkf9cvH9dDrR8X2WEcnHET2smdpzekQ3UFN+0qxnN69WF5KoXFCSfRu7kbaMAMJW5scHL5xhMuPQxyeoVMKkaDTtVWJlBNope9Ij3oeZQBkd6pbEy78vqajHajEPROfw1fOPiOCdOCqrb1MUNFL6N1uQ526wsyMCcG8VCL4mEHIvhyagwOPVdQy0r8nrtzUCwBcCUR166UDPTCh8CdGxnmxKcmsE8NHJCr9IFEAC8CAyWlBEHm0SrXksSHriaK/uNQ8ebb/G+Ixcap9DfD/cw4t39B2oSEL66cSPhUEgUXxS8aUpUQZt17SJp2xM7h9D02DVv361oA0Ai9OqLsBe5OEYWxA3gGs1hfyPsT+xwmKjWynreRAA2AQwdI4CA+bAfjlr03pSQwTycp9zh05sIO9tkGoeZyOTVipeY7yOtY+8WDg91tbnmnDOCiCLzcx4hiteq0HMyKhnT5K2oNGzo8OluVGwmfTvFyX3rGZijFXi/lyzS+MeD7cpBM/ysY7EcNUL9BLkXbs5yhgWrglbPX8Qy2aWpL6eANpLFzOq5LVq3yfAujqIKYDMbz1uQdozmBynS/xgfSu3bsjm5rAf/ZfxuvVtBdoLIzh7ZjUR+G9t+p7aI2zy8WSpfQNldWBJJK4iKuHazKw18gR+vhRjbP5sTScEzJsP72RhDI5IIMHVSnP/rJFQ8F6O69LhSYPTZSEn9QJbHYTyluJFp9CM7O1LsW4wpH5rmIXPNJis0CGOCHpG2XVcUIP4DQsS28EbrcATmBiWn1O5dd5Ya/QDWF/2gzc8urF5ASwGImGotbG1Wi0Or9Xm3RUEFus2NA8iAAEy+DeD8Kit4/G1D6D98cNbHRt3/18nF+jdDfVGtHk9ELQBBsQiC0d9sd/6Wt3hXjQdkQxABmzX8AQ8chzwBZMp9CESwYIAVHulhEfwDN4D6C5HjQhPl3uq+dtLA/0H0VcBD7mXNGEAAAAASUVORK5CYII=",
+    };
+
+    function panelIcon(name) {
+      var mask = "url(data:image/png;base64," + panelIconPng[name] + ") center / contain no-repeat";
+      return function StarryPanelIcon(props) {
+        var size = props.size || 18;
+        return reactJsxRuntime.jsx("span", {
+          "aria-hidden": true,
+          style: {
+            display: "inline-block", width: size, height: size, flexShrink: 0,
+            backgroundColor: "currentColor", mask: mask,
+          },
+        });
+      };
     }
+
+    var StarryPanelIcon = panelIcon("brand");
 
     // Desktop's supported guest lease makes Starry a top-level document. OAuth
     // redirects then remain in the same guest and storage partition.
@@ -612,7 +640,7 @@ window.__ModuleLoader__.load({
               reactJsxRuntime.jsx("button", { type: "submit", children: "保存并打开" }),
               reactJsxRuntime.jsx("p", {
                 id: "starry-web-url-help",
-                children: "本机默认使用 6193；也可填写已部署的 Starry 网页地址。无法显示或需要登录时，可在浏览器打开。",
+                children: "默认使用 https://dustarry.com/，也可填写其他 Starry 网页地址。无法显示或需要登录时，可在浏览器打开。",
               }),
               error ? reactJsxRuntime.jsx("p", { role: "alert", children: error }) : null,
             ],
@@ -1388,14 +1416,14 @@ window.__ModuleLoader__.load({
       });
       ctx.slots.inject("sidebar.panellist", function () {
         return ctx.slots.register(
-          { name: "sidebar.panellist", id: "starry", order: 5, label: function () { return "Starry"; } },
+          { name: "sidebar.panellist", id: "starry", order: -4, label: function () { return "Starry"; } },
           StarryPanelIcon,
         );
       });
       [
-        { id: "starry-cluster", label: "星团", path: "/cluster" },
-        { id: "starry-square", label: "广场", path: "/square" },
-        { id: "starry-me", label: "我的", path: "/me" },
+        { id: "starry-cluster", label: "星团", path: "/cluster", icon: panelIcon("home") },
+        { id: "starry-square", label: "广场", path: "/square", icon: panelIcon("square") },
+        { id: "starry-me", label: "我的", path: "/me", icon: panelIcon("profile") },
         { id: "starry-profile", label: "个人中心", path: "/profile" },
       ].forEach(function (entry, index) {
         ctx.slots.inject("main", function () {
@@ -1405,7 +1433,7 @@ window.__ModuleLoader__.load({
         if (entry.id === "starry-profile") return;
         ctx.slots.inject("sidebar.panellist", function () {
           return ctx.slots.register({ name: "sidebar.panellist", id: entry.id,
-            order: 6 + index, label: function () { return entry.label; } }, StarryPanelIcon);
+            order: -3 + index, label: function () { return entry.label; } }, entry.icon);
         });
       });
       ctx.slots.inject("sidebar.footer.action", function () {

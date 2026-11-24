@@ -46,7 +46,7 @@ references 保留；实际命令经 `starry_cli` 执行，不从角色推断 CLI
 DSH 0.2.2 的浏览器宿主支持 `sidebar.panellist` 与 `main` keyed slot。
 Starry 用同一个 `starry` 标识注册侧栏入口和主面板，追加星团、广场、我的，
 底部 `sidebar.footer.action` 头像入口打开个人中心，不修改 DSH 本体。
-网页地址默认 `http://127.0.0.1:6193/`，可在面板的“网页地址”中修改；
+网页地址默认 `https://dustarry.com/`，可在面板的“网页地址”中修改；
 该偏好保存在当前浏览器，不是 Gateway 服务地址，不包含 key 或查询参数。
 当前本机 6193 预览使用 hosted/dev 构建；独立账号版必须指向实际 hosted 构建或部署。
 部署范围由网页构建配置决定，不从 DSH 握手或连接状态推导。

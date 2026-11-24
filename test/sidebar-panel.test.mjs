@@ -8,7 +8,7 @@ const clientSource = readFileSync(new URL("../client/index.js", import.meta.url)
 
 function loadClient(savedUrl, stored = new Map(), desktop = null, runtime = {}) {
   let api;
-  if (savedUrl) stored.set("@starry/dsh-plugin/web-url", savedUrl);
+  if (savedUrl) stored.set("@starry/dsh-plugin/web-url:v2", savedUrl);
   const listeners = new Map();
   const refs = [];
   const cleanups = [];
@@ -556,20 +556,33 @@ test("the panel restores the configured webpage without receiving a gateway key"
   assert.equal(frame.props.sandbox.includes("allow-top-navigation"), false);
 });
 
-test("unsafe stored addresses never become the iframe source", () => {
-  for (const address of [
+test("default and unsafe stored addresses open the online Starry site", () => {
+  for (const address of [undefined,
     "javascript:alert(1)", "https://user:secret@example.com/",
     "https://example.com/?token=secret", "https://example.com/#secret",
   ]) {
     const { registrations } = registerClient(loadClient(address));
     const page = registrations.get("main:starry").renderer();
     const frame = page.props.children.find(child => child?.type === "iframe");
-    assert.equal(frame.props.src, "http://127.0.0.1:6193/");
+    assert.equal(frame.props.src, "https://dustarry.com/");
+  }
+});
+
+test("the old preview default migrates without discarding other saved addresses", () => {
+  for (const [old, explicit, expected] of [
+    ["http://127.0.0.1:6193/", null, "https://dustarry.com/"],
+    ["https://custom.example/", null, "https://custom.example/"],
+    ["http://127.0.0.1:6193/", "http://127.0.0.1:6193/", "http://127.0.0.1:6193/"],
+  ]) {
+    const initial = new Map([["@starry/dsh-plugin/web-url", old]]);
+    const { registrations } = registerClient(loadClient(explicit, initial));
+    const page = registrations.get("main:starry").renderer();
+    assert.equal(page.props.children.at(-1).props.src, expected);
   }
 });
 
 test("three sidebar destinations use real routes and footer selects the registered profile panel", () => {
-  for (const base of ["https://starry.example/", "https://starry.example/#/"]) {
+  for (const base of ["https://dustarry.com/", "http://127.0.0.1:6193/", "https://starry.example/#/"]) {
     const { registrations, ctx } = registerClient(loadClient(base));
     for (const [id, label, route] of [
       ["starry-cluster", "星团", "/cluster"], ["starry-square", "广场", "/square"],
@@ -579,6 +592,7 @@ test("three sidebar destinations use real routes and footer selects the register
       const page = registrations.get(`main:${id}`).renderer();
       const frame = page.props.children.find(child => child?.type === "iframe");
       const url = new URL(frame.props.src);
+      assert.equal(url.origin, new URL(base).origin);
       assert.equal(base.includes("#") ? url.hash : url.pathname,
         base.includes("#") ? `#${route}` : route);
     }
@@ -586,8 +600,7 @@ test("three sidebar destinations use real routes and footer selects the register
     footer.props.onClick();
     assert.equal(ctx.selected, "starry-profile");
     const profile = registrations.get("main:starry-profile").renderer();
-    assert.equal(new URL(profile.props.children.at(-1).props.src).href,
-      base.includes("#") ? "https://starry.example/#/profile" : "https://starry.example/profile");
+    assert.equal(profile.props.children.at(-1).props.src, base + "profile");
   }
 });
 
