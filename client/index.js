@@ -68,10 +68,22 @@ window.__ModuleLoader__.load({
     var MAX_ROLE_ASSETS = 256;
     var LEGACY_DEFAULT_WEB_URL = "http://127.0.0.1:6193/";
     var PROFILE_CACHE_KEY = "@starry/dsh-plugin/profile";
+    var ROLE_PANEL = "starry-character";
+    var SKILL_PANEL = "starry-skills";
+    var SKILLS_CHANGED = "starry-skills-changed";
+    var skillTarget = null;
+    var skillTargetListeners = new Set();
+    var BACKGROUND_PREF = "@starry/dsh-plugin/background:";
+    var ROLE_GROUP_PREF = "@starry/dsh-plugin/role-workspace:";
+    var BACKGROUND_CHANGED = "starry-role-background-changed";
+    var BACKGROUND_REFRESH = 300000;
+    var BACKGROUND_RETRY = 5000;
+    var BACKGROUND_TIMEOUT = 10000;
     var profileSnapshot = null;
     var profileListeners = new Set();
     var hostInstanceId = "dsh-" + Date.now().toString(36) + "-" + Math.random().toString(36).slice(2);
     var startRoleConversation = null;
+    var createRoleConversationFromSession = null;
     var openRoleConversation = null;
     var disconnectRoleAccount = null;
     var cancelRoleConversation = null;
@@ -693,12 +705,56 @@ window.__ModuleLoader__.load({
       ".starry-profile-action img{border-radius:50%;object-fit:cover;flex-shrink:0}",
       ".starry-profile-action span{overflow:hidden;text-overflow:ellipsis;white-space:nowrap}",
       ".starry-profile-action:focus-visible{outline:2px solid var(--dsw-alias-brand-primary)}",
-      ".starry-role-section{width:100%;display:grid;gap:8px}",
-      ".starry-role-section details{border-top:1px solid var(--dsw-alias-border-l2);padding-top:8px}",
-      ".starry-role-section summary{padding:8px;color:var(--dsw-alias-label-secondary);cursor:pointer;font:inherit}",
-      ".starry-role-section button{display:block;width:100%;padding:8px;border:0;border-radius:8px;background:transparent;color:var(--dsw-alias-label-primary);font:inherit;text-align:left;cursor:pointer;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}",
-      ".starry-role-section button:hover{background:var(--dsw-alias-bg-layer-3)}",
-      ".starry-role-section button:focus-visible{outline:2px solid var(--dsw-alias-brand-primary)}",
+      ".starry-sidebar-browser{display:contents}",
+      ".starry-role-section>summary{box-sizing:border-box;height:36px;display:flex;align-items:center;justify-content:flex-end;gap:4px;padding-inline:var(--dsh-sidebar-row-padding) 1px;margin-inline-end:-4px;color:var(--dsw-alias-label-tertiary);cursor:pointer;font:inherit;line-height:20px;list-style:none}",
+      ".starry-role-section-label{flex:1;min-width:0;position:relative;left:-1px}",
+      ".starry-role-add{flex:none;display:inline-flex;align-items:center;justify-content:center;width:28px;height:28px;padding:0;border:0;border-radius:var(--dsw-radius-sm);background:transparent;color:var(--dsw-alias-label-secondary);cursor:pointer}",
+      "@media(hover:hover){.starry-role-add:hover{background:var(--dsw-alias-interactive-bg-hover)}}",
+      ".starry-role-section summary::-webkit-details-marker{display:none}",
+      ".starry-role-section:not([open])>summary .starry-chevron{transform:rotate(-90deg)}",
+      ".starry-role-group>summary,.starry-role-row{box-sizing:border-box;display:flex;align-items:center;gap:var(--dsh-sidebar-label-gap);min-width:0;height:32px;padding:0 8px;padding-inline-start:calc(var(--dsh-sidebar-row-padding) - var(--dsh-sidebar-paint-inset));border-inline:var(--dsh-sidebar-paint-inset) solid transparent;background-clip:padding-box;border-radius:var(--dsw-radius-md);color:var(--dsw-alias-label-primary);font:inherit;cursor:pointer;list-style:none;user-select:none}",
+      ".starry-role-group>summary:hover{background:var(--dsw-alias-interactive-bg-hover)}",
+      ".starry-role-slot{flex:none;width:16px;height:20px;display:inline-flex;align-items:center;justify-content:center;color:var(--dsw-alias-label-tertiary)}",
+      ".starry-role-person{color:var(--dsw-alias-state-business-primary)}",
+      ".starry-role-expand{display:none}",
+      ".starry-role-expand svg{transition:transform 150ms var(--ds-ease-in-out)}",
+      ".starry-role-group[open]>summary .starry-role-expand svg{transform:rotate(90deg)}",
+      ".starry-role-group-label,.starry-role-title{flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;font-size:14px;line-height:20px}",
+      ".starry-role-row{gap:0}",
+      ".starry-role-title{height:100%;margin:0 6px 0 var(--dsh-sidebar-label-gap);padding:0;border:0;background:transparent;color:inherit;text-align:left;cursor:inherit;font-family:inherit}",
+      ".starry-role-row[aria-current=page]{background:var(--dsw-alias-interactive-bg-hover)}",
+      ".starry-role-row[data-archived=true] .starry-role-title{color:var(--dsw-alias-label-caption)}",
+      ".starry-role-actions{flex:none;display:none;align-items:center;gap:13px;height:20px}",
+      ".starry-role-resting{flex:none;display:inline-flex;align-items:center;gap:6px;color:var(--dsw-alias-label-tertiary)}",
+      ".starry-role-time{font-size:10px;line-height:16px;margin-inline-end:-1px}",
+      ".starry-role-menu{display:flex;align-items:center;justify-content:center;width:16px;height:20px;padding:0;border:0;border-radius:var(--dsw-radius-md);background:transparent;color:var(--dsw-alias-label-secondary);cursor:pointer}",
+      ".starry-role-menu:hover{color:var(--dsw-alias-label-primary)}",
+      ".starry-role-menu:disabled{cursor:default;opacity:.5}",
+      ".starry-role-group>summary:has([data-context-menu-trigger][aria-expanded=true]) .starry-role-actions,.starry-role-row:has([data-context-menu-trigger][aria-expanded=true]) .starry-role-actions{display:inline-flex}",
+      ".starry-role-row:has([data-context-menu-trigger][aria-expanded=true]) .starry-role-resting{display:none}",
+      "@media(hover:hover){.starry-role-row:hover{background:var(--dsw-alias-interactive-bg-hover)}.starry-role-row:hover .starry-role-actions{display:inline-flex}.starry-role-row:hover .starry-role-resting{display:none}.starry-role-group>summary:hover .starry-role-person{display:none}.starry-role-group>summary:hover .starry-role-expand,.starry-role-group>summary:hover .starry-role-actions{display:inline-flex}}",
+      "html[data-input-modality=keyboard] .starry-role-row:focus-within{background:var(--dsw-alias-interactive-bg-hover)}",
+      "html[data-input-modality=keyboard] .starry-role-row:focus-within .starry-role-actions,html[data-input-modality=keyboard] .starry-role-group>summary:focus-within .starry-role-actions{display:inline-flex}",
+      "html[data-input-modality=keyboard] .starry-role-row:focus-within .starry-role-resting{display:none}",
+      "@media(hover:none){.starry-role-actions{display:inline-flex}.starry-role-resting{display:none}}",
+      ".starry-role-overflow{display:block;width:100%;height:28px;padding:0 8px 0 calc(var(--dsh-sidebar-row-padding) + 16px + var(--dsh-sidebar-label-gap));border:0;background:transparent;color:var(--dsw-alias-label-tertiary);font:inherit;font-size:12px;text-align:left;cursor:pointer}",
+      ".starry-role-overflow:hover{color:var(--dsw-alias-label-primary)}",
+      ".starry-role-progress{margin:4px var(--dsh-sidebar-row-padding);font-size:12px;color:var(--dsw-alias-label-secondary)}",
+      ".starry-skills{box-sizing:border-box;width:100%;height:100%;overflow:auto;padding:20px 24px;color:var(--dsw-alias-label-primary);font:inherit}",
+      ".starry-skills-toolbar{display:flex;align-items:center;gap:12px;flex-wrap:wrap}",
+      ".starry-skills-toolbar>span,.starry-skills-toolbar>select{flex:1;min-width:120px}",
+      ".starry-skills-toolbar button,.starry-skills-toolbar select{font:inherit;color:inherit;background:var(--dsw-alias-bg-layer-1);border:1px solid var(--dsw-alias-border-l2);border-radius:var(--dsw-radius-md);padding:5px 9px}",
+      ".starry-skills-toolbar button{cursor:pointer}.starry-skills-toolbar button:disabled{opacity:.5;cursor:default}",
+      ".starry-skills-toolbar button:focus-visible,.starry-skills-toolbar select:focus-visible{outline:2px solid var(--dsw-alias-state-business-primary)}",
+      ".starry-skills-note{font-size:12px;color:var(--dsw-alias-label-secondary)}",
+      ".starry-skills-section{margin-top:22px}.starry-skills-section h3{font-size:13px;font-weight:600;margin:0 0 9px}",
+      ".starry-skills-list{border:1px solid var(--dsw-alias-border-l2);border-radius:var(--dsw-radius-md);background:var(--dsw-alias-bg-layer-1);overflow:hidden}",
+      ".starry-skills-row{padding:12px 14px}.starry-skills-row+.starry-skills-row{border-top:1px solid var(--dsw-alias-border-l2)}",
+      ".starry-skills-row-title{display:flex;align-items:center;gap:10px;flex-wrap:wrap;font-size:13px}.starry-skills-row-title>span{font-size:11px;color:var(--dsw-alias-label-secondary)}",
+      ".starry-skills-row p{font-size:12px;line-height:1.6;margin:5px 0;white-space:pre-wrap}.starry-skills-row small{display:block;color:var(--dsw-alias-label-secondary);font-size:11px}",
+      ".starry-skills-path{overflow-wrap:anywhere;margin-top:5px}",
+      "@media(max-width:600px){.starry-skills{padding:16px 12px}}",
+      ".starry-role-section button:focus-visible,.starry-role-section summary:focus-visible{outline:2px solid var(--dsw-alias-state-business-primary);outline-offset:-2px}",
       ".starry-consent-overlay{position:absolute;inset:0;z-index:20;display:flex;align-items:center;justify-content:center;background:var(--dsw-alias-bg-mask);padding:16px;box-sizing:border-box}",
       ".starry-consent-dialog{display:flex;flex-direction:column;width:min(780px,100%);height:min(720px,100%);min-width:0;min-height:0;box-sizing:border-box;background:var(--dsw-alias-bg-layer-1);color:var(--dsw-alias-label-primary);border:1px solid var(--dsw-alias-border-l2);border-radius:12px;overflow:hidden}",
       ".starry-consent-dialog header{display:flex;flex:none;align-items:center;justify-content:space-between;padding:12px 16px;gap:16px}",
@@ -1260,6 +1316,533 @@ window.__ModuleLoader__.load({
       });
     }
 
+    function isRoleSession(session) {
+      return Boolean(session && session.projectionValues
+        && typeof session.projectionValues["starry.role"] === "string");
+    }
+
+    function useRoleSummary(source, sessionId) {
+      return react.useSyncExternalStore(
+        function (listener) { return source.subscribe(listener); },
+        function () { return source.getSnapshot().byId[sessionId]; });
+    }
+
+    function appearance(session) {
+      return isRoleSession(session) ? session.projectionValues["starry.role-appearance"] : null;
+    }
+
+    function RoleWorkspaceIcon() {
+      return reactJsxRuntime.jsxs("svg", {
+        className: "starry-role-group-icon", width: 16, height: 16, viewBox: "0 0 16 16",
+        fill: "none", stroke: "currentColor", strokeWidth: 1, strokeLinecap: "round",
+        strokeLinejoin: "round", "aria-hidden": true, focusable: false,
+        children: [
+          reactJsxRuntime.jsx("circle", { cx: 8, cy: 4.25, r: 2.75,
+            fill: "currentColor", fillOpacity: 0.12 }),
+          reactJsxRuntime.jsx("path", { d: "M3 14v-1a5 5 0 0 1 10 0v1H3Z",
+            fill: "currentColor", fillOpacity: 0.12 }),
+        ],
+      });
+    }
+
+    function RoleAddIcon() {
+      return reactJsxRuntime.jsxs("svg", {
+        width: 16, height: 16, viewBox: "0 0 16 16", fill: "none", stroke: "currentColor",
+        strokeWidth: 1.2, strokeLinecap: "round", strokeLinejoin: "round",
+        "aria-hidden": true, focusable: false,
+        children: [
+          reactJsxRuntime.jsx("circle", { cx: 6.5, cy: 4.25, r: 2.5 }),
+          reactJsxRuntime.jsx("path", { d: "M1.75 14v-1a4.75 4.75 0 0 1 9.5 0v1H1.75Z" }),
+          reactJsxRuntime.jsx("path", { d: "M12.75 1.5v4M10.75 3.5h4" }),
+        ],
+      });
+    }
+
+    function roleWorkspaceGroups(snapshot, workspaceSnapshot, pinned) {
+      var workspacesBySession = new Map();
+      for (var workspace of workspaceSnapshot.items || []) {
+        for (var id of workspace.sessionIds) workspacesBySession.set(id, workspace);
+      }
+      var groups = new Map();
+      var sessions = snapshot.ids.map(function (id) { return snapshot.byId[id]; })
+        .filter(isRoleSession)
+        .sort(function (a, b) {
+          var aCurrentBlank = a.blank && a.retainedBy && a.retainedBy.mainView > 0;
+          var bCurrentBlank = b.blank && b.retainedBy && b.retainedBy.mainView > 0;
+          return Number(Boolean(bCurrentBlank)) - Number(Boolean(aCurrentBlank))
+            || Number(pinned.has(b.id)) - Number(pinned.has(a.id))
+            || (b.updatedAt || 0) - (a.updatedAt || 0);
+        });
+      for (var session of sessions) {
+        var workspace = workspacesBySession.get(session.id);
+        var target = appearance(session);
+        var key = JSON.stringify([workspace ? workspace.workspaceId : session.id,
+          target ? target.library : null, target ? target.id : null]);
+        var group = groups.get(key);
+        if (!group) {
+          group = { key: key, workspaceId: workspace && workspace.workspaceId, path: workspace && workspace.path,
+            title: session.projectionValues["starry.role"], sessions: [] };
+          groups.set(key, group);
+        }
+        group.sessions.push(session);
+      }
+      return Array.from(groups.values());
+    }
+
+    function isDedicatedRoleWorkspace(workspace, snapshot) {
+      return typeof workspace.path === "string"
+        && /\/Starry\/角色工作区\/[a-f0-9]{64}$/.test(workspace.path.replace(/\\/g, "/"))
+        && workspace.sessionIds.every(function (id) { return isRoleSession(snapshot.byId[id]); });
+    }
+
+    function StarryRoleGroup(props) {
+      var group = props.group;
+      var active = group.sessions.find(function (session) {
+        return !props.panelActive && session.retainedBy && session.retainedBy.mainView > 0;
+      });
+      var expanded = react.useState(function () {
+        try { return Boolean(active) || window.localStorage.getItem(ROLE_GROUP_PREF + group.key) !== "closed"; }
+        catch (_) { return true; }
+      });
+      var watermark = react.useState(5);
+      var pending = react.useState(null);
+      var searching = Boolean(props.query && props.query.trim());
+      var canCreate = group.workspaceId && props.useWorkspaceAccess(group.workspaceId, "session/create");
+      react.useEffect(function () {
+        if (active) expanded[1](true);
+      }, [active && active.id]);
+      var index = 0, required = 5;
+      for (var session of group.sessions) {
+        if (session.blank) continue;
+        index++;
+        var activity = props.activity.get(session.id);
+        if (index <= 50 && (activity.running || activity.childrenRunning || activity.pending
+          || activity.completed || session.id === (active && active.id))) required = Math.max(required, index);
+      }
+      if (expanded[0] && required > watermark[0]) watermark[1](required);
+      var limit = expanded[0] ? Math.max(required, watermark[0]) : watermark[0];
+      var count = 0;
+      var visible = group.sessions.filter(function (session) { return session.blank || ++count <= limit; });
+      var hidden = group.sessions.length - visible.length;
+      var task = pending[0];
+      async function create() {
+        if (task && !task.error) return;
+        var requestId = window.crypto.randomUUID();
+        expanded[1](true);
+        pending[1]({ requestId: requestId, message: "正在准备角色…" });
+        try {
+          if (!createRoleConversationFromSession) throw new Error("DSH 会话服务尚未准备好");
+          await createRoleConversationFromSession(group.sessions[0].id, requestId, async function (progress) {
+            pending[1]({ requestId: requestId, message: progress.message,
+              authorizationUrl: progress.authorizationUrl });
+          });
+          expanded[1](true);
+          pending[1](null);
+        } catch (error) {
+          pending[1]({ requestId: requestId, message: error.message || "角色准备失败", error: true });
+        }
+      }
+      return reactJsxRuntime.jsxs("details", {
+        className: "starry-role-group", "data-workspace-id": group.workspaceId, open: searching || expanded[0],
+        onToggle: function (event) {
+          if (searching) return;
+          var open = event.currentTarget.open;
+          expanded[1](open);
+          if (!open) watermark[1](5);
+          try { window.localStorage.setItem(ROLE_GROUP_PREF + group.key, open ? "open" : "closed"); }
+          catch (_) { return; }
+        },
+        children: [
+          reactJsxRuntime.jsxs("summary", {
+            title: group.title + "的默认工作区", "aria-label": group.title + "，" + group.sessions.length + " 个会话",
+            children: [
+              reactJsxRuntime.jsx("span", { className: "starry-role-slot starry-role-person",
+                children: reactJsxRuntime.jsx(RoleWorkspaceIcon, {}) }),
+              reactJsxRuntime.jsx("span", { className: "starry-role-slot starry-role-expand",
+                children: reactJsxRuntime.jsx(primitives.IconTriangleRightFillRegular, {}) }),
+              reactJsxRuntime.jsx("span", { className: "starry-role-group-label", children: group.title }),
+              reactJsxRuntime.jsxs("span", { className: "starry-role-actions",
+                onClick: function (event) { event.stopPropagation(); event.preventDefault(); },
+                children: [
+                  group.workspaceId && group.path && props.renderFactorySlot("contextMenu.button", {
+                    target: { kind: "workspace", value: { workspaceId: group.workspaceId,
+                      path: group.path, displayTitle: group.title, starryGroupKey: group.key } },
+                    label: group.title + "：更多操作", className: "starry-role-menu",
+                  }),
+                  canCreate && reactJsxRuntime.jsx("button", { type: "button", className: "starry-role-menu",
+                    title: "新建会话", "aria-label": group.title + "：新建会话",
+                    disabled: Boolean(task && !task.error),
+                    onClick: function (event) { event.preventDefault(); event.stopPropagation(); void create(); },
+                    children: reactJsxRuntime.jsx(primitives.IconNewChatOutlineRegular, { size: 14 }),
+                  }),
+                ],
+              }),
+            ],
+          }),
+          reactJsxRuntime.jsx("div", { className: "starry-role-group-sessions",
+            children: visible.map(function (session) {
+              var owner = { sessionId: session.id, displayTitle: session.displayTitle };
+              return reactJsxRuntime.jsxs("div", {
+                className: "starry-role-row", title: session.displayTitle,
+                "data-pinned": props.pinned.has(session.id),
+                "data-archived": props.archived.has(session.id),
+                "aria-current": session.id === (active && active.id) ? "page" : undefined,
+                children: [
+                  reactJsxRuntime.jsx("button", {
+                    type: "button", className: "starry-role-title",
+                    disabled: props.archived.has(session.id),
+                    onClick: function () { if (!props.archived.has(session.id)) props.onOpen(session.id); },
+                    children: session.displayTitle,
+                  }),
+                  reactJsxRuntime.jsxs("span", {
+                    className: "starry-role-actions",
+                    onClick: function (event) { event.stopPropagation(); },
+                    children: props.renderFactorySlot("contextMenu.button", {
+                      target: { kind: "session", value: owner },
+                      label: session.displayTitle + "：更多操作", className: "starry-role-menu",
+                    }),
+                  }),
+                  reactJsxRuntime.jsx("span", { className: "starry-role-slot", style: { order: -1 },
+                    children: !session.blank && !props.archived.has(session.id)
+                      ? roleActivityDot(props.activity.get(session.id)) : null }),
+                  !session.blank && reactJsxRuntime.jsxs("span", { className: "starry-role-resting", children: [
+                    reactJsxRuntime.jsx("span", { className: "starry-role-time",
+                      children: props.activity.get(session.id).pending || roleSessionTime(session.updatedAt) }),
+                    props.pinned.has(session.id) && !props.archived.has(session.id)
+                      ? reactJsxRuntime.jsx(primitives.IconPinFillRegular, { size: 12 }) : null,
+                  ] }),
+                ],
+              }, String(session.id));
+            }),
+          }),
+          count > required ? reactJsxRuntime.jsx("button", { type: "button",
+            className: "starry-role-overflow", "aria-expanded": hidden === 0,
+            onClick: function () { watermark[1](hidden === 0 ? required : hidden <= 5 ? Infinity : limit + 5); },
+            children: hidden === 0 ? "收起会话" : "展开剩余 " + hidden + " 个会话",
+          }) : null,
+          task ? reactJsxRuntime.jsx("p", { className: "starry-role-progress",
+            role: task.error ? "alert" : "status", children: task.message }) : null,
+          task && task.authorizationUrl ? reactJsxRuntime.jsx(StarryConsent, {
+            url: task.authorizationUrl, origin: new URL(readWebUrl()).origin,
+            key: task.authorizationUrl,
+            onClose: function () {
+              pending[1]({ requestId: task.requestId, message: "角色准备已取消", error: true });
+              if (cancelRoleConversation) void cancelRoleConversation(task.requestId).catch(function (error) {
+                pending[1]({ requestId: task.requestId, message: error.message, error: true });
+              });
+            },
+            onError: function (error) { pending[1]({ requestId: task.requestId, message: error.message, error: true }); },
+          }) : null,
+        ],
+      });
+    }
+
+    function roleSessionTime(updatedAt) {
+      var time = primitives.relativeTime(updatedAt || Date.now(), Date.now());
+      return time.unit === "now" ? "刚刚" : time.n + ({ minutes: "分钟", hours: "小时",
+        days: "天", months: "个月", years: "年" })[time.unit];
+    }
+
+    function roleActivityDot(activity) {
+      var state = activity.pending ? "warning" : activity.running || activity.childrenRunning
+        ? "ongoing" : activity.completed ? "done" : null;
+      return state ? reactJsxRuntime.jsx("span", {
+        title: activity.pending || (state === "ongoing" ? "运行中" : "已完成"),
+        children: reactJsxRuntime.jsx(primitives.StateDot, { state: state }),
+      }) : null;
+    }
+
+    function StarryRoleSection(props) {
+      var expanded = react.useState(true);
+      var source = props.sessions;
+      var snapshot = react.useSyncExternalStore(
+        function (listener) { return source.subscribe(listener); },
+        function () { return source.getSnapshot(); });
+      var workspaceSource = props.workspaces;
+      var workspaceSnapshot = react.useSyncExternalStore(
+        function (listener) { return workspaceSource.subscribe(listener); },
+        function () { return workspaceSource.getSnapshot(); });
+      var pinned = new Set(workspaceSnapshot.pinnedSessionIds);
+      var archived = new Set(workspaceSnapshot.archivedSessionIds);
+      var statuses = props.useSessionStatus(function (value) { return value; });
+      var panelActive = props.usePanelInfo(function (value) { return value.activePanelId !== null; });
+      var activity = new Map(snapshot.ids.map(function (id) {
+        var session = snapshot.byId[id], status = statuses.get(id);
+        var children = snapshot.projectionsBySession && snapshot.projectionsBySession[id];
+        return [id, { running: status ? status.running : session.running,
+          completed: status && status.completionUnread,
+          pending: status && status.pendingInteraction && ({
+            approval: "等待批准", "plan-review": "等待审核计划", question: "等待回答",
+          })[status.pendingInteraction.kind],
+          childrenRunning: Boolean(children && children.values.subagentCatalog
+            && children.values.subagentCatalog.some(function (child) {
+              var childStatus = statuses.get(child.id);
+              return childStatus ? childStatus.running : snapshot.byId[child.id] && snapshot.byId[child.id].running;
+            })),
+        }];
+      }));
+      var groups = roleWorkspaceGroups(snapshot, workspaceSnapshot, pinned);
+      var query = (props.query || "").trim().toLowerCase();
+      if (query || props.archivedFilter) {
+        groups = groups.map(function (group) {
+          return Object.assign({}, group, { sessions: group.sessions.filter(function (session) {
+            var isArchived = archived.has(session.id);
+            if (props.archivedFilter === "only" && !isArchived
+              || props.archivedFilter === "default" && isArchived) return false;
+            return !query || !session.blank && (
+              [session.id, session.displayTitle, group.title, group.path, session.cwd]
+                .some(function (text) { return typeof text === "string" && text.toLowerCase().includes(query); })
+              || props.contentMatches && props.contentMatches.has(session.id));
+          }) });
+        }).filter(function (group) { return group.sessions.length > 0; });
+      }
+      return reactJsxRuntime.jsxs("details", {
+        className: "starry-role-section", open: Boolean(query) || expanded[0],
+        onToggle: function (event) { if (!query) expanded[1](event.currentTarget.open); },
+        children: [
+          reactJsxRuntime.jsxs("summary", { children: [
+            reactJsxRuntime.jsx("span", { className: "starry-role-section-label", children: "角色" }),
+            reactJsxRuntime.jsx(Chevron, {}),
+            reactJsxRuntime.jsx("button", {
+              type: "button", className: "starry-role-add", title: "新增角色", "aria-label": "新增角色",
+              onClick: function (event) { event.preventDefault(); event.stopPropagation(); props.onSelect(); },
+              children: reactJsxRuntime.jsx(RoleAddIcon, {}),
+            }),
+          ] }),
+          reactJsxRuntime.jsx("div", { className: "starry-role-rows",
+            children: groups.map(function (group) {
+              return reactJsxRuntime.jsx(StarryRoleGroup,
+                Object.assign({}, props, { group: group, pinned: pinned, archived: archived,
+                  activity: activity, panelActive: panelActive }), group.key);
+            }),
+          }),
+        ],
+      });
+    }
+
+    function StarryRoleSidebar(props) {
+      var snapshot = props.useSessions(function (value) { return value; });
+      var workspaceSnapshot = props.useWorkspaces(function (value) { return value; });
+      var partition = react.useMemo(function () {
+        var ids = snapshot.ids.filter(function (id) { return !isRoleSession(snapshot.byId[id]); });
+        return {
+          sessions: Object.assign({}, snapshot, { ids: ids,
+            byId: Object.fromEntries(ids.filter(function (id) { return snapshot.byId[id]; })
+              .map(function (id) { return [id, snapshot.byId[id]]; })) }),
+          workspaces: Object.assign({}, workspaceSnapshot, {
+            items: workspaceSnapshot.items.filter(function (workspace) {
+              return !isDedicatedRoleWorkspace(workspace, snapshot);
+            }).map(function (workspace) {
+              return Object.assign({}, workspace, { sessionIds: workspace.sessionIds.filter(function (id) {
+                return !isRoleSession(snapshot.byId[id]);
+              }) });
+            }),
+          }),
+        };
+      }, [snapshot, workspaceSnapshot]);
+      var view = props.useStore(function (value) { return value; });
+      var query = react.useState("");
+      var matches = react.useState({ query: "", ids: new Set() });
+      var latest = react.useRef(null);
+      latest.current = { snapshot: snapshot, workspaces: workspaceSnapshot, view: view, query: query[0] };
+      var actions = react.useMemo(function () {
+        var wrapped = Object.assign({}, props.actions);
+        ["retainAccountKeys", "syncSessionOrders", "setSessionOrder", "setOrderBy"].forEach(function (name) {
+          wrapped[name] = function () {
+            var current = latest.current;
+            return partitionOrderActions(props.actions, current.snapshot, current.workspaces, current.view)[name]
+              .apply(null, arguments);
+          };
+        });
+        return wrapped;
+      }, [props.actions]);
+      var alive = react.useRef(true);
+      react.useEffect(function () {
+        alive.current = true;
+        return function () { alive.current = false; };
+      }, []);
+      var searchSessions = react.useMemo(function () {
+        return async function (text, signal) {
+          var result = await props.searchSessions(text, signal);
+          var source = latest.current.snapshot;
+          if (!signal.aborted && alive.current && latest.current.query.trim() === text) {
+            matches[1]({ query: text, ids: new Set(result.items.filter(function (item) {
+              return isRoleSession(source.byId[item.sessionId]);
+            }).map(function (item) { return item.sessionId; })) });
+          }
+          return Object.assign({}, result, { items: result.items.filter(function (item) {
+            return !isRoleSession(source.byId[item.sessionId]);
+          }) });
+        };
+      }, [props.searchSessions]);
+      var nativeProps = Object.assign({}, props, {
+        useSessions: function (select) { return select(partition.sessions); },
+        useWorkspaces: function (select) { return select(partition.workspaces); },
+        actions: actions,
+        renderSlot: function (slot) {
+          var args = Array.from(arguments);
+          args[0] = props.aliases.get(slot) || slot;
+          return props.renderSlot.apply(null, args);
+        },
+        searchSessions: searchSessions,
+        open: function (id) { query[1](""); props.open(id); },
+      });
+      // Capture the existing search controls without changing their handlers,
+      // markup or focus behavior. The native component owns the query itself.
+      return reactJsxRuntime.jsxs("div", {
+        className: "starry-sidebar-browser",
+        onChangeCapture: function (event) {
+          if (event.target.tagName === "INPUT"
+            && event.target.placeholder === props.t("search.placeholder")) {
+            var text = event.target.value.replace(/\0/g, ""), end = 500;
+            if (text.length > end && /[\uD800-\uDBFF]/.test(text[end - 1])) end--;
+            query[1](text.slice(0, end));
+          }
+        },
+        onKeyDownCapture: function (event) {
+          if (event.key === "Escape" && event.target.tagName === "INPUT"
+            && event.target.placeholder === props.t("search.placeholder")) query[1]("");
+        },
+        onClickCapture: function (event) {
+          var button = event.target.closest("button");
+          if (button && button.getAttribute("aria-label") === props.t("search.clear")) query[1]("");
+        },
+        children: [
+          props.wide ? reactJsxRuntime.jsx(StarryRoleSection, Object.assign({}, props.roleProps, {
+            query: query[0], archivedFilter: view.archivedFilter || "default",
+            contentMatches: matches[0].query === query[0].trim() ? matches[0].ids : new Set(),
+            useSessionStatus: props.useSessionStatus, useWorkspaceAccess: props.useWorkspaceAccess,
+            usePanelInfo: props.usePanelInfo, renderFactorySlot: props.renderFactorySlot,
+          })) : null,
+          reactJsxRuntime.jsx(props.nativeComponent, nativeProps),
+        ],
+      });
+    }
+
+    function partitionOrderActions(actions, snapshot, workspaces, view) {
+      var accounted = new Set(workspaces.items.flatMap(function (workspace) { return workspace.sessionIds; }));
+      var members = Object.fromEntries(workspaces.items.map(function (workspace) {
+        return [workspace.workspaceId, workspace.sessionIds];
+      }));
+      members[""] = snapshot.ids.filter(function (id) { return !accounted.has(id); });
+      members.__flat_session_order__ = snapshot.ids;
+      function complete(key, visibleOrder) {
+        var ids = members[key] || [], allowed = new Set(ids);
+        var saved = view.sessionOrderByAccount[key] || [];
+        var baseline = saved.filter(function (id) {
+          return allowed.has(id) || snapshot.phase !== "ready" || workspaces.phase !== "ready";
+        });
+        var present = new Set(baseline);
+        ids.filter(function (id) { return !present.has(id); })
+          .sort(function (a, b) {
+            return ((snapshot.byId[b] || {}).updatedAt || 0) - ((snapshot.byId[a] || {}).updatedAt || 0);
+          }).forEach(function (id) { baseline.push(id); });
+        var visible = new Set(visibleOrder), cursor = 0;
+        return baseline.map(function (id) { return visible.has(id) ? visibleOrder[cursor++] : id; });
+      }
+      function all(orders) {
+        var keys = new Set(Object.keys(members));
+        if (workspaces.phase !== "ready") Object.keys(view.sessionOrderByAccount).forEach(function (key) {
+          keys.add(key);
+        });
+        return Object.fromEntries(Array.from(keys).map(function (key) {
+          return [key, complete(key, orders[key] || [])];
+        }));
+      }
+      return Object.assign({}, actions, {
+        retainAccountKeys: function () { actions.retainAccountKeys(Object.keys(members)); },
+        syncSessionOrders: function (orders) { actions.syncSessionOrders(all(orders)); },
+        setSessionOrder: function (key, order, initial) {
+          actions.setSessionOrder(key, complete(key, order), all(initial));
+        },
+        setOrderBy: function (mode, initial) { actions.setOrderBy(mode, all(initial)); },
+      });
+    }
+
+    function registerPartitionedSidebar(sidebarCtx, roleProps) {
+      var slots = sidebarCtx.slots, owner = null, disposeComposition = null, sequence = 0;
+      function compose(native) {
+        var aliases = new Map(), subscriptions = [];
+        var prefix = "@starry/dsh-plugin/sidebar/" + (++sequence) + "/";
+        function childrenOf(entry) {
+          var declarations = {};
+          Object.entries(entry.children || {}).forEach(function (pair) {
+            var alias = prefix + pair[0];
+            aliases.set(pair[0], alias);
+            declarations[alias] = pair[1];
+          });
+          return declarations;
+        }
+        var dispose = slots.register({
+          name: "sidebar.workspaces", priority: (native.options.priority || 0) - 10,
+          store: native.store, locale: native.locale, inject: native.inject, children: childrenOf(native),
+        }, function (props) {
+          return reactJsxRuntime.jsx(StarryRoleSidebar, Object.assign({}, props, {
+            nativeComponent: native.component, aliases: aliases, roleProps: roleProps,
+          }));
+        });
+        function watch(name) {
+          var entries = new Map();
+          function sync() {
+            var current = new Set(slots.entriesOfSlot(name));
+            entries.forEach(function (release, entry) {
+              if (!current.has(entry)) { release(); entries.delete(entry); }
+            });
+            current.forEach(function (entry) {
+              if (entries.has(entry)) return;
+              var children = childrenOf(entry);
+              var release = slots.register(Object.assign({}, entry.options, {
+                name: aliases.get(name), inject: entry.inject, store: entry.store,
+                locale: entry.locale, children: children,
+              }), function (props) {
+                return reactJsxRuntime.jsx(entry.component, Object.assign({}, props, {
+                  renderSlot: function (slot) {
+                    var args = Array.from(arguments);
+                    args[0] = aliases.get(slot) || slot;
+                    return props.renderSlot.apply(null, args);
+                  },
+                }));
+              });
+              var childrenCleanups = Object.keys(entry.children || {}).map(watch);
+              entries.set(entry, function () {
+                childrenCleanups.forEach(function (cleanup) { cleanup(); });
+                release();
+              });
+            });
+          }
+          var unsubscribe = slots.subscribe(name, sync);
+          sync();
+          return function () {
+            unsubscribe();
+            entries.forEach(function (release) { release(); });
+            entries.clear();
+          };
+        }
+        Object.keys(native.children).forEach(function (name) { subscriptions.push(watch(name)); });
+        return function () {
+          subscriptions.forEach(function (unsubscribe) { unsubscribe(); });
+          dispose();
+        };
+      }
+      function reconcile() {
+        var native = slots.entries("sidebar.workspaces").find(function (entry) {
+          return entry.children && entry.children["sidebar.workspaces.directoryFlow"];
+        });
+        if (native === owner) return;
+        if (disposeComposition) disposeComposition();
+        owner = native;
+        disposeComposition = native ? compose(native) : null;
+      }
+      sidebarCtx.effect(function () {
+        var unsubscribe = slots.subscribe("sidebar.workspaces", reconcile);
+        reconcile();
+        return function () {
+          unsubscribe();
+          if (disposeComposition) disposeComposition();
+        };
+      });
+    }
+
     /**
      * The module's public surface.
      *
@@ -1274,45 +1857,6 @@ window.__ModuleLoader__.load({
 
     function apply(ctx) {
       ctx.inject(["sessions", "workspaces", "uiWorkspace", "remote", "remote.commands", "connection"], function (operationCtx) {
-        ctx.slots.inject("sidebar.session.action", function () {
-          return ctx.slots.register({ name: "sidebar.session.action", id: "starry-roles", order: 10 },
-            function (props) {
-              var source = operationCtx.sessions.list;
-              var snapshot = react.useState(function () { return source.getSnapshot(); });
-              react.useEffect(function () {
-                return source.subscribe(function () { snapshot[1](source.getSnapshot()); });
-              }, [source]);
-              var list = snapshot[0];
-              var roles = list.ids.map(function (id) { return list.byId[id]; })
-                .filter(function (session) {
-                  return session && session.projectionValues
-                    && typeof session.projectionValues["starry.role"] === "string";
-                });
-              return reactJsxRuntime.jsxs("div", { className: "starry-role-section",
-                children: [
-                  props.children,
-                  reactJsxRuntime.jsxs("details", {
-                    open: true,
-                    children: [
-                      reactJsxRuntime.jsx("summary", { children: props.wide ? "角色" : "✧" }),
-                      reactJsxRuntime.jsx("button", {
-                        type: "button", title: "选择 Starry 角色",
-                        onClick: function () { ctx.layout.selectPanel("starry-me"); },
-                        children: props.wide ? "选择角色开始对话" : "+",
-                      }),
-                      props.wide ? roles.map(function (session) {
-                        return reactJsxRuntime.jsx("button", {
-                          type: "button", key: String(session.id),
-                          onClick: function () { operationCtx.uiWorkspace.openSession(session.id); },
-                          children: session.displayTitle,
-                        });
-                      }) : null,
-                    ],
-                  }),
-                ],
-              });
-            });
-        });
         var alive = true;
         async function command(sessionId, input) {
           if (!alive) throw new Error("DSH 会话服务已断开，请重试");
@@ -1381,6 +1925,30 @@ window.__ModuleLoader__.load({
           });
           return String(sessionId);
         };
+        createRoleConversationFromSession = async function (sourceId, requestId, progress) {
+          var selection = await operationCtx.sessions.using(sourceId, { source: "controllerOperation" },
+            async function (reference) {
+              await reference.ready;
+              var response = await fetch("api/starry.role-selection?session=" + encodeURIComponent(sourceId), {
+                credentials: "same-origin", cache: "no-store",
+              });
+              var result = await response.json().catch(function () { return null; });
+              if (!response.ok || !result || !result.role) {
+                throw new Error(result && result.message || (response.status === 404
+                  ? "请重启 DSH 以加载角色会话读取接口" : "无法读取角色，请重试"));
+              }
+              var workspace = (operationCtx.workspaces.list.getSnapshot().items || [])
+                .find(function (item) { return item.sessionIds.includes(sourceId); });
+              if (!workspace || typeof workspace.workspaceId !== "string" || !workspace.workspaceId) {
+                throw new Error("原会话的工作区不可用，请恢复工作区后重试");
+              }
+              return { role: result.role, workspaceId: workspace.workspaceId };
+            });
+          var sessionId = await startRoleConversation({ role: selection.role, requestId: requestId },
+            progress, selection.workspaceId);
+          openRoleConversation(sessionId);
+          return sessionId;
+        };
         disconnectRoleAccount = async function (intent) {
           var saved = savedConversations();
           var entry = Object.values(saved).find(function (value) {
@@ -1403,10 +1971,20 @@ window.__ModuleLoader__.load({
           return function () {
             alive = false;
             startRoleConversation = null;
+            createRoleConversationFromSession = null;
             openRoleConversation = null;
             disconnectRoleAccount = null;
             cancelRoleConversation = null;
           };
+        });
+      });
+      ctx.inject(["sessions", "workspaces", "uiWorkspace"], function (sidebarCtx) {
+        sidebarCtx.slots.inject("sidebar.workspaces", function () {
+          registerPartitionedSidebar(sidebarCtx, {
+            sessions: sidebarCtx.sessions.list, workspaces: sidebarCtx.workspaces.list,
+            onSelect: function () { ctx.layout.selectPanel("starry-me"); },
+            onOpen: function (id) { sidebarCtx.uiWorkspace.openSession(id); },
+          });
         });
       });
       ctx.slots.inject("main", function () {
