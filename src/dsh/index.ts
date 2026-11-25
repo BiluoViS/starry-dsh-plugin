@@ -55,6 +55,8 @@ import { conversationRole, roleAppearanceProjection, roleProjection } from "./ro
 import { ROLE_BACKGROUND_ROUTE, serveRoleBackground } from "./role-background.js";
 import { ROLE_SELECTION_ROUTE, serveRoleSelection } from "./role-selection.js";
 import { RoleCommands } from "./role-commands.js";
+import { accountLibrary, CatalogReader } from "./catalog-reader.js";
+import { CONVERSATION_CONFIG_ROUTE, ConversationConfig } from "./conversation-config.js";
 import { prepareRoleWorkspace, ROLE_WORKSPACE_ROUTE, type RoleWorkspaceRegistry } from "./role-workspace.js";
 import type { Credentials } from "./oauth.js";
 import type { FrozenRoleStep } from "./local-runtime.js";
@@ -669,6 +671,16 @@ export function apply(ctx: Context, config: Config) {
   };
 
   let roleCommands: RoleCommands | undefined;
+  let conversationConfig: ConversationConfig | undefined;
+  void ctx.inject(["dshHomePath"], stateCtx => {
+    const root = ctx as unknown as { root?: { baseUrl?: string }; baseUrl?: string };
+    const profile = root.root?.baseUrl ?? root.baseUrl;
+    if (!profile?.startsWith("file:")) return;
+    const scoped = stateCtx as unknown as { dshHomePath(): string };
+    const store = new ConversationConfig(scoped.dshHomePath(), fileURLToPath(profile));
+    conversationConfig = store;
+    stateCtx.effect(() => () => { store.dispose(); if (conversationConfig === store) conversationConfig = undefined; });
+  });
   let nativeSkills: NativeSkills | undefined;
   let cliBinary: string | undefined;
   let findAgent: ((id: string) => object | undefined) | undefined;
@@ -691,6 +703,28 @@ export function apply(ctx: Context, config: Config) {
       }): () => void } };
       sessions: { get(id: string): BindableSession | undefined };
     };
+    mediaCtx.effect(() => connection.fetch.register({
+      path: CONVERSATION_CONFIG_ROUTE, methods: ["GET", "POST"], requestBody: "buffered",
+      fetch: request => {
+        const store = conversationConfig;
+        if (!store) return Promise.resolve(Response.json({ message: "本地对话配置不可用" }, { status: 503 }));
+        return store.serve(request, id => sessions.get(id), async (role, signal, sourceId) => {
+          if (!roleCommands) throw new Error("角色授权服务未就绪");
+          const runtime = roleCommands.runtime(role.snapshot.backendId);
+          if (runtime.auth.profileId !== role.snapshot.profileId) throw new Error("角色会话不属于当前 DSH 配置");
+          const locator = sourceId ? `${accountLibrary(role.snapshot.accountId)}#character/${sourceId}`
+            : role.assetLocators.find(item => item.includes("#character/"))!;
+          if (sourceId === null) {
+            const graph = await runtime.configuredGraph(role);
+            const name = graph.payload.assets.find(asset => asset.locator === locator)?.content.name;
+            if (typeof name !== "string" || !name.trim()) throw new Error("本地角色快照缺少名称");
+            return { name, description: "" };
+          }
+          const authorization = await runtime.auth.operation(role.snapshot.accountId, signal);
+          return await new CatalogReader(authorization.request, authorization.signal).personaSource(locator);
+        }, () => adapter.logger.warn("starry: 本地对话配置操作失败"));
+      },
+    }));
     mediaCtx.effect(() => connection.fetch.register({
       path: ROLE_BACKGROUND_ROUTE, methods: ["GET"], requestBody: "buffered",
       fetch: request => {
@@ -818,6 +852,9 @@ export function apply(ctx: Context, config: Config) {
         if (!(step.graph.skills ?? []).some(skill => skill.enabled)) return;
         if (!nativeSkills) throw new Error("DSH 原生 Skill 服务尚未启用，请启用后重新准备");
         await nativeSkills.mount(agent, step, runtime);
+      }, (role, id) => {
+        try { conversationConfig?.initialize(role, id); }
+        catch { adapter.logger.warn("starry: 无法为新角色会话保存默认预设"); }
       });
     roleCommands = controller;
     commandCtx.effect(() => () => {
@@ -905,6 +942,9 @@ export function apply(ctx: Context, config: Config) {
   const stepModels = new WeakMap<AgentLike, string>();
   const roleSteps = new WeakMap<AgentLike, { selection: string; frozen?: FrozenRoleStep;
     budget?: InjectionBudget; recall?: InjectionRecall }>();
+  const turnConfigs = new WeakMap<AbortSignal, { owner: AgentLike; selection: string;
+    state: ReturnType<ConversationConfig["runtime"]> | null;
+    compiled?: Awaited<ReturnType<ConversationConfig["compile"]>> }>();
 
   const on = ctx.on as (event: string, listener: (...args: any[]) => unknown) => unknown;
 
@@ -915,8 +955,8 @@ export function apply(ctx: Context, config: Config) {
   // so switching cards mid-session is recorded without any work here.
   on("system-prompt/assemble", async (assembly: any, context: any, next: any) => {
     const result = await next();
+    const agent = context?.agent as AgentLike | undefined;
     try {
-      const agent = context?.agent as AgentLike | undefined;
       // No agent means a diagnostic assembly, not a model request: injecting a
       // persona into it would misreport what an agent would actually send.
       if (agent === undefined || result === undefined || result === null) return result;
@@ -935,6 +975,7 @@ export function apply(ctx: Context, config: Config) {
       // workspace resources. Neither route may fall back into the other.
       const role = conversationRole(agent.session);
       let card: ResolvedCard | null;
+      let configured: Awaited<ReturnType<ConversationConfig["compile"]>> | undefined;
       if (role !== null) {
         const active = source();
         const step: { selection: string; frozen?: FrozenRoleStep; budget?: InjectionBudget; recall?: InjectionRecall } = {
@@ -942,14 +983,38 @@ export function apply(ctx: Context, config: Config) {
           recall: recallFields(active),
         };
         roleSteps.set(agent, step);
+        const store = conversationConfig;
+        const signal = context.signal instanceof AbortSignal ? context.signal : undefined;
+        let turn = signal ? turnConfigs.get(signal) : undefined;
+        if (store && (!turn || turn.owner !== agent || turn.selection !== step.selection)) {
+          turn = { owner: agent, selection: step.selection, state: null };
+          if (signal) turnConfigs.set(signal, turn);
+          try { turn.state = store.runtime(role, agent.id); }
+          catch { adapter.logger.warn("starry: 无法读取本次会话配置"); }
+        }
         if (!roleCommands) throw new Error("DSH 插件授权服务尚未准备好");
         const runtime = roleCommands.runtime(role.snapshot.backendId);
-        step.frozen = await runtime.beginStep(role);
-        if ((step.frozen.graph.skills ?? []).some(skill => skill.enabled)) {
+        const frozen = await runtime.beginStep(role);
+        if ((frozen.graph.skills ?? []).some(skill => skill.enabled)) {
           if (!nativeSkills) throw new Error("DSH 原生 Skill 服务尚未启用");
-          await nativeSkills.mount(agent, step.frozen, runtime);
+          await nativeSkills.mount(agent, frozen, runtime);
+        } else {
+          await nativeSkills?.remove(agent);
         }
-        card = (await runtime.resolve(step.frozen, { model })).card;
+        card = (await runtime.resolve(frozen, { model })).card;
+        if (card && store && turn?.state && (turn.state.config.preset || turn.state.config.persona)) {
+          try {
+            configured = turn.compiled ??= await store.compile(turn.state.config, turn.state.defaults, card.name);
+            if (configured.warnings.length) adapter.logger.warn(`starry: 对话配置有 ${configured.warnings.length} 条展开或正则提示`);
+          } catch {
+            configured = undefined;
+            adapter.logger.warn("starry: 对话配置编译失败，保留原角色注入");
+          }
+          runtime.assertStep(frozen);
+          signal?.throwIfAborted();
+          if (JSON.stringify(conversationRole(agent.session)) !== step.selection) return result;
+        }
+        step.frozen = frozen;
       } else {
         card = await fetchCardForWorkspace(agent, model);
       }
@@ -957,14 +1022,21 @@ export function apply(ctx: Context, config: Config) {
       // MUST sanitise: section text goes through strict `{{variable}}`
       // interpolation, and a card's `{{char}}` would throw and take the whole
       // agent's prompt down. See `sanitizeCardText`.
-      const { text, warnings } = sanitizeCardText(card.systemText, card.name);
+      const { text, warnings } = sanitizeCardText(card.systemText, card.name, configured?.user);
       for (const warning of warnings) {
         adapter.logger.warn(`starry: card "${card.name}": ${warning}`);
       }
-      if (text.trim().length === 0) return result;
-      result.sections.push({ name: "starry:character-card", text });
+      if (text.trim()) result.sections.push({ name: "starry:character-card", text, interpolate: false });
+      if (configured?.description.trim()) result.sections.push({
+        name: "starry:user-persona", text: `【用户人设：${configured.user}】\n${configured.description}`, interpolate: false,
+      });
+      const extras = configured?.blocks.map(block => block.text).filter(text => text.trim()).join("\n\n");
+      if (extras) result.sections.push({ name: "starry:conversation-preset", text: extras, interpolate: false });
       return result;
     } catch (error) {
+      if (agent !== undefined && roleSteps.has(agent)) {
+        await nativeSkills?.remove(agent).catch(() => undefined);
+      }
       adapter.logger.warn(`starry: card section threw: ${message(error)}; system prompt unchanged`);
       return result;
     }

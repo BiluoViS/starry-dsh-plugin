@@ -78,8 +78,9 @@ test("Gateway receives workspace only; role seams use the session snapshot local
     );
   }
   assert.match(code, /const role = conversationRole\(agent.session\)/);
-  assert.match(code, /step\.frozen = await runtime\.beginStep\(role\)/);
-  assert.match(code, /runtime\.resolve\(step\.frozen, \{ model \}\)/);
+  assert.match(code, /await runtime\.beginStep\(role\)/);
+  assert.match(code, /step\.frozen = frozen/);
+  assert.match(code, /runtime\.resolve\(frozen, \{ model \}\)/);
   assert.match(code, /JSON\.stringify\(role\) !== frozenStep\.selection/);
   assert.match(code, /\.resolve\(frozenStep\.frozen, request\)/);
   for (const body of bodies) assert.equal(/assetLocators|snapshot/.test(body), false);

@@ -1,7 +1,8 @@
 import type { BindableSession } from "./inject.js";
 import { LocalRoleRuntime } from "./local-runtime.js";
 import { ApiError, AuthorizationRequired, PluginOAuth, backendOrigin, type Credentials } from "./oauth.js";
-import { parseConversationRole, parseRoleSelection, ROLE_RECORD, type PreparedConversationRole, type RoleSelection } from "./role.js";
+import { parseConversationRole, parseRoleSelection, ROLE_RECORD, type ConversationRole,
+  type PreparedConversationRole, type RoleSelection } from "./role.js";
 import type { FrozenRoleStep } from "./local-runtime.js";
 import { RoleBackgroundCache } from "./background-cache.js";
 
@@ -50,6 +51,7 @@ export class RoleCommands {
     private readonly clientId: string,
     private readonly append: (session: BindableSession, type: string, data: unknown) => Promise<void>,
     private readonly prepareSkills?: (agent: object, step: FrozenRoleStep, runtime: LocalRoleRuntime) => Promise<void>,
+    private readonly initializeConversation?: (role: ConversationRole, id: string) => void,
   ) {
     this.backgrounds = new RoleBackgroundCache(dshHome, profileId);
   }
@@ -179,6 +181,9 @@ export class RoleCommands {
         signal?.throwIfAborted();
         committed.controller.signal.throwIfAborted();
         if (!isCommittedRequest(agent.session, input.requestId)) {
+          if (!agent.session.snapshotEvents().some(event => event.type === ROLE_RECORD)) {
+            this.initializeConversation?.(role, agent.id);
+          }
           await this.append(agent.session, ROLE_RECORD, role);
         }
         })();

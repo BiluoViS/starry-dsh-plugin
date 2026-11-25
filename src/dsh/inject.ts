@@ -102,13 +102,12 @@ export function wrapEntryText(entry: ResolvedEntry): string {
  * @param cardName - value for `{{char}}`.
  * @returns the sanitised text plus one warning per neutralised placeholder.
  */
-export function sanitizeCardText(text: string, cardName: string): { text: string; warnings: string[] } {
+export function sanitizeCardText(text: string, cardName: string, userName = USER_PLACEHOLDER_VALUE): { text: string; warnings: string[] } {
   const warnings: string[] = [];
   // Case-insensitive: cards in the wild write {{Char}} / {{USER}} too, and the
   // host's variable grammar is lowercase-only, so those would throw as well.
   let result = text
-    .replace(/\{\{\s*char\s*\}\}/gi, cardName)
-    .replace(/\{\{\s*user\s*\}\}/gi, USER_PLACEHOLDER_VALUE);
+    .replace(/\{\{\s*(char|user)\s*\}\}/gi, (_, name: string) => name.toLowerCase() === "char" ? cardName : userName);
 
   // Collapse remaining groups innermost-first: a nested `{{a{{b}}}}` would
   // otherwise leave a stray pair behind and still throw at render time.

@@ -7,6 +7,8 @@
 - 普通会话提交 `workspacePath`、可选 `workspaceId` 与本步可信 `model`，Gateway 按默认 profile 或工作区路径最长段前缀选择资源。用户从 Starry 角色详情开始对话时，新建正常 DSH 会话，后台通过现有 OAuth 与 `reading/catalog` 完整读取并核验资源，发布本插件的不可变快照后，用 `/starry-role` 写入 V2 `plugin:starry/role` 记录。角色会话只使用记录选定的本地快照与 Dart JS 核心，不回退 Gateway 或工作区默认选择。
 - DSH 不保存独立的 session ID → resource ID 映射，不提供默认角色配置。角色记录是会话的唯一选择来源，`starry.role` 投影仅用于侧栏展示与归类；侧栏在工作区上方展示角色入口及角色会话，点击恢复正常会话。角色会话不在工作区列表重复展示，但必须保留运行时工作区归属。无角色投影的普通会话不能按名称归到角色区。
 - `system-prompt/assemble` 承载角色卡；`agent/pre-step` 承载世界书条目。
+- 角色会话可从原生「对话配置」页签（空白会话从行菜单）管理本地配置。只读实际角色记录确定作用域，以宿主回合信号冻结已应用版本。预览与实际组装共享本地 Dart worker，新增段落使用官方 `interpolate: false`。不得改写世界书历史、普通会话或输入框内部状态。
+- 「对话配置」显示时，在当前会话容器内隐藏原生输入座位及聊天宽度拖拽条；返回对话恢复。官方 0.2.2-rc.3 的 `.kiGsTW_widthHandle` 会跨越配置页按钮，不能只隐藏输入框而保留拖拽层。配置内容从页面顶部开始排列。
 - 世界书条目必须作为带 `source.kind = "starry"` 的 `user/message` 会话事件进入宿主日志；角色卡必须进入 `starry:character-card` section。
 - 所有注入失败均 fail-open：不注入，但不得阻断正常对话。
 - 对话内容不离开本机；插件不读取 LLM key。

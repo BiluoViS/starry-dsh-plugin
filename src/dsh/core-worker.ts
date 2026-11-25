@@ -7,11 +7,16 @@ export interface SnapshotPayload {
   assets: { locator: string; content: Record<string, unknown> }[];
 }
 
+export interface LocalPromptResult {
+  texts: string[];
+  warnings: string[];
+}
+
 export class InjectionCoreWorker {
   private worker: Worker | undefined;
   private sequence = 0;
   private pending = new Map<number, {
-    resolve: (result: ResolveInjectionsResult) => void;
+    resolve: (result: unknown) => void;
     reject: (error: Error) => void;
     timer: ReturnType<typeof setTimeout>;
   }>();
@@ -22,11 +27,33 @@ export class InjectionCoreWorker {
   ) {}
 
   async resolve(snapshot: SnapshotPayload, request: ResolveInjectionsRequest): Promise<ResolveInjectionsResult> {
-    const input = JSON.stringify({ snapshot, request });
+    const result = await this.call({ snapshot, request }) as ResolveInjectionsResult;
+    if (typeof result !== "object" || result === null || !Array.isArray(result.entries) ||
+        (result.card !== null && (typeof result.card?.name !== "string" || typeof result.card?.systemText !== "string")) ||
+        result.entries.some(entry => typeof entry?.book !== "string" || typeof entry.uid !== "string" ||
+          typeof entry.content !== "string" || (entry.key !== undefined && typeof entry.key !== "string") ||
+          !Number.isInteger(entry.insertionOrder))) {
+      throw new Error("Starry core returned invalid output");
+    }
+    return result;
+  }
+
+  async prompt<T extends { texts: string[] }>(localPrompt: T): Promise<LocalPromptResult> {
+    const result = await this.call({ localPrompt }) as LocalPromptResult;
+    if (!Array.isArray(result?.texts) || result.texts.length !== localPrompt.texts.length ||
+        result.texts.some(text => typeof text !== "string") || !Array.isArray(result.warnings) ||
+        result.warnings.some(warning => typeof warning !== "string")) {
+      throw new Error("Starry core returned invalid prompt output");
+    }
+    return result;
+  }
+
+  private async call(data: object): Promise<unknown> {
+    const input = JSON.stringify(data);
     if (Buffer.byteLength(input) > 32 << 20) throw new Error("Starry snapshot exceeds core limit");
     const worker = this.worker ?? this.start();
     const id = ++this.sequence;
-    return await new Promise<ResolveInjectionsResult>((resolve, reject) => {
+    return await new Promise<unknown>((resolve, reject) => {
       const timer = setTimeout(() => this.reset(new Error("Starry core timed out")), this.timeoutMs);
       this.pending.set(id, { resolve, reject, timer });
       worker.ref();
@@ -48,15 +75,7 @@ export class InjectionCoreWorker {
         if (envelope.ok !== true) {
           throw new Error(typeof envelope.error?.kind === "string" ? envelope.error.kind : "Starry core rejected input");
         }
-        const result = envelope.result;
-        if (typeof result !== "object" || result === null || !Array.isArray(result.entries) ||
-            (result.card !== null && (typeof result.card?.name !== "string" || typeof result.card?.systemText !== "string")) ||
-            result.entries.some((entry: any) => typeof entry?.book !== "string" || typeof entry.uid !== "string" ||
-              typeof entry.content !== "string" || (entry.key !== undefined && typeof entry.key !== "string") ||
-              !Number.isInteger(entry.insertionOrder))) {
-          throw new Error("Starry core returned invalid output");
-        }
-        pending.resolve(result);
+        pending.resolve(envelope.result);
       } catch (error) {
         pending.reject(error instanceof Error ? error : new Error("Starry core invalid response"));
       }

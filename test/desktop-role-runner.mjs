@@ -177,6 +177,40 @@ try {
   }));
   const first = await assembly();
   assert.match(first.sections.find(section => section.name === "starry:character-card").text, /PERSONA_LOCAL_ONLY/);
+  const configRoute = fetchRoutes.get("/api/starry.conversation-config");
+  assert.ok(configRoute);
+  const configUrl = `http://localhost/api/starry.conversation-config?session=${session.id}`;
+  const localConfigView = await (await configRoute.fetch(new Request(configUrl))).json();
+  const localConfig = { persona: { name: "第一人设", description: "{{user}} 的本地人设" },
+    preset: { name: "本地预设", blocks: [{ name: "演绎", text: "{{char}} 与 {{user}}。{{unknown-dsh-macro}}", enabled: true }] },
+    rules: [], variables: [], replies: [] };
+  const applyConfig = async revision => {
+    const response = await configRoute.fetch(new Request(configUrl, {
+      method: "POST", headers: { "content-type": "application/json" },
+      body: JSON.stringify({ action: "apply", selection: localConfigView.selection, revision, value: localConfig }),
+    }));
+    assert.equal(response.status, 200);
+    return await response.json();
+  };
+  const configured = await applyConfig(localConfigView.sessionRevision);
+  const authorizedFetch = globalThis.fetch;
+  try {
+    globalThis.fetch = async () => assert.fail("configuration preview must use the local role snapshot");
+    const response = await configRoute.fetch(new Request(configUrl, {
+      method: "POST", headers: { "content-type": "application/json" },
+      body: JSON.stringify({ action: "preview", selection: localConfigView.selection }),
+    }));
+    assert.equal(response.status, 200);
+    assert.equal((await response.json()).user, "第一人设");
+  } finally { globalThis.fetch = authorizedFetch; }
+  const turn = new AbortController().signal;
+  const rendered = renderPrompt(await assembly(turn));
+  assert.match(rendered, /第一人设 的本地人设/);
+  assert.match(rendered, /\{\{unknown-dsh-macro\}\}/, "literal plugin sections bypass official strict interpolation");
+  localConfig.persona.name = "下一轮人设";
+  await applyConfig(configured.sessionRevision);
+  assert.match(renderPrompt(await assembly(turn)), /第一人设/);
+  assert.match(renderPrompt(await assembly(new AbortController().signal)), /下一轮人设/);
   const repairSession = Session.create("starry-repair-session");
   appendPluginRecord(repairSession, ROLE_RECORD, {
     version: 1, title: "Unprepared", assetLocators: ["local#character/old"],

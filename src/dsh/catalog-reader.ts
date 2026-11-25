@@ -146,6 +146,20 @@ export class CatalogReader {
     return version(data);
   }
 
+  async personaSource(locator: string): Promise<{ name: string; description: string }> {
+    const target = locatorTarget(locator);
+    if (target.type !== "character") throw new Error("用户人设只能从角色卡生成");
+    const before = await this.currentVersion(locator);
+    await this.checkAccess([locator]);
+    const card = await this.readContent(catalogPath(locator));
+    if (card.metadata.id !== target.id || version(card.metadata) !== before ||
+        await this.currentVersion(locator) !== before) throw new Error("角色卡已变化");
+    await this.checkAccess([locator]);
+    if (typeof card.content.name !== "string" || typeof card.content.description !== "string")
+      throw new Error("角色卡缺少名称或描述");
+    return { name: card.content.name, description: card.content.description };
+  }
+
   async checkAccess(locators: string[]): Promise<{ type: string; id: string }[]> {
     const covered = new Map<string, { type: string; id: string }>();
     for (const locator of locators) {
