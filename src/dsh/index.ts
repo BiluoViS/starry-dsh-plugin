@@ -24,6 +24,7 @@
  * The middleware must never break the user's conversation.
  */
 import { homedir } from "node:os";
+import { createHash } from "node:crypto";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import z from "@deepseek-ai/schemastery";
@@ -58,6 +59,8 @@ import { prepareRoleWorkspace, ROLE_WORKSPACE_ROUTE, type RoleWorkspaceRegistry 
 import type { Credentials } from "./oauth.js";
 import type { FrozenRoleStep } from "./local-runtime.js";
 import { NativeSkills } from "./native-skills.js";
+import { WebReleaseCache } from "./web-release.js";
+import { WEB_PREVIEW_ROUTE, WebPreview } from "./web-preview.js";
 import { registerCliTool } from "./cli-tool.js";
 import { SKILL_CATALOG_ROUTE, serveSkillCatalog, listHostSessionSkills,
   type HostSkillSummary, type HostSkillServices, type HostSkillPresets } from "./skill-catalog.js";
@@ -366,6 +369,24 @@ export function apply(ctx: Context, config: Config) {
     on: ctx.on.bind(ctx) as AdapterCtx["on"],
     logger: ctx.logger,
   };
+  void ctx.inject(["connection", "dshHomePath"], webCtx => {
+    const root = ctx as unknown as { root?: { baseUrl?: string }; baseUrl?: string };
+    const profile = root.root?.baseUrl ?? root.baseUrl;
+    if (!profile?.startsWith("file:")) return;
+    const { connection, dshHomePath } = webCtx as unknown as {
+      dshHomePath(...segments: string[]): string;
+      connection: { fetch: { register(route: {
+        path: string; methods: string[]; requestBody: "buffered"; fetch(request: Request): Promise<Response>;
+      }): () => void } };
+    };
+    const profileKey = createHash("sha256").update(fileURLToPath(profile)).digest("hex");
+    const preview = new WebPreview(new WebReleaseCache(dshHomePath("starry", profileKey, "web-release")));
+    webCtx.effect(() => connection.fetch.register({
+      path: WEB_PREVIEW_ROUTE, methods: ["GET"], requestBody: "buffered",
+      fetch: request => preview.status(new URL(request.url).searchParams.get("open") === "1"),
+    }));
+    webCtx.effect(() => () => preview.dispose());
+  });
   void ctx.inject(["connection", "workspaceRegistry"], (workspaceCtx) => {
     const { connection, workspaceRegistry } = workspaceCtx as unknown as {
       connection: { fetch: { register(route: {

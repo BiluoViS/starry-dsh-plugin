@@ -552,6 +552,10 @@ window.__ModuleLoader__.load({
         desktop.acquire("@starry/dsh-plugin:" + origin).then(function (value) {
           acquired = value;
           if (disposed) return desktop.release(value.lease);
+          if (props.readOnly) {
+            leaseState[1](value);
+            return;
+          }
           unsubscribe = desktop.onOpenRequested(value.lease, function (url) {
             var target = new URL(url);
             if (["http:", "https:"].includes(target.protocol) && !target.username && !target.password) {
@@ -601,9 +605,11 @@ window.__ModuleLoader__.load({
       }
       return lease ? reactJsxRuntime.jsx("webview", {
         ref: bindGuest, src: "about:blank#" + lease.lease, partition: lease.partition,
-        allowpopups: "", "data-sidebar-browser-frame": "webview", name: lease.lease,
+        ...(props.readOnly ? {} : { allowpopups: "" }),
+        ...(props.hidden ? { hidden: true, style: { display: "none" } } : {}),
+        "data-sidebar-browser-frame": "webview", name: lease.lease,
         title: props.label || "Starry",
-      }) : reactJsxRuntime.jsx("p", { role: "status", children: "正在打开 Starry…" });
+      }) : props.hidden ? null : reactJsxRuntime.jsx("p", { role: "status", children: "正在打开 Starry…" });
     }
 
     /** A second approved lease shares site storage while keeping the role page alive. */
@@ -690,6 +696,8 @@ window.__ModuleLoader__.load({
       active.current = props.active !== false;
       var deviceControl = react.useRef(null);
       var deviceState = react.useState("");
+      var offlineAvailable = react.useState(false);
+      var offlinePreview = react.useState("");
       var consentState = react.useState(consentSnapshot);
       react.useEffect(function () {
         consentListeners.add(consentState[1]);
@@ -697,6 +705,33 @@ window.__ModuleLoader__.load({
         return function () { consentListeners.delete(consentState[1]); };
       }, []);
       var pageUrl = destinationUrl(url, props.path);
+      var nativePage = window.dshDesktop && window.dshDesktop.protocolVersion === 1 && window.dshDesktop.browser;
+      var canUseOffline = nativePage && !props.focused && url === DEFAULT_WEB_URL;
+      react.useEffect(function () {
+        if (!canUseOffline) { offlineAvailable[1](false); offlinePreview[1](""); return; }
+        var controller = new AbortController();
+        function check() {
+          void fetch("api/starry.web-preview", { signal: controller.signal, cache: "no-store" })
+            .then(function (response) { return response.json(); })
+            .then(function (state) { if (!controller.signal.aborted) offlineAvailable[1](state.available === true); })
+            .catch(function () {});
+        }
+        check();
+        var timer = window.setInterval(check, 15000);
+        return function () { controller.abort(); window.clearInterval(timer); };
+      }, [Boolean(canUseOffline)]);
+      async function toggleOffline() {
+        if (offlinePreview[0]) { offlinePreview[1](""); return; }
+        setError("");
+        try {
+          var response = await fetch("api/starry.web-preview?open=1", { cache: "no-store" });
+          var state = await response.json();
+          if (!response.ok || !/^http:\/\/127\.0\.0\.1:[0-9]+\/$/.test(state.url || "")) {
+            throw new Error("离线网页尚未准备好");
+          }
+          offlinePreview[1](destinationUrl(state.url, props.path));
+        } catch (error) { setError(error.message || "无法打开离线网页"); }
+      }
 
       react.useEffect(function () {
         var origin = new URL(url).origin;
@@ -793,7 +828,11 @@ window.__ModuleLoader__.load({
             children: [
               reactJsxRuntime.jsx("strong", { children: props.label || "Starry" }),
               props.toolbarAction,
-              deviceState[0] ? reactJsxRuntime.jsx("button", {
+              canUseOffline && offlineAvailable[0] ? reactJsxRuntime.jsx("button", {
+                type: "button", onClick: toggleOffline,
+                children: offlinePreview[0] ? "返回在线页面" : "打开离线网页",
+              }) : null,
+              !offlinePreview[0] && deviceState[0] ? reactJsxRuntime.jsx("button", {
                 type: "button",
                 disabled: deviceState[0] !== "available",
                 title: "独立授权此 DSH 安装恢复 Starry 网页登录；退出账号或撤销会话会停止恢复。",
@@ -835,6 +874,9 @@ window.__ModuleLoader__.load({
               error ? reactJsxRuntime.jsx("p", { role: "alert", children: error }) : null,
             ],
           }) : null,
+          canUseOffline && offlinePreview[0] ? reactJsxRuntime.jsx("p", {
+            role: "status", children: "离线网页仅供浏览。登录、账号内容及草稿请从在线页面打开。",
+          }) : null,
           error && !editing ? reactJsxRuntime.jsx("p", { role: "alert", children: error }) : null,
           consentState[0] ? reactJsxRuntime.jsx(StarryConsent, {
             url: consentState[0].url, origin: consentState[0].origin,
@@ -849,10 +891,15 @@ window.__ModuleLoader__.load({
             },
             onError: function (error) { setError(error.message || "无法打开授权页"); },
           }) : null,
-          window.dshDesktop && window.dshDesktop.protocolVersion === 1 && window.dshDesktop.browser
+          canUseOffline && offlinePreview[0] ? reactJsxRuntime.jsx(StarryNativePage, {
+            url: offlinePreview[0], label: "Starry 离线网页", key: offlinePreview[0],
+            readOnly: true, active: props.active, onError: setError,
+          }) : null,
+          nativePage
             ? reactJsxRuntime.jsx(StarryNativePage, {
               url: pageUrl, label: props.label, key: pageUrl + ":" + revision, onError: setError,
-              active: props.active,
+              active: !offlinePreview[0] && props.active !== false,
+              hidden: Boolean(canUseOffline && offlinePreview[0]),
               deviceControl: deviceControl, onDeviceState: deviceState[1],
             }) : reactJsxRuntime.jsx("iframe", {
             title: props.label || "Starry", src: pageUrl, key: pageUrl + ":" + revision,
