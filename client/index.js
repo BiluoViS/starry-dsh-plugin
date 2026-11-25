@@ -94,15 +94,23 @@ window.__ModuleLoader__.load({
     var consentListeners = new Set();
     var DEVICE_ORIGIN = "https://dustarry.com";
     var DEVICE_API = "https://api.dustarry.com";
+    var DEVICE_PREFERENCE_KEY = "@starry/dsh-plugin/remember-device:v1";
     var deviceWork = null;
     var deviceRecord = null;
     var deviceRestoreAttempted = false;
     var deviceRestoreRetryAt = 0;
+    var deviceEnrollRetryAt = 0;
+    var deviceEnrollmentBlockedAccount = "";
     var MAX_ROLE_ASSETS = 256;
 
     function deviceAvailable(origin) {
       return origin === DEVICE_ORIGIN && window.location && window.location.protocol === "dsh-app:"
         && window.location.hostname === "app" && Boolean(window.indexedDB && window.crypto && window.crypto.subtle);
+    }
+
+    function rememberDeviceEnabled() {
+      try { return window.localStorage.getItem(DEVICE_PREFERENCE_KEY) !== "off"; }
+      catch (_) { return false; }
     }
 
     function deviceBytes(value) {
@@ -143,7 +151,7 @@ window.__ModuleLoader__.load({
       var pending = deviceWork || Promise.resolve();
       var next = pending.catch(function () { return null; }).then(async function () {
         var current = await readDevice();
-        if (current && current.accountId === account) await writeDevice(null);
+        if (current && (!account || current.accountId === account)) await writeDevice(null);
       }).finally(function () { if (deviceWork === next) deviceWork = null; });
       deviceWork = next;
       return next;
@@ -396,29 +404,36 @@ window.__ModuleLoader__.load({
             "starry.device." + action + ".result", timeout);
         }
         function reportDevice() {
-          if (disposed || !loginEnabled) return;
-          props.onDeviceState(websiteAccount ? (websiteDevice ? "remembered" : "available") : "");
+          if (!disposed && props.onDeviceState)
+            props.onDeviceState(loginEnabled ? (rememberDeviceEnabled() ? "enabled" : "disabled") : "");
         }
+        reportDevice();
         async function inspectDevice() {
-          if (!loginEnabled || deviceWork) return;
+          if (!loginEnabled || deviceWork || !rememberDeviceEnabled()) return;
           var current = await readDevice();
-          if (disposed || !active.current || deviceWork) return;
+          if (disposed || !active.current || deviceWork || !rememberDeviceEnabled()) return;
           if (current && (current.expiresAt <= Date.now() ||
               (websiteAccount && current.accountId !== websiteAccount))) {
+            if (current.expiresAt <= Date.now() && current.accountId === websiteAccount)
+              deviceEnrollmentBlockedAccount = websiteAccount;
             await clearDeviceFor(current.accountId);
             current = null;
           }
           websiteDevice = current;
-          reportDevice();
+          if (websiteAccount) {
+            if (!current) enrollDevice();
+            return;
+          }
           var guest = guestRef.current, documentId = guestDocument.current;
-          if (!current || websiteAccount || deviceRestoreAttempted || deviceWork
+          if (!current || deviceRestoreAttempted || deviceWork || !rememberDeviceEnabled()
             || Date.now() < deviceRestoreRetryAt
             || (restoreAttempt && restoreAttempt.guest === guest && restoreAttempt.documentId === documentId)) return;
           deviceRestoreRetryAt = Date.now() + 5000;
           deviceWork = (async function () {
             var probe = await deviceRequest("probe");
             if (!probe || disposed || !active.current || guestRef.current !== guest
-              || guestDocument.current !== documentId || deviceRestoreAttempted || probe.status === "pending") return;
+              || guestDocument.current !== documentId || deviceRestoreAttempted ||
+              !rememberDeviceEnabled() || probe.status === "pending") return;
             if (probe.status === "signed-in") {
               deviceRestoreAttempted = true;
               if (probe.accountId !== current.accountId) await writeDevice(null);
@@ -430,7 +445,7 @@ window.__ModuleLoader__.load({
             var signature = await window.crypto.subtle.sign({ name: "ECDSA", hash: "SHA-256" },
               current.privateKey, new TextEncoder().encode(text));
             if (disposed || !active.current || guestRef.current !== guest
-              || guestDocument.current !== documentId || deviceRestoreAttempted) return;
+              || guestDocument.current !== documentId || deviceRestoreAttempted || !rememberDeviceEnabled()) return;
             // The guest consumes its verifier once, including unavailable replies.
             // Retry requires a new guest document; focus/poll must not reissue sessions.
             restoreAttempt = { guest: guest, documentId: documentId };
@@ -446,16 +461,23 @@ window.__ModuleLoader__.load({
           try { await work; }
           finally { if (deviceWork === work) deviceWork = null; }
         }
-        if (loginEnabled) props.deviceControl.current = function () {
-          if (deviceWork || !websiteAccount || websiteDevice || !active.current) return;
+        function enrollDevice() {
           var account = websiteAccount;
-          props.onDeviceState("working");
+          var guest = guestRef.current, documentId = guestDocument.current;
+          function canEnroll() {
+            return !disposed && active.current && account && account === websiteAccount &&
+              account !== deviceEnrollmentBlockedAccount && guestRef.current === guest &&
+              guestDocument.current === documentId && rememberDeviceEnabled();
+          }
+          if (deviceWork || websiteDevice || Date.now() < deviceEnrollRetryAt || !canEnroll()) return;
+          deviceEnrollRetryAt = Date.now() + 30000;
           var work = (async function () {
             var pair = await window.crypto.subtle.generateKey({ name: "ECDSA", namedCurve: "P-256" }, false, ["sign", "verify"]);
             var rawKey = await window.crypto.subtle.exportKey("raw", pair.publicKey);
             var keyId = deviceBytes(await window.crypto.subtle.digest("SHA-256", rawKey));
-            if (disposed || account !== websiteAccount || !active.current) return;
+            if (!canEnroll()) return;
             var result = await deviceRequest("enroll", { publicKey: deviceBytes(rawKey) }, 10500);
+            if (!canEnroll()) return;
             if (!result || !result.ok || result.accountId !== account || result.keyId !== keyId ||
                 !Number.isSafeInteger(result.expiresAt) || result.expiresAt <= Date.now()) {
               throw new Error("未能记住此设备，请确认已登录后重试。");
@@ -463,15 +485,31 @@ window.__ModuleLoader__.load({
             websiteDevice = { keyId: keyId, privateKey: pair.privateKey, accountId: account, expiresAt: result.expiresAt };
             await writeDevice(websiteDevice);
             deviceRestoreAttempted = true;
+            deviceEnrollRetryAt = 0;
           })();
           deviceWork = work;
           void work.catch(function (error) {
             websiteDevice = null;
-            if (!disposed) props.onError(error.message);
+            if (!disposed) console.warn("Starry device enrollment unavailable:", error.name);
           }).finally(function () {
             if (deviceWork === work) deviceWork = null;
             reportDevice();
           });
+        }
+        if (loginEnabled) props.deviceControl.current = function () {
+          try {
+            if (rememberDeviceEnabled()) {
+              window.localStorage.setItem(DEVICE_PREFERENCE_KEY, "off");
+              websiteDevice = null;
+              void clearDeviceFor().catch(report);
+            } else {
+              window.localStorage.setItem(DEVICE_PREFERENCE_KEY, "on");
+              deviceEnrollRetryAt = 0;
+              if (deviceEnrollmentBlockedAccount === websiteAccount) deviceEnrollmentBlockedAccount = "";
+              void inspectDevice().catch(report);
+            }
+            reportDevice();
+          } catch (error) { report(error); }
         };
         async function poll() {
           if (disposed || polling || !active.current) return;
@@ -489,6 +527,7 @@ window.__ModuleLoader__.load({
               if (Array.isArray(intent) && !disposed) intent.forEach(function (value) {
                 if (value.type === "starry.device.clear") {
                   if (loginEnabled && /^[0-9]+$/.test(value.accountId)) {
+                    deviceEnrollmentBlockedAccount = value.accountId;
                     void clearDeviceFor(value.accountId).then(function () {
                       if (disposed || new URL(guest.getURL()).origin !== origin) return;
                       return guest.executeJavaScript("if(location.origin===" + JSON.stringify(origin)
@@ -512,6 +551,8 @@ window.__ModuleLoader__.load({
             if (disposed || !value || typeof value.accountId !== "string"
               || typeof value.avatarKey !== "string" || typeof value.username !== "string") return;
             websiteAccount = value.accountId;
+            if (!websiteAccount) deviceEnrollmentBlockedAccount = "";
+            reportDevice();
             if (loginEnabled) void inspectDevice().catch(function (error) {
               if (!disposed) console.warn("Starry device login unavailable:", error.name);
             });
@@ -834,11 +875,11 @@ window.__ModuleLoader__.load({
               }) : null,
               !offlinePreview[0] && deviceState[0] ? reactJsxRuntime.jsx("button", {
                 type: "button",
-                disabled: deviceState[0] !== "available",
-                title: "独立授权此 DSH 安装恢复 Starry 网页登录；退出账号或撤销会话会停止恢复。",
+                role: "switch", "aria-checked": deviceState[0] === "enabled",
+                "aria-label": "记住此设备",
+                title: "开启后，这台设备可恢复 Starry 登录，最长 14 天。关闭或退出账号后不再恢复。",
                 onClick: function () { if (deviceControl.current) deviceControl.current(); },
-                children: deviceState[0] === "remembered" ? "已记住此设备"
-                  : deviceState[0] === "working" ? "正在授权…" : "记住此设备（14 天）",
+                children: deviceState[0] === "enabled" ? "记住此设备：开" : "记住此设备：关",
               }) : null,
               reactJsxRuntime.jsx("button", {
                 type: "button", onClick: function () { setRevision(revision + 1); },

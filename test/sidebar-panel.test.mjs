@@ -1235,9 +1235,11 @@ test("desktop uses the supported native guest, while web keeps its iframe", () =
   }
 });
 
-test("desktop restart recovers via a non-exportable device key, then clears it on logout", async () => {
+test("desktop remembers by default, restores once, clears on logout and preserves opt-out", async () => {
   const origin = "https://dustarry.com";
-  let stored, activeAccount = "1000", enrolledKey, signed = 0, cleared = false, intent = [];
+  const preferences = new Map();
+  let clock = Date.now();
+  let stored, activeAccount = "1000", enrolledKey, enrollments = 0, signed = 0, cleared = false, intent = [];
   const verifier = webcrypto.getRandomValues(new Uint8Array(32));
   const challenge = createHash("sha256").update(Buffer.from(verifier).toString("base64url")).digest("base64url");
   const indexedDB = {
@@ -1270,8 +1272,9 @@ test("desktop restart recovers via a non-exportable device key, then clears it o
       release: async () => {},
       onOpenRequested: () => () => {},
     };
-    const api = loadClient(origin, new Map(), { protocolVersion: 1, browser }, {
+    const api = loadClient(origin, preferences, { protocolVersion: 1, browser }, {
       react, crypto: webcrypto, indexedDB, location: host, setInterval: callback => { timer = callback; return 1; },
+      Date: class extends Date { static now() { return clock; } },
     });
     const page = registerClient(api).registrations.get("main:starry").renderer();
     const native = page.props.children.at(-1);
@@ -1291,10 +1294,11 @@ test("desktop restart recovers via a non-exportable device key, then clears it o
         const message = JSON.parse(matches.at(-1)[1]);
         assert.equal(Object.hasOwn(message, "verifier"), false, "Web verifier never crosses to the renderer");
         if (message.type === "starry.device.enroll") {
+          enrollments++;
           const raw = Buffer.from(message.publicKey, "base64url");
           enrolledKey = await webcrypto.subtle.importKey("raw", raw, { name: "ECDSA", namedCurve: "P-256" }, false, ["verify"]);
           return { ok: true, keyId: createHash("sha256").update(raw).digest("base64url"),
-            accountId: activeAccount, expiresAt: Date.now() + 600000 };
+            accountId: activeAccount, expiresAt: clock + 600000 };
         }
         if (message.type === "starry.device.probe") return { status: "anonymous", requestId: message.requestId, challenge };
         if (message.type === "starry.device.restore") {
@@ -1312,14 +1316,17 @@ test("desktop restart recovers via a non-exportable device key, then clears it o
     const tick = async () => { timer(); await new Promise(setImmediate); };
     return { native, tick, dispose };
   };
-  let app = await mount();
+  let app = await mount({ protocol: "https:", hostname: "app" });
   await app.tick();
-  assert.equal(stored, undefined, "just opening the authenticated page never enrolls the device");
-  app.native.props.deviceControl.current();
+  assert.equal(enrollments, 0, "ordinary browser never enrolls");
+  app.dispose();
+  app = await mount();
+  await app.tick();
   for (let attempt = 0; !stored && attempt < 20; attempt++) {
     await new Promise(resolve => setTimeout(resolve, 5));
   }
   assert.equal(stored.privateKey.extractable, false);
+  assert.equal(enrollments, 1, "authenticated desktop guest enrolls without a button click");
   app.dispose();
   activeAccount = "";
   app = await mount({ protocol: "https:", hostname: "app" });
@@ -1338,6 +1345,34 @@ test("desktop restart recovers via a non-exportable device key, then clears it o
   await app.tick();
   assert.equal(stored, undefined);
   assert.equal(cleared, true, "device removal is acknowledged to the guest");
+  await app.tick();
+  assert.equal(enrollments, 1, "an old signed-in snapshot during logout must not re-enroll");
+  activeAccount = "";
+  await app.tick();
+  activeAccount = "1000";
+  await app.tick();
+  for (let attempt = 0; !stored && attempt < 20; attempt++) {
+    await new Promise(resolve => setTimeout(resolve, 5));
+  }
+  assert.equal(enrollments, 2, "a later sign-in can enroll again");
+  app.native.props.deviceControl.current();
+  await app.tick();
+  assert.equal(stored, undefined);
+  app.dispose();
+  app = await mount();
+  await app.tick();
+  assert.equal(enrollments, 2, "an explicit opt-out survives plugin restart");
+  app.native.props.deviceControl.current();
+  await app.tick();
+  for (let attempt = 0; !stored && attempt < 20; attempt++) {
+    await new Promise(resolve => setTimeout(resolve, 5));
+  }
+  assert.equal(enrollments, 3, "turning the preference on re-enrolls the signed-in account");
+  clock += 600001;
+  await app.tick();
+  await app.tick();
+  assert.equal(stored, undefined, "expired permission is removed");
+  assert.equal(enrollments, 3, "polling an existing session must not extend device permission");
   app.dispose();
 });
 
