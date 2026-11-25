@@ -1839,6 +1839,34 @@ window.__ModuleLoader__.load({
         function () { return selection.getSnapshot().sessionId; });
     }
 
+    function StarryRoleUseStatus(props) {
+      var status = react.useState(null);
+      react.useEffect(function () {
+        if (!props.sessionId || !props.active) return;
+        var controller = new AbortController();
+        async function refresh() {
+          if (document.hidden || controller.signal.aborted) return;
+          try {
+            var response = await fetch("api/starry.role-selection?session=" + encodeURIComponent(props.sessionId),
+              { signal: controller.signal, cache: "no-store" });
+            var data = response.ok ? await response.json() : null;
+            if (!controller.signal.aborted) status[1](data && data.status || null);
+          } catch (_) { /* Keep the latest known status during a host reconnect. */ }
+        }
+        void refresh();
+        var timer = setInterval(refresh, 5000);
+        document.addEventListener("visibilitychange", refresh);
+        return function () {
+          controller.abort();
+          clearInterval(timer);
+          document.removeEventListener("visibilitychange", refresh);
+        };
+      }, [props.sessionId, props.active]);
+      return status[0] && reactJsxRuntime.jsx("span", {
+        role: "status", className: "starry-role-use-status", children: status[0].message,
+      });
+    }
+
     function StarryRolePageContent(props) {
       var sessionId = props.sessionId;
       var summary = useRoleSummary(props.sessions, sessionId);
@@ -1860,7 +1888,9 @@ window.__ModuleLoader__.load({
       });
       return reactJsxRuntime.jsx(StarryWebPage, {
         path: characterPath(target), focused: true, label: "Starry", active: props.active,
-        toolbarAction: [back, reactJsxRuntime.jsx("button", {
+        toolbarAction: [back, reactJsxRuntime.jsx(StarryRoleUseStatus, {
+          sessionId: props.sessionId, active: props.active,
+        }), reactJsxRuntime.jsx("button", {
           type: "button", "aria-pressed": enabled[0],
           onClick: function () { enabled[1](!enabled[0]); },
           children: "显示会话背景",
@@ -2151,7 +2181,8 @@ window.__ModuleLoader__.load({
       var task = pending[0];
       async function create() {
         if (task && !task.error) return;
-        var requestId = window.crypto.randomUUID();
+        var requestId = task && task.error && !cancelledConversations.has(task.requestId)
+          ? task.requestId : window.crypto.randomUUID();
         expanded[1](true);
         pending[1]({ requestId: requestId, message: "正在准备角色…" });
         try {

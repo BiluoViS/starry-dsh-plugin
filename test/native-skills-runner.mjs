@@ -41,6 +41,7 @@ try {
     auth: { invalidationSignal: controller.signal },
     skillDirectory: (_, id) => cache.skillDirectory(snapshot, id),
     beginStep: async () => { checks++; if (!valid) throw new Error("revoked"); await cache.load(snapshot); return step; },
+    assertStep: step => step.authorization.signal.throwIfAborted(),
     configuredGraph: async () => await cache.load(snapshot),
     configuredSkillDirectory: (_, id) => cache.skillDirectory(snapshot, id),
   };

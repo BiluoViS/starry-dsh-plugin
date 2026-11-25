@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import { createServer } from "node:http";
-import { createHash } from "node:crypto";
+import { createHash, generateKeyPairSync, sign } from "node:crypto";
 import { spawn } from "node:child_process";
 import { existsSync } from "node:fs";
 import { access, mkdtemp, rm, writeFile } from "node:fs/promises";
@@ -16,6 +16,7 @@ import { SnapshotCache } from "../lib/dsh/snapshot-cache.js";
 const cardId = "20000000-0000-4000-8000-000000000001";
 const bookId = "20000000-0000-4000-8000-000000000002";
 const entryId = "20000000-0000-4000-8000-000000000003";
+const offlineEntryId = "20000000-0000-4000-8000-000000000007";
 const bindingId = "20000000-0000-4000-8000-000000000004";
 const skillId = "20000000-0000-4000-8000-000000000005";
 const skillBindingId = "20000000-0000-4000-8000-000000000006";
@@ -30,6 +31,21 @@ const readScopes = ["identity.read", "catalog.character.read", "catalog.worldboo
   "assets.character.read", "assets.character.package.read",
   "assets.worldbook.read", "assets.worldbook.package.read",
   "assets.skill.read", "assets.skill.package.read"];
+const leaseKeys = generateKeyPairSync("rsa", { modulusLength: 2048 });
+const spki = leaseKeys.publicKey.export({ format: "der", type: "spki" }).toString("base64url");
+const day = 24 * 60 * 60 * 1000;
+
+function offlineLease(state, input) {
+  const encode = value => Buffer.from(JSON.stringify(value)).toString("base64url");
+  const now = Math.floor((state.now?.() ?? Date.now()) / 1000);
+  const prefix = `${encode({ alg: "RS256", kid: "test", typ: "JWT" })}.${encode({
+    iss: state.origin, aud: "starry-dsh:offline-role-use", sub: state.account,
+    token_type: "role_offline_lease", iat: now, exp: now + 8 * day / 1000,
+    integration_id: "integration", credential_id: "credential", grant_version: state.grantVersion,
+    ...input,
+  })}`;
+  return { token: `${prefix}.${sign("sha256", Buffer.from(prefix), leaseKeys.privateKey).toString("base64url")}`, publicKey: spki };
+}
 
 function content(id, fields, version) {
   const items = Object.entries(fields).map(([path, value]) => {
@@ -63,6 +79,10 @@ async function fixture(t) {
     res.setHeader("Content-Type", "application/json");
     const json = data => res.end(JSON.stringify(data));
     const envelope = data => json({ success: true, data });
+    if (state.unavailable) {
+      res.statusCode = 503;
+      return json({ success: false });
+    }
     if (url.pathname === "/.well-known/oauth-protected-resource") {
       return json({ resource: state.origin + "/mcp", authorization_servers: [state.origin] });
     }
@@ -105,6 +125,9 @@ async function fixture(t) {
       return envelope({ principal: { ownerUserId: state.account, credentialKind: "oauth_refresh",
         credentialId: "credential", integrationId: "integration", grantVersion: state.grantVersion, scopes: state.scopes } });
     }
+    if (req.method === "POST" && url.pathname === "/api/v1/reading/catalog/role-offline-lease") {
+      return envelope(offlineLease(state, JSON.parse(raw)));
+    }
     if (url.pathname === `/api/v1/reading/catalog/characters/${cardId}/media/background`) {
       return envelope({ role: "background", hash: createHash("sha256").update(backgroundPNG).digest("hex"),
         href: state.origin + "/fixture/background" });
@@ -133,9 +156,13 @@ async function fixture(t) {
     }, "5"));
     if (url.pathname.endsWith("/entries")) return envelope({ readingVersion: state.version, page: complete, items: [
       { id: entryId, readingVersion: state.version, metadata: { worldbook_id: bookId } },
+      ...(state.desktopOffline ? [{ id: offlineEntryId, readingVersion: state.version, metadata: { worldbook_id: bookId } }] : []),
     ] });
     if (url.pathname.endsWith("/entries/" + entryId)) return envelope(content(entryId, {
       worldbook_id: bookId, entry_uid: "star", content: "WORLD_LOCAL_ONLY", keys: ["星河"], use_probability: false,
+    }, state.version));
+    if (url.pathname.endsWith("/entries/" + offlineEntryId)) return envelope(content(offlineEntryId, {
+      worldbook_id: bookId, entry_uid: "day-seven", content: "WORLD_NEW_ON_SECOND_TURN", keys: ["黄昏"], use_probability: false,
     }, state.version));
     if (url.pathname.endsWith("/characters/" + cardId)) return envelope(content(cardId, {
       name: "Ada", description: "PERSONA_LOCAL_ONLY",
@@ -366,6 +393,129 @@ test("failed snapshot cleanup blocks reuse until a later attempt succeeds", asyn
   assert.equal(state.requests.filter(req => req.path.endsWith("/bindings")).length, 2);
 });
 
+test("a renewed role resumes after restart on outage day seven, then expires", async t => {
+  const state = await fixture(t);
+  const root = await mkdtemp(join(tmpdir(), "starry-offline-restart-"));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  let now = Math.floor(Date.now() / 1000) * 1000;
+  state.now = () => now;
+  const credentials = memoryCredentials();
+  const reopen = () => new LocalRoleRuntime(root, new PluginOAuth("desktop", state.origin, credentials), undefined, () => now);
+  const runtime = reopen();
+  await runtime.auth.authorize(state.open, "1001");
+  const role = await runtime.prepare({ version: 2, title: "Ada", backendId: state.origin,
+    accountId: "1001", assetLocators: [card], expectedVersions: {} });
+  const requests = () => state.requests.filter(req => req.path.endsWith("/role-offline-lease")).length;
+  await runtime.beginStep(role, true);
+  assert.equal(requests(), 1);
+  now += day - 1000;
+  await runtime.beginStep(role);
+  assert.equal(requests(), 1, "a healthy step does not renew before the daily interval");
+  now += 1000;
+  await runtime.beginStep(role);
+  assert.equal(requests(), 2);
+  runtime.dispose();
+
+  state.unavailable = true;
+  const restarted = reopen();
+  t.after(() => restarted.dispose());
+  now += 7 * day;
+  const first = await restarted.beginStep(role);
+  assert.equal(first.offlineUntil, now + day);
+  const cardPlan = await restarted.resolve(first, { model: "test-model" });
+  assert.match(cardPlan.card.systemText, /PERSONA_LOCAL_ONLY/);
+  const second = await restarted.beginStep(role);
+  const worldPlan = await restarted.resolve(second, { model: "test-model", probe: "星河" });
+  assert.ok(worldPlan.entries.some(entry => JSON.stringify(entry).includes("WORLD_LOCAL_ONLY")));
+  assert.equal(await restarted.beginStep(role, true).then(() => true, () => false), false, "cannot commit a new role offline");
+  now += day;
+  await assert.rejects(restarted.beginStep(role), /离线授权已到期/);
+  await assert.rejects(restarted.resolve(second, { model: "test-model" }), /离线授权已到期/);
+});
+
+test("an observed version mismatch removes the old lease before a later outage or restart", async t => {
+  const state = await fixture(t);
+  const root = await mkdtemp(join(tmpdir(), "starry-offline-denial-"));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const credentials = memoryCredentials();
+  const reopen = () => new LocalRoleRuntime(root, new PluginOAuth("desktop", state.origin, credentials));
+  const runtime = reopen();
+  await runtime.auth.authorize(state.open, "1001");
+  const role = await runtime.prepare({ version: 2, title: "Ada", backendId: state.origin,
+    accountId: "1001", assetLocators: [card], expectedVersions: {} });
+  await runtime.beginStep(role, true);
+  state.unavailable = true;
+  const stillValid = await runtime.beginStep(role);
+  state.unavailable = false;
+  state.version = "7";
+  await assert.rejects(runtime.beginStep(role), /新版本/);
+  assert.throws(() => runtime.assertStep(stillValid), /新版本/);
+  runtime.dispose();
+  state.unavailable = true;
+  const restarted = reopen();
+  t.after(() => restarted.dispose());
+  await assert.rejects(restarted.beginStep(role), /没有可用的离线授权/);
+});
+
+test("denial retires the installation identity when the lease file cannot be removed", async t => {
+  const state = await fixture(t);
+  const root = await mkdtemp(join(tmpdir(), "starry-offline-read-only-"));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const credentials = memoryCredentials();
+  const reopen = () => new LocalRoleRuntime(root, new PluginOAuth("desktop", state.origin, credentials));
+  const runtime = reopen();
+  await runtime.auth.authorize(state.open, "1001");
+  const role = await runtime.prepare({ version: 2, title: "Ada", backendId: state.origin,
+    accountId: "1001", assetLocators: [card], expectedVersions: {} });
+  await runtime.beginStep(role, true);
+  const remove = t.mock.method(SnapshotCache.prototype, "revokeLease", async () => { throw new Error("read only"); });
+  state.version = "7";
+  await assert.rejects(runtime.beginStep(role), /新版本/);
+  assert.equal(remove.mock.callCount(), 1);
+  remove.mock.restore();
+  assert.ok(await new SnapshotCache(root, role.snapshot).readLease(role.snapshot));
+  runtime.dispose();
+  state.unavailable = true;
+  const restarted = reopen();
+  t.after(() => restarted.dispose());
+  await assert.rejects(restarted.beginStep(role), /没有可用的离线授权/);
+});
+
+test("read requests recover one connection failure without retrying permission failures or cancellation", async t => {
+  const state = await fixture(t);
+  const credentials = memoryCredentials();
+  let mode = "", calls = 0;
+  const auth = new PluginOAuth("desktop", state.origin, credentials, "starry-dsh", async (url, init) => {
+    if (new URL(url).pathname === "/api/v1/integration-context" && mode) {
+      calls++;
+      if (mode === "cancel") {
+        cancel.abort(new Error("user cancelled"));
+        throw new TypeError("fetch failed");
+      }
+      if (mode === "first" && calls === 1 || mode === "always") {
+        throw new TypeError("fetch failed", { cause: { code: "UND_ERR_CONNECT_TIMEOUT" } });
+      }
+      if (mode === "forbidden") return new Response("denied", { status: 403 });
+    }
+    return fetch(url, init);
+  });
+  t.after(() => auth.invalidate());
+  await auth.authorize(state.open, "1001");
+  mode = "first";
+  assert.equal((await auth.operation("1001")).accountId, "1001");
+  assert.equal(calls, 2, "one failed GET recovers using the same authorization");
+  mode = "always"; calls = 0;
+  await assert.rejects(auth.operation("1001"), /连接 Starry 服务失败/);
+  assert.equal(calls, 2, "connection failure has a finite retry limit");
+  const cancel = new AbortController();
+  mode = "cancel"; calls = 0;
+  await assert.rejects(auth.operation("1001", cancel.signal), /user cancelled/);
+  assert.equal(calls, 1, "cancellation never starts a retry");
+  mode = "forbidden"; calls = 0;
+  await assert.rejects(auth.operation("1001"), /Starry API 403/);
+  assert.equal(calls, 1, "permission errors keep the original authorization behavior");
+});
+
 test("Node request state is idempotent and commit writes one session-owned record", async t => {
   const state = await fixture(t);
   const root = await mkdtemp(join(tmpdir(), "starry-command-"));
@@ -458,9 +608,10 @@ test("logout racing a committed provider write removes token and pointer before 
 
 test("installed desktop runs the real command lifecycle, durable role record and local seams", {
   skip: !existsSync("/Applications/DeepSeek Harness.app/Contents/MacOS/DeepSeek Harness"),
-  timeout: 30000,
+  timeout: 45000,
 }, async t => {
   const state = await fixture(t);
+  state.desktopOffline = true;
   const child = spawn("/Applications/DeepSeek Harness.app/Contents/MacOS/DeepSeek Harness",
     [new URL("./desktop-role-runner.mjs", import.meta.url).pathname, state.origin, "skills"], {
       env: { ...process.env, ELECTRON_RUN_AS_NODE: "1" }, stdio: ["ignore", "pipe", "pipe", "ipc"],
@@ -473,6 +624,10 @@ test("installed desktop runs the real command lifecycle, durable role record and
       output += error.stack;
       child.kill();
     });
+    if (typeof message.offline === "boolean") {
+      state.unavailable = message.offline;
+      child.send({ offline: message.offline });
+    }
     if (message.verified) verified = message.verified;
   });
   t.after(() => { if (child.exitCode === null) child.kill(); });
@@ -481,7 +636,8 @@ test("installed desktop runs the real command lifecycle, durable role record and
     child.on("exit", resolve);
   });
   assert.equal(code, 0, output);
-  assert.equal(verified.length, 10);
+  assert.equal(verified.length, 11);
+  assert.ok(verified.includes("day-seven, two real host seams after reload, no duplicate injection, expired lease"));
   assert.equal(state.requests.filter(request => request.path.endsWith("/bindings")).length, 1);
   assert.equal(state.requests.filter(request => request.path === "/fixture/background").length, 1);
   assert.ok(state.requests.every(request => !JSON.stringify(request).includes("PRIVATE_CHAT") &&

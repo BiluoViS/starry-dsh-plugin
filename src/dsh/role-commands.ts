@@ -147,7 +147,10 @@ export class RoleCommands {
             } catch (error) {
               current.status = "error";
               current.authorizationUrl = undefined;
-              current.message = current.cancelled ? "角色准备已取消" : error instanceof Error ? error.message : "角色准备失败";
+              current.message = current.cancelled ? "角色准备已取消"
+                : error instanceof Error && error.name === "TimeoutError"
+                  ? `${current.message.includes("核实授权") ? "Starry 授权核验" : "角色资源准备"}超时，请重试以继续原会话`
+                  : error instanceof Error ? error.message : "角色准备失败";
             }
           })();
         }
@@ -170,7 +173,7 @@ export class RoleCommands {
         committed.controller.signal.throwIfAborted();
         const role = committed.role!;
         const runtime = this.runtime(role.snapshot.backendId);
-        const step = await runtime.beginStep(role);
+        const step = await runtime.beginStep(role, true);
         await this.prepareSkills?.(agent, step, runtime);
         runtime.auth.assertCurrent(step.authorization.generation);
         signal?.throwIfAborted();

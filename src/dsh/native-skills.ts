@@ -157,6 +157,7 @@ export class NativeSkills {
   }
 
   async mount(agent: object, step: FrozenRoleStep, runtime: LocalRoleRuntime): Promise<Definition[]> {
+    runtime.assertStep(step);
     const previous = this.mounts.get(agent);
     if (previous?.id === step.role.snapshot.id) {
       for (const skill of step.graph.skills ?? []) {
@@ -249,13 +250,13 @@ export class NativeSkills {
           return item.definition;
         },
       }));
-      step.authorization.signal.throwIfAborted();
+      runtime.assertStep(step);
       if (this.disposed) throw new Error("DSH Skill 服务已停用");
       const always = [...definitions.values()].filter(item => item.skill.activation === "always")
         .map(item => item.definition);
       this.mounts.set(agent, { id: step.role.snapshot.id, role: step.role, scope, always,
         definitions: [...definitions.values()].map(item => item.definition) });
-      runtime.auth.invalidationSignal.addEventListener("abort", () => {
+      step.authorization.signal.addEventListener("abort", () => {
         if (this.mounts.get(agent)?.scope !== scope) return;
         void this.remove(agent).catch(error => {
           this.ctx.logger.warn(`starry: Skill scope cleanup: ${String(error)}`);

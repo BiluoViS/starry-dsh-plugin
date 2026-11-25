@@ -702,7 +702,8 @@ export function apply(ctx: Context, config: Config) {
     }));
     mediaCtx.effect(() => connection.fetch.register({
       path: ROLE_SELECTION_ROUTE, methods: ["GET"], requestBody: "buffered",
-      fetch: request => Promise.resolve(serveRoleSelection(request, id => sessions.get(id))),
+      fetch: request => Promise.resolve(serveRoleSelection(request, id => sessions.get(id),
+        role => roleCommands?.runtime(role.snapshot.backendId).roleAvailability(role))),
     }));
     mediaCtx.effect(() => connection.fetch.register({
       path: SKILL_CATALOG_ROUTE, methods: ["GET"], requestBody: "buffered",
@@ -994,7 +995,12 @@ export function apply(ctx: Context, config: Config) {
         // entries are already in the history, so there is nothing to inject.
         if (claimed.length === 0) return decision;
         if (roleSteps.get(agent)?.frozen && nativeSkills) {
+          const frozen = roleSteps.get(agent)!.frozen!;
+          const runtime = roleCommands?.runtime(frozen.role.snapshot.backendId);
+          if (!runtime) return decision;
+          runtime.assertStep(frozen);
           const instructions = await nativeSkills.renderAlways(agent);
+          runtime.assertStep(frozen);
           decision.messages = [...instructions.map(skill => ({
             id: crypto.randomUUID(),
             role: "user", content: [{ type: "text", text: skill.text }],

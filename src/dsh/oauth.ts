@@ -38,15 +38,21 @@ interface TokenState {
   accessToken: string;
   refreshToken: string;
   expiresAt: number;
+  offline?: { installation: string; grant: string };
 }
 
-export interface Authorization {
+export interface LocalAuthorization {
   accountId: string;
   backendId: string;
   generation: number;
-  grant: string;
   signal: AbortSignal;
+}
+
+export interface Authorization extends LocalAuthorization {
+  grant: string;
+  installation: string;
   request: ReadingRequest;
+  offlineLease(input: object): Promise<Record<string, unknown>>;
 }
 
 export class ApiError extends Error {
@@ -57,6 +63,22 @@ export class ApiError extends Error {
 }
 
 export class AuthorizationRequired extends Error {}
+export class BackendUnavailable extends Error {}
+
+export function isBackendUnavailable(error: unknown): boolean {
+  return error instanceof BackendUnavailable ||
+    error instanceof ApiError && [502, 503, 504].includes(error.status);
+}
+
+function isConnectionFailure(error: unknown): boolean {
+  if (!(error instanceof TypeError)) return false;
+  const cause = error.cause as NodeJS.ErrnoException | undefined;
+  return ["ECONNREFUSED", "ECONNRESET", "ENETUNREACH", "EHOSTUNREACH", "ENOTFOUND", "EAI_AGAIN",
+    "EPIPE", "ETIMEDOUT", "UND_ERR_CONNECT_TIMEOUT", "UND_ERR_HEADERS_TIMEOUT", "UND_ERR_BODY_TIMEOUT",
+    "UND_ERR_SOCKET"].includes(cause?.code ?? "") ||
+    cause instanceof AggregateError && cause.errors.length > 0 && cause.errors.every(
+      item => isConnectionFailure(new TypeError("connection failed", { cause: item })));
+}
 
 export function backendOrigin(raw: string): string {
   const url = new URL(raw);
@@ -74,7 +96,7 @@ function reference(...values: string[]): string {
 
 async function jsonResponse(response: Response, maxBytes = 1 << 20): Promise<Record<string, any>> {
   if (!response.ok) {
-    await response.body?.cancel();
+    void response.body?.cancel().catch(() => undefined);
     throw new ApiError(response.status);
   }
   if (!response.headers.get("content-type")?.includes("application/json") || response.body === null) {
@@ -154,13 +176,33 @@ export class PluginOAuth {
     return reference(this.profileId, this.backendId, accountId);
   }
 
+  private keyRef(accountId: string, publicKey: string): string {
+    return reference(this.profileId, this.backendId, accountId, "role-offline-key", publicKey);
+  }
+
+  async isTrustedOfflineKey(accountId: string, publicKey: string): Promise<boolean> {
+    return (await this.credentials.resolve(this.keyRef(accountId, publicKey)))?.value === publicKey;
+  }
+
+  async trustOfflineKey(accountId: string, publicKey: string, generation: number): Promise<void> {
+    if (!await this.isTrustedOfflineKey(accountId, publicKey)) {
+      await this.write(this.keyRef(accountId, publicKey), publicKey, generation);
+    }
+  }
+
   private async write(ref: string, value: string | null, generation: number): Promise<void> {
+    await this.serializeWrite(ref, generation, async () => {
+      if (value === null) await this.credentials.unset(ref);
+      else await this.credentials.set(ref, value);
+    });
+  }
+
+  private async serializeWrite(ref: string, generation: number, write: () => Promise<void>): Promise<void> {
     const operation = this.writes.catch(() => undefined).then(async () => {
       this.assertCurrent(generation);
       this.ownWrites.add(ref);
       try {
-        if (value === null) await this.credentials.unset(ref);
-        else await this.credentials.set(ref, value);
+        await write();
       } finally {
         this.ownWrites.delete(ref);
       }
@@ -170,9 +212,30 @@ export class PluginOAuth {
     this.assertCurrent(generation);
   }
 
+  private async networkJSON(url: string | URL, init: RequestInit & { signal: AbortSignal }): Promise<Record<string, any>> {
+    for (let attempt = 0; ; attempt++) {
+      try {
+        init.signal.throwIfAborted();
+        return await jsonResponse(await this.fetcher(url, { ...init, redirect: "manual" }));
+      } catch (error) {
+        // Once headers carry a definitive result, a failing response stream or
+        // an expired timer must not overwrite that result.
+        if (error instanceof ApiError) throw error;
+        if (init.signal.aborted && init.signal.reason?.name === "TimeoutError" &&
+            (error === init.signal.reason || error instanceof Error && error.name === "AbortError" || isConnectionFailure(error))) {
+          throw new BackendUnavailable("Starry 服务连接超时", { cause: error });
+        }
+        init.signal.throwIfAborted();
+        if (!isConnectionFailure(error) && !(error instanceof TypeError && error.message === "fetch failed")) throw error;
+        if (attempt === 0 && (!init.method || init.method === "GET")) continue;
+        if (!isConnectionFailure(error)) throw error;
+        throw new BackendUnavailable("连接 Starry 服务失败，请检查网络后重试以继续原会话", { cause: error });
+      }
+    }
+  }
+
   private async metadata(signal: AbortSignal): Promise<Metadata> {
-    const resource = await jsonResponse(await this.fetcher(
-      this.backendId + "/.well-known/oauth-protected-resource", { signal, redirect: "error" }));
+    const resource = await this.networkJSON(this.backendId + "/.well-known/oauth-protected-resource", { signal });
     if (!Array.isArray(resource.authorization_servers) || resource.authorization_servers.length !== 1 ||
         typeof resource.resource !== "string" || typeof resource.authorization_servers[0] !== "string") {
       throw new Error("Starry OAuth 发现文档无效");
@@ -181,8 +244,7 @@ export class PluginOAuth {
     if (backendOrigin(issuer) !== issuer || issuer !== this.backendId) {
       throw new Error("Starry OAuth issuer 与所选 API 不一致");
     }
-    const server = await jsonResponse(await this.fetcher(
-      issuer + "/.well-known/oauth-authorization-server", { signal, redirect: "error" }));
+    const server = await this.networkJSON(issuer + "/.well-known/oauth-authorization-server", { signal });
     if (server.issuer !== issuer || !server.code_challenge_methods_supported?.includes("S256") ||
         !server.token_endpoint_auth_methods_supported?.includes("none")) {
       throw new Error("Starry OAuth 不支持公开客户端 PKCE");
@@ -199,11 +261,11 @@ export class PluginOAuth {
   }
 
   private async exchange(metadata: Metadata, parameters: Record<string, string>, signal: AbortSignal): Promise<TokenState> {
-    const data = await jsonResponse(await this.fetcher(metadata.token, {
-      method: "POST", redirect: "error", signal,
+    const data = await this.networkJSON(metadata.token, {
+      method: "POST", signal,
       headers: { "Content-Type": "application/x-www-form-urlencoded" },
       body: new URLSearchParams({ ...parameters, client_id: this.clientId, resource: metadata.resource }),
-    }));
+    });
     if (data.token_type !== "Bearer" || typeof data.access_token !== "string" || !data.access_token ||
         typeof data.refresh_token !== "string" || !data.refresh_token ||
         !Number.isFinite(data.expires_in) || data.expires_in <= 0) {
@@ -227,13 +289,14 @@ export class PluginOAuth {
     return { accountId: p.ownerUserId, grant: JSON.stringify([p.integrationId, p.credentialId, p.grantVersion]) };
   }
 
-  private async api(path: string, token: string, signal: AbortSignal): Promise<Record<string, unknown>> {
+  private async api(path: string, token: string, signal: AbortSignal, body?: object): Promise<Record<string, unknown>> {
     if (!/^\/api\/v1\/(integration-context|reading\/catalog\/)/.test(path)) throw new Error("Invalid Starry API operation");
     const url = new URL(path, this.backendId);
     if (url.origin !== this.backendId) throw new Error("Starry API origin mismatch");
-    const envelope = await jsonResponse(await this.fetcher(url, {
-      headers: { Authorization: "Bearer " + token }, signal, redirect: "error",
-    }));
+    const envelope = await this.networkJSON(url, {
+      headers: { Authorization: "Bearer " + token, ...(body ? { "Content-Type": "application/json" } : {}) },
+      signal, ...(body ? { method: "POST", body: JSON.stringify(body) } : {}),
+    });
     if (envelope.success !== true || !envelope.data || typeof envelope.data !== "object" ||
         Array.isArray(envelope.data)) throw new Error("Starry API envelope 无效");
     return envelope.data;
@@ -299,6 +362,7 @@ export class PluginOAuth {
         throw new Error("授权账号与 Starry 网页账号不一致，请切换后重试");
       }
       token.accountId = principal.accountId;
+      token.offline = { installation: randomBytes(32).toString("hex"), grant: principal.grant };
       signal.throwIfAborted();
       await this.write(this.tokenRef(token.accountId), JSON.stringify(token), generation);
       signal.throwIfAborted();
@@ -338,12 +402,8 @@ export class PluginOAuth {
     }
   }
 
-  /** Credentials are resolved anew for every operation, not retained by the runtime. */
-  async operation(expectedAccount: string, cancel?: AbortSignal, timeoutMs = 30_000): Promise<Authorization> {
+  private async localToken(expectedAccount: string): Promise<TokenState> {
     this.accounts.add(expectedAccount);
-    const generation = this.generation;
-    const signal = AbortSignal.any([this.controller.signal, AbortSignal.timeout(timeoutMs), ...(cancel ? [cancel] : [])]);
-    try {
     const active = await this.credentials.resolve(this.activeRef);
     if (!active || active.value !== expectedAccount) throw new AuthorizationRequired("请先为当前账号授权 DSH 插件");
     const stored = await this.credentials.resolve(this.tokenRef(active.value));
@@ -354,13 +414,49 @@ export class PluginOAuth {
     if (!token || token.version !== 1 || token.clientId !== this.clientId || token.accountId !== active.value ||
         typeof token.accessToken !== "string" || !token.accessToken || typeof token.refreshToken !== "string" || !token.refreshToken ||
         !Number.isFinite(token.expiresAt)) throw new AuthorizationRequired("DSH 插件凭证无效，请重新授权");
+    return token;
+  }
+
+  async offlineIdentity(expectedAccount: string, generation: number): Promise<NonNullable<TokenState["offline"]> | undefined> {
+    this.assertCurrent(generation);
+    const token = await this.localToken(expectedAccount);
+    this.assertCurrent(generation);
+    if (!token.offline || !/^[a-f0-9]{64}$/.test(token.offline.installation) || typeof token.offline.grant !== "string") return;
+    return token.offline;
+  }
+
+  /** Keep online sign-in, but invalidate disk leases if their files cannot be removed. */
+  async dropOfflineIdentity(expectedAccount: string, generation: number): Promise<void> {
+    const ref = this.tokenRef(expectedAccount);
+    await this.serializeWrite(ref, generation, async () => {
+      const token = await this.localToken(expectedAccount);
+      this.assertCurrent(generation);
+      if (!token.offline) return;
+      delete token.offline;
+      await this.credentials.set(ref, JSON.stringify(token));
+    });
+    this.assertCurrent(generation);
+  }
+
+  /** Credentials are resolved anew for every operation, not retained by the runtime. */
+  async operation(expectedAccount: string, cancel?: AbortSignal, timeoutMs = 30_000): Promise<Authorization> {
+    const generation = this.generation;
+    const signal = AbortSignal.any([this.controller.signal, AbortSignal.timeout(timeoutMs), ...(cancel ? [cancel] : [])]);
+    try {
+    let token = await this.localToken(expectedAccount);
     if (token.expiresAt <= Date.now() + 30_000) {
       const previous = token;
       const refresh = this.refresh ??= (async () => {
         const metadata = await this.metadata(signal);
         const refreshed = await this.exchange(metadata, { grant_type: "refresh_token", refresh_token: previous.refreshToken }, signal);
         refreshed.accountId = previous.accountId;
-        await this.principal(refreshed, signal);
+        const principal = await this.principal(refreshed, signal);
+        if (previous.offline && previous.offline.grant !== principal.grant) {
+          refreshed.offline = { installation: randomBytes(32).toString("hex"), grant: principal.grant };
+          await this.write(this.tokenRef(refreshed.accountId), JSON.stringify(refreshed), generation);
+          throw new AuthorizationRequired("Starry 授权范围已变化，请重新准备");
+        }
+        refreshed.offline = previous.offline;
         await this.write(this.tokenRef(refreshed.accountId), JSON.stringify(refreshed), generation);
         return refreshed;
       })();
@@ -369,12 +465,43 @@ export class PluginOAuth {
     }
     const principal = await this.principal(token, signal);
     this.assertCurrent(generation);
-    if (this.lastGrant && this.lastGrant !== principal.grant) {
+    if ((this.lastGrant && this.lastGrant !== principal.grant) ||
+        (token.offline && token.offline.grant !== principal.grant)) {
+      if (token.offline && token.offline.grant !== principal.grant) {
+        const ref = this.tokenRef(expectedAccount);
+        await this.serializeWrite(ref, generation, async () => {
+          const latest = await this.localToken(expectedAccount);
+          this.assertCurrent(generation);
+          if (latest.offline?.grant !== principal.grant) {
+            latest.offline = { installation: randomBytes(32).toString("hex"), grant: principal.grant };
+            await this.credentials.set(ref, JSON.stringify(latest));
+          }
+        });
+      }
       this.invalidate();
       throw new Error("Starry 授权范围已变化，请重新准备");
     }
     this.lastGrant = principal.grant;
     return { ...principal, backendId: this.backendId, generation, signal,
+      get installation() { return token.offline?.installation ?? ""; },
+      offlineLease: async (input) => {
+        this.assertCurrent(generation);
+        if (!token.offline) {
+          const ref = this.tokenRef(expectedAccount);
+          await this.serializeWrite(ref, generation, async () => {
+            const latest = await this.localToken(expectedAccount);
+            this.assertCurrent(generation);
+            if (!latest.offline) {
+              latest.offline = { installation: randomBytes(32).toString("hex"), grant: principal.grant };
+              await this.credentials.set(ref, JSON.stringify(latest));
+            }
+            token.offline = latest.offline;
+          });
+        }
+        this.assertCurrent(generation);
+        return await this.api("/api/v1/reading/catalog/role-offline-lease", token.accessToken, signal,
+          { ...input, installation: token.offline!.installation });
+      },
       request: async (path, callerSignal) => {
         this.assertCurrent(generation);
         let result;
@@ -387,7 +514,8 @@ export class PluginOAuth {
         return result;
       } };
     } catch (error) {
-      if ((error instanceof AuthorizationRequired || error instanceof ApiError && (error.status === 401 || error.status === 403)) &&
+      if ((error instanceof AuthorizationRequired || error instanceof ApiError &&
+          (error.status === 400 || error.status === 401 || error.status === 403)) &&
           generation === this.generation) this.invalidate();
       throw error;
     }

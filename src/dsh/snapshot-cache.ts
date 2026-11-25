@@ -210,6 +210,41 @@ export class SnapshotCache {
     }
   }
 
+  private leasePath(ref: SnapshotRef): string {
+    if (!sameIdentity(ref, this.identity) || !/^[a-f0-9]{64}$/.test(ref.id)) throw new Error("Invalid lease reference");
+    return join(this.directory, "snapshots", ref.id, "offline-lease.json");
+  }
+
+  async readLease(ref: SnapshotRef): Promise<unknown> {
+    const path = this.leasePath(ref);
+    try {
+      const stat = await lstat(path);
+      if (!stat.isFile() || stat.isSymbolicLink() || stat.size > 104_000) return;
+      return JSON.parse(await readFile(path, "utf8")) as unknown;
+    } catch (error) {
+      if (error instanceof SyntaxError || (error as NodeJS.ErrnoException).code === "ENOENT") return;
+      throw error;
+    }
+  }
+
+  async writeLease(ref: SnapshotRef, envelope: unknown, signal: AbortSignal): Promise<void> {
+    signal.throwIfAborted();
+    const path = this.leasePath(ref);
+    const staging = await mkdtemp(join(this.directory, "staging", "lease-"));
+    try {
+      const file = join(staging, "lease.json");
+      await writeDurable(file, JSON.stringify(envelope));
+      signal.throwIfAborted();
+      await rename(file, path);
+    } finally {
+      await rm(staging, { recursive: true, force: true });
+    }
+  }
+
+  async revokeLease(ref: SnapshotRef): Promise<void> {
+    await rm(this.leasePath(ref), { force: true });
+  }
+
   skillDirectory(ref: SnapshotRef, bindingId: string): string {
     if (!sameIdentity(ref, this.identity) || !/^[a-f0-9]{64}$/.test(ref.id) ||
         !/^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/.test(bindingId)) throw new Error("Invalid Skill cache reference");

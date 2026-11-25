@@ -372,7 +372,9 @@ test("native role tab retains its guest across tabs and follows the native conte
   const panel = render(opened);
   assert.deepEqual({ ...opened.child.props.style },
     { position: "absolute", gridArea: "auto", left: 240, top: 76, width: 800, height: 600 });
-  assert.equal(panel.props.toolbarAction.length, 1);
+  assert.deepEqual(Array.from(panel.props.toolbarAction, action =>
+    typeof action.type === "function" ? action.type.name : action.props.children),
+  ["StarryRoleUseStatus", "显示会话背景"], "native overlay does not add a standalone back button");
   viewCleanups.pop()();
   assert.equal(selected, "role");
   const closed = renderLayer();
@@ -389,7 +391,7 @@ test("native role tab retains its guest across tabs and follows the native conte
   rect = { left: 300, top: 100, width: 700, height: 500 };
   resize();
   assert.equal(renderLayer().child.props.style.width, 700);
-  const toggle = node => node.props.toolbarAction[0].props;
+  const toggle = node => node.props.toolbarAction.find(action => action.props.children === "显示会话背景").props;
   assert.equal(toggle(panel)["aria-pressed"], true);
   toggle(panel).onClick();
   assert.equal(toggle(render(renderLayer()))["aria-pressed"], false);
@@ -865,9 +867,10 @@ test("role folder expands in batches and creates another conversation from its d
   let workspace = { items: [{ workspaceId: "wa", path: "/roles/Ada", title: "Documents",
     sessionIds: snapshot.ids }], pinnedSessionIds: [], archivedSessionIds: [] };
   const states = [];
-  let inGroup = false, cursor = 0, allowed = true, activePanelId = null, selectionAvailable = true;
+  let inGroup = false, cursor = 0, allowed = true, activePanelId = null, selectionAvailable = true, failSubmit = false;
   const statuses = new Map();
   const calls = [];
+  const submitIds = [];
   const api = loadClient(null, new Map(), null, { crypto: webcrypto,
     react: {
       useRef: () => ({ current: null }),
@@ -905,9 +908,13 @@ test("role folder expands in batches and creates another conversation from its d
       const input = JSON.parse(line.substring("/starry-role ".length));
       calls.push(input.action);
       assert.equal(id, "next", "the source conversation never executes a chat command");
-      if (input.action === "submit") assert.deepEqual(input.role, role);
+      if (input.action === "submit") {
+        assert.deepEqual(input.role, role);
+        submitIds.push(input.requestId);
+      }
       return { ok: true, value: { result: { kind: "success", text: JSON.stringify(
-        { status: input.action === "submit" ? "ready" : "committed" },
+        { status: input.action === "submit" ? failSubmit ? "error" : "ready" : "committed",
+          message: failSubmit ? "连接 Starry 服务失败" : undefined },
       ) } } };
     } } },
     uiWorkspace: { openSession: id => { calls.push(`open:${id}`); } },
@@ -953,6 +960,24 @@ test("role folder expands in batches and creates another conversation from its d
   for (let tick = 0; tick < 5; tick++) await new Promise(setImmediate);
   assert.deepEqual(calls, ["selection", "create", "submit", "commit", "rename", "open:next"]);
   assert.equal(render().props.children[3], null);
+  calls.length = 0;
+  failSubmit = true;
+  render().props.children[0].props.children[3].props.children[1].props.onClick({
+    preventDefault() {}, stopPropagation() {},
+  });
+  for (let tick = 0; tick < 5; tick++) await new Promise(setImmediate);
+  assert.deepEqual(calls, ["selection", "create", "submit"]);
+  assert.match(render().props.children[3].props.children, /连接 Starry/);
+  const failedRequest = submitIds.at(-1);
+  failSubmit = false;
+  calls.length = 0;
+  render().props.children[0].props.children[3].props.children[1].props.onClick({
+    preventDefault() {}, stopPropagation() {},
+  });
+  for (let tick = 0; tick < 5; tick++) await new Promise(setImmediate);
+  assert.deepEqual(calls, ["selection", "submit", "commit", "rename", "open:next"],
+    "retrying from the group continues its original receiving session");
+  assert.equal(submitIds.at(-1), failedRequest);
   snapshot.byId.r0.retainedBy = { mainView: 1 };
   assert.equal(rows(render())[0].props["aria-current"], "page");
   activePanelId = "starry-me";

@@ -1,6 +1,7 @@
 import { CatalogReader, type SnapshotGraph } from "./catalog-reader.js";
 import { InjectionCoreWorker } from "./core-worker.js";
-import { PluginOAuth, type Authorization } from "./oauth.js";
+import { ApiError, isBackendUnavailable, PluginOAuth, type LocalAuthorization } from "./oauth.js";
+import { leaseEnvelope, leaseGraph, RENEW_AFTER_MS, trustedLease, verifyLease } from "./offline-lease.js";
 import { SnapshotCache, SnapshotCorruption } from "./snapshot-cache.js";
 import type { PreparedConversationRole, RoleSelection, ConversationRole } from "./role.js";
 import type { ResolveInjectionsRequest, ResolveInjectionsResult } from "../client/index.js";
@@ -8,12 +9,19 @@ import type { ResolveInjectionsRequest, ResolveInjectionsResult } from "../clien
 export interface FrozenRoleStep {
   role: PreparedConversationRole;
   graph: SnapshotGraph;
-  authorization: Authorization;
+  authorization: LocalAuthorization;
+  offlineUntil?: number;
 }
+
+export type RoleAvailability = { state: "online" | "offline" | "unavailable"; message: string; expiresAt?: number };
 
 /** The API transfers assets and proves current use rights; conversation text stays in this process. */
 export class LocalRoleRuntime {
   private preparing = new Map<string, Promise<PreparedConversationRole>>();
+  private checking = new Map<string, Promise<FrozenRoleStep>>();
+  private availability = new Map<string, RoleAvailability>();
+  private stepPermissions = new Map<string, AbortController>();
+  private blockedLeases = new Set<string>();
   private caches = new Map<string, SnapshotCache>();
   private cleanup: Promise<void> = Promise.resolve();
   private cleanupFailed = false;
@@ -24,9 +32,12 @@ export class LocalRoleRuntime {
     readonly dshHome: string,
     readonly auth: PluginOAuth,
     private readonly core = new InjectionCoreWorker(),
+    private readonly now = Date.now,
   ) {
     this.unsubscribe = auth.onInvalidated(accounts => {
       this.core.reset();
+      this.availability.clear();
+      this.stepPermissions.clear();
       for (const account of accounts) this.cache(account);
       this.scheduleCleanup();
     });
@@ -142,18 +153,111 @@ export class LocalRoleRuntime {
     return { version: 2, title: selection.title, assetLocators: [...graph.assetLocators], snapshot };
   }
 
-  async beginStep(role: ConversationRole): Promise<FrozenRoleStep> {
+  roleAvailability(role: ConversationRole): RoleAvailability | undefined {
+    return this.availability.get(role.snapshot.id);
+  }
+
+  async beginStep(role: ConversationRole, onlineOnly = false): Promise<FrozenRoleStep> {
+    const key = role.snapshot.id;
+    const prior = this.checking.get(key);
+    const check = (prior ? prior.catch(() => undefined) : Promise.resolve()).then(() => this.checkStep(role, onlineOnly));
+    this.checking.set(key, check);
+    try {
+      return await check;
+    } finally {
+      if (this.checking.get(key) === check) this.checking.delete(key);
+    }
+  }
+
+  private async checkStep(role: ConversationRole, onlineOnly: boolean): Promise<FrozenRoleStep> {
     if (this.paused) throw new Error("Starry 插件已停用");
     const generation = this.auth.generation;
     await this.waitForCleanup();
     if (this.paused) throw new Error("Starry 插件已停用");
     this.auth.assertCurrent(generation);
-    const authorization = await this.auth.operation(role.snapshot.accountId);
-    const graph = await this.cache(authorization.accountId).load(role.snapshot);
-    if (JSON.stringify(graph.assetLocators) !== JSON.stringify(role.assetLocators)) throw new Error("角色记录与快照不一致");
-    await this.checkGraph(new CatalogReader(authorization.request, authorization.signal), graph);
-    this.auth.assertCurrent(authorization.generation);
-    return { role, graph, authorization };
+    const { accountId, id } = role.snapshot;
+    const cache = this.cache(accountId);
+    let permission = this.stepPermissions.get(id);
+    if (!permission) {
+      permission = new AbortController();
+      this.stepPermissions.set(id, permission);
+    }
+    const authorization = { accountId, backendId: this.auth.backendId, generation,
+      signal: AbortSignal.any([this.auth.invalidationSignal, permission.signal]) };
+    const setAvailability = (value: RoleAvailability) => {
+      if (this.availability.size >= 256 && !this.availability.has(id)) {
+        this.availability.delete(this.availability.keys().next().value!);
+      }
+      this.availability.set(id, value);
+    };
+    let graph: SnapshotGraph | undefined;
+    try {
+      graph = await cache.load(role.snapshot);
+      if (JSON.stringify(graph.assetLocators) !== JSON.stringify(role.assetLocators)) throw new Error("角色记录与快照不一致");
+      const online = await this.auth.operation(accountId, undefined, 6_000);
+      await this.checkGraph(new CatalogReader(online.request, online.signal), graph);
+      let lease;
+      try {
+        const saved = this.blockedLeases.has(id) ? undefined : await cache.readLease(role.snapshot);
+        if (saved) lease = await trustedLease(this.auth, role.snapshot, graph, saved, generation, this.now());
+      } catch {
+        this.auth.assertCurrent(generation);
+        await cache.revokeLease(role.snapshot);
+      }
+      if (!lease || this.now() - lease.issuedAt >= RENEW_AFTER_MS || this.now() >= lease.expiresAt) {
+        try {
+          const envelope = leaseEnvelope(await online.offlineLease({ snapshot: id, graph: leaseGraph(graph) }));
+          const issued = verifyLease(envelope, { ref: role.snapshot, graph, installation: online.installation, grant: online.grant }, this.now());
+          if (this.now() >= issued.expiresAt) throw new Error("Starry 签发的离线授权已到期");
+          await this.auth.trustOfflineKey(accountId, envelope.publicKey, generation);
+          await cache.writeLease(role.snapshot, envelope, authorization.signal);
+          this.blockedLeases.delete(id);
+          lease = issued;
+        } catch (error) {
+          // Graph verification already succeeded for this turn. A temporary
+          // renewal failure does not change the current online decision.
+          if (!isBackendUnavailable(error)) throw error;
+        }
+      }
+      this.auth.assertCurrent(generation);
+      const expiresAt = lease?.expiresAt;
+      setAvailability({ state: "online", message: expiresAt !== undefined && expiresAt > this.now()
+        ? `可离线使用至 ${new Date(expiresAt).toLocaleString()}` : "当前可用；离线授权尚未就绪", expiresAt });
+      return { role, graph, authorization };
+    } catch (error) {
+      if (isBackendUnavailable(error) && !onlineOnly && graph) {
+        try {
+          const saved = this.blockedLeases.has(id) ? undefined : await cache.readLease(role.snapshot);
+          const lease = saved ? await trustedLease(this.auth, role.snapshot, graph, saved, generation, this.now()) : undefined;
+          if (!lease) throw new Error("Starry 暂不可达，当前角色没有可用的离线授权");
+          if (this.now() >= lease.expiresAt) throw new Error("角色离线授权已到期，请联网续期");
+          this.auth.assertCurrent(generation);
+          setAvailability({ state: "offline", message: `离线使用至 ${new Date(lease.expiresAt).toLocaleString()}`, expiresAt: lease.expiresAt });
+          return { role, graph, authorization, offlineUntil: lease.expiresAt };
+        } catch (offlineError) {
+          setAvailability({ state: "unavailable", message: offlineError instanceof Error ? offlineError.message : "离线授权核验失败" });
+          throw offlineError;
+        }
+      }
+      if (!isBackendUnavailable(error)) {
+        permission.abort(error);
+        if (this.stepPermissions.get(id) === permission) this.stepPermissions.delete(id);
+        this.blockedLeases.add(id);
+        try {
+          await cache.revokeLease(role.snapshot);
+          this.blockedLeases.delete(id);
+        } catch {
+          // Some filesystems may become read-only while the credential store
+          // remains writable. Retire the installation identity in that case.
+          await this.auth.dropOfflineIdentity(accountId, generation).catch(() => {});
+        }
+      }
+      const message = error instanceof ApiError && [404, 409, 410].includes(error.status)
+        ? "角色资源已更新或删除，请重新准备"
+        : error instanceof Error ? error.message : "角色核验失败";
+      setAvailability({ state: "unavailable", message });
+      throw new Error(message, { cause: error });
+    }
   }
 
   /** Read metadata from the selected local snapshot; this does not grant permission to invoke it. */
@@ -174,12 +278,18 @@ export class LocalRoleRuntime {
   }
 
   async resolve(step: FrozenRoleStep, request: Omit<ResolveInjectionsRequest, "assetLocators">): Promise<ResolveInjectionsResult> {
-    this.auth.assertCurrent(step.authorization.generation);
-    step.authorization.signal.throwIfAborted();
+    this.assertStep(step);
     const result = await this.core.resolve(step.graph.payload, { ...request, assetLocators: step.graph.assetLocators });
+    this.assertStep(step);
+    return result;
+  }
+
+  assertStep(step: FrozenRoleStep): void {
     this.auth.assertCurrent(step.authorization.generation);
     step.authorization.signal.throwIfAborted();
-    return result;
+    if (step.offlineUntil !== undefined && this.now() >= step.offlineUntil) {
+      throw new Error("角色离线授权已到期，请联网续期");
+    }
   }
 
   skillDirectory(step: FrozenRoleStep, bindingId: string): string {

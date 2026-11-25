@@ -1,5 +1,6 @@
 import type { BindableSession } from "./inject.js";
-import { conversationRole, parseRoleSelection } from "./role.js";
+import { conversationRole, parseRoleSelection, type ConversationRole } from "./role.js";
+import type { RoleAvailability } from "./local-runtime.js";
 
 export const ROLE_SELECTION_ROUTE = "/api/starry.role-selection";
 
@@ -7,6 +8,7 @@ export const ROLE_SELECTION_ROUTE = "/api/starry.role-selection";
 export function serveRoleSelection(
   request: Request,
   findSession: (id: string) => BindableSession | undefined,
+  availability?: (role: ConversationRole) => RoleAvailability | undefined,
 ): Response {
   const headers = { "cache-control": "no-store", "x-content-type-options": "nosniff" };
   const reply = (body: object, status: number) => Response.json(body, { status, headers });
@@ -21,7 +23,8 @@ export function serveRoleSelection(
     const selection = parseRoleSelection({ version: 2, title: role.title,
       backendId: role.snapshot.backendId, accountId: role.snapshot.accountId,
       assetLocators: role.assetLocators, expectedVersions: {} });
-    return reply({ role: selection }, 200);
+    const status = availability?.(role);
+    return reply({ role: selection, ...(status ? { status } : {}) }, 200);
   } catch (error) {
     return reply({ message: error instanceof Error ? error.message : "无法读取角色" }, 409);
   }

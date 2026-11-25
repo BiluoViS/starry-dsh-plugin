@@ -11,6 +11,7 @@ const { Context } = await import(host + "cordis/lib/index.js");
 const { CommandRuntime } = await import(host + "dsh-commands/lib/index.js");
 const { Session, appendPluginRecord } = await import(host + "dsh-session/lib/index.js");
 const { createUserMessage } = await import(host + "dsh-llm/lib/index.js");
+const { renderPrompt } = await import(host + "dsh-system-prompt/lib/index.js");
 const { SessionProjectionRegistry } = await import(host + "dsh-session-projection/lib/index.js");
 const { apply } = await import("../lib/dsh/index.js");
 const { PluginOAuth } = await import("../lib/dsh/oauth.js");
@@ -33,7 +34,7 @@ const credentials = {
   set: async (ref, value) => { values.set(ref, value); await root.parallel("credentials/updated", ref); },
   unset: async ref => { values.delete(ref); await root.parallel("credentials/updated", ref); },
 };
-const session = Session.create("starry-native-session");
+let session = Session.create("starry-native-session");
 session.requestContext = () => ({ contextWindow: 10000 });
 const agent = { id: session.id, ctx: root, session };
 const selection = { version: 2, title: "Ada", backendId: backend, accountId: "1001",
@@ -171,7 +172,7 @@ try {
       globalThis.fetch = originalFetch;
     }
   }
-  const assembly = () => root.waterfall("system-prompt/assemble", {}, { agent }, async () => ({
+  const assembly = signal => root.waterfall("system-prompt/assemble", {}, { agent, signal }, async () => ({
     sections: [{ name: "host:base", text: "Host prompt" }], variables: { model: "current-host-model" },
   }));
   const first = await assembly();
@@ -231,7 +232,20 @@ try {
   assert.equal((await preStep(claimed)).messages.length, withSkills ? 2 : 1, "restored book/uid identity prevents duplicates");
   await plugin.dispose();
   assert.equal(root.commands.find(agent, "starry-role"), undefined);
+  const verifiedOffline = [];
   if (downloadedBackground) {
+    const actualNow = Date.now;
+    let days = 7;
+    const setOutage = async offline => {
+      const acknowledged = new Promise(resolve => process.once("message", resolve));
+      process.send({ offline });
+      assert.deepEqual(await acknowledged, { offline });
+    };
+    Date.now = () => actualNow() + days * 86400_000;
+    await setOutage(true);
+    session = restored;
+    session.requestContext = () => ({ contextWindow: 10000 });
+    agent.session = session;
     const reloadedPlugin = await root.plugin(ctx => apply(ctx, config));
     const originalResolve = credentials.resolve, originalFetch = globalThis.fetch;
     try {
@@ -242,10 +256,34 @@ try {
       assert.equal(response.status, 200);
       assert.ok(downloadedBackground.equals(Buffer.from(await response.arrayBuffer())),
         "a new plugin/controller restores disk bytes through the actual host route");
+      credentials.resolve = originalResolve;
+      globalThis.fetch = originalFetch;
+      const offlineTurns = ["星河", "星河 黄昏"];
+      for (const [index, text] of offlineTurns.entries()) {
+        const header = await assembly(new AbortController().signal);
+        assert.equal(header.sections[0].name, "host:base");
+        assert.match(renderPrompt(header), /PERSONA_LOCAL_ONLY/);
+        assert.match(renderPrompt(header), /下一轮人设/);
+        const messages = [createUserMessage({ content: [{ type: "text", text }], source: { kind: "user" } })];
+        const decision = await preStep(messages);
+        const lore = decision.messages.filter(item => item.source.kind === "starry");
+        assert.equal(lore.length, index, "existing lore stays deduplicated; second turn adds one new entry");
+        if (index) assert.match(lore[0].content[0].text, /WORLD_NEW_ON_SECOND_TURN/);
+        for (const message of decision.messages) session.append("user/message", message, { surfaceOp: "append" });
+      }
+      const status = async () => (await (await fetchRoutes.get("/api/starry.role-selection").fetch(new Request(
+        `http://localhost/api/starry.role-selection?session=${session.id}`))).json()).status;
+      assert.equal((await status()).state, "offline");
+      days = 9;
+      assert.doesNotMatch(renderPrompt(await assembly(new AbortController().signal)), /PERSONA_LOCAL_ONLY/);
+      assert.match((await status()).message, /离线授权已到期/);
+      verifiedOffline.push("day-seven, two real host seams after reload, no duplicate injection, expired lease");
     } finally {
       credentials.resolve = originalResolve;
       globalThis.fetch = originalFetch;
       await reloadedPlugin.dispose();
+      Date.now = actualNow;
+      await setOutage(false);
     }
   }
   await commandService.dispose();
@@ -253,7 +291,7 @@ try {
   const untouched = await assembly();
   assert.equal(untouched.sections.length, 1, "unloading removes production listeners");
   const report = { verified: ["real Cordis services", "profile identity", "credential events",
-    "actual plugin record", "session replay", "two local seams", "frozen budget", "tool continuation", "deduplication", "unload"] };
+    "actual plugin record", "session replay", "two local seams", "frozen budget", "tool continuation", "deduplication", "unload", ...verifiedOffline] };
   if (process.send) process.send(report);
   else console.log(JSON.stringify(report));
   await auth.disconnect("1001");
