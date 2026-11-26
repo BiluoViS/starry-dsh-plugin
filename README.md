@@ -31,10 +31,10 @@ Starry 的 DeepSeek Harness（DSH）宿主适配器。
 
 ## 本机 Starry CLI
 
-插件安装时先检测 `STARRY_CLI_BIN`、用户级安装记录和 PATH 中兼容的 V1 CLI。
+插件安装时先检测 `STARRY_CLI_BIN`、用户级安装记录和 PATH；自动发现的 V1 CLI 须至少为 `v1.0.1`。
 复用前核对程序与发行清单一致、四个管理 Skill、各 SKILL.md 直接引用的 references，
-以及能力文件声明的可执行格式宿主。自动发现的安装缺失或不完整时，从 [Starry CLI GitHub Releases](https://github.com/allenvissong-source/starry-cli/releases)
-下载固定 `v1.0.0` 的系统/架构包，校验 SHA256SUMS、版本与源码摘要后原子安装。
+以及能力文件声明的可执行格式宿主。自动发现的安装过旧、缺失或不完整时，从 [Starry CLI GitHub Releases](https://github.com/allenvissong-source/starry-cli/releases)
+下载固定 `v1.0.1` 的系统/架构包，校验 SHA256SUMS、版本与源码摘要后原子安装。
 安装目录属于本机用户：macOS 的 `~/Library/Application Support/starry-cli/runtime`、
 Linux 的 `$XDG_DATA_HOME/starry-cli/runtime`（默认 `~/.local/share`），
 Windows 的 `%LocalAppData%/starry-cli/runtime`。不同 DSH profile 与其他助手共用，

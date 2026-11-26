@@ -33,7 +33,7 @@ Starry CLI 是独立用户级程序，不能放入 `dshHomePath()` 或 profile �
 `postinstall` 与运行时工具初始化共用 `ensureCli()`；下载固定 GitHub Release，
 核验摘要/平台/版本后安装完整目录。CLI 配置和登录不继承插件 OAuth。
 复用时核验发行清单与程序一致、四个 SKILL.md 及其直接引用的 references、
-能力文件声明的可执行格式宿主。自动发现残缺包时安装完整发行；
+能力文件声明的可执行格式宿主。自动发现旧于固定发行版本或残缺的包时安装完整发行；
 显式 `STARRY_CLI_BIN` 残缺时明确报错，不静默替换、不修改用户配置。
 `starry_cli` 经当前 profile 的 loader 加载宿主 `dsh-tools` peer，
 在可卸载的 tools 子作用域注册；不修改全局 PATH 或 `process.env`。

@@ -6,9 +6,9 @@ import { tmpdir } from "node:os";
 import { execFileSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import { gzipSync, gunzipSync } from "node:zlib";
-import { CLI_SKILL_NAMES, cliInstallRoot, cliTarget, ensureCli, extractCliArchive, runCli, verifyCli } from "../lib/dsh/cli-runtime.js";
+import { CLI_RELEASE, CLI_SKILL_NAMES, cliInstallRoot, cliTarget, ensureCli, extractCliArchive, runCli, verifyCli } from "../lib/dsh/cli-runtime.js";
 
-const version = { version: "1.0.0", os: process.platform, arch: process.arch === "x64" ? "amd64" : "arm64",
+const version = { version: CLI_RELEASE.slice(1), os: process.platform, arch: process.arch === "x64" ? "amd64" : "arm64",
   releaseId: "test-release", sourceDigest: "test-digest" };
 async function fixture(t) {
   const home = await realpath(await mkdtemp(join(tmpdir(), "starry-cli-test-")));
@@ -16,19 +16,19 @@ async function fixture(t) {
   const env = { PATH: "", HOME: home };
   return { home, env };
 }
-async function binary(directory, complete = true) {
+async function binary(directory, complete = true, info = version) {
   await mkdir(directory, { recursive: true });
   const path = join(directory, "starry-cli");
   await writeFile(path, `#!${process.execPath}
 const args = process.argv.slice(2);
-if (args[0] === "--version") console.log(JSON.stringify({data:${JSON.stringify(version)}}));
+if (args[0] === "--version") console.log(JSON.stringify({data:${JSON.stringify(info)}}));
 else if (args[0] === "--help") console.log("Starry CLI");
 else { console.log(JSON.stringify({args, config:process.env.STARRY_CLI_CONFIG ?? null, bin:process.env.STARRY_CLI_BIN})); process.exitCode = args[0] === "unknown-result" ? 2 : 0; }
 `);
   await chmod(path, 0o755);
   if (complete) {
     await writeFile(join(directory, "release-manifest.json"), JSON.stringify({
-      version: version.version, releaseId: version.releaseId, source: { sourceDigest: version.sourceDigest },
+      version: info.version, releaseId: info.releaseId, source: { sourceDigest: info.sourceDigest },
       skills: CLI_SKILL_NAMES,
     }));
     await writeFile(join(directory, "file-capabilities.json"), JSON.stringify({
@@ -49,7 +49,7 @@ async function release(t, options) {
   const prefix = `starry-cli-${cliTarget()}`, stage = join(options.home, "package");
   const dir = join(stage, prefix);
   await binary(dir);
-  await writeFile(join(dir, "release-manifest.json"), JSON.stringify({ version: "1.0.0", releaseId: version.releaseId,
+  await writeFile(join(dir, "release-manifest.json"), JSON.stringify({ version: version.version, releaseId: version.releaseId,
     source: { sourceDigest: version.sourceDigest }, skills: CLI_SKILL_NAMES }));
   await writeFile(join(dir, "file-capabilities.json"), JSON.stringify({ fileImportExport: true, imagePreparation: true, host: "starry-format-host" }));
   await writeFile(join(dir, "starry-format-host"), "companion");
@@ -59,7 +59,7 @@ async function release(t, options) {
   let downloads = 0;
   return { bytes, prefix, get downloads() { return downloads; },
     fetch: async url => {
-      assert.match(url, /^https:\/\/github.com\/allenvissong-source\/starry-cli\/releases\/download\/v1\.0\.0\//);
+      assert.equal(url, `https://github.com/allenvissong-source/starry-cli/releases/download/${CLI_RELEASE}/${url.endsWith("/SHA256SUMS") ? "SHA256SUMS" : `${prefix}.tar.gz`}`);
       downloads++;
       return new Response(url.endsWith("/SHA256SUMS") ? `${digest}  ${prefix}.tar.gz\n` : bytes);
     } };
@@ -155,7 +155,7 @@ test("checksum mismatch cannot install a CLI or update the pointer", async t => 
   await assert.rejects(ensureCli({ ...options, fetch }), /checksum mismatch/);
   await assert.rejects(readFile(join(cliInstallRoot(options), "current.json")), { code: "ENOENT" });
 });
-test("replacing an incompatible runtime preserves configuration and task data", async t => {
+test("upgrading a complete older V1 runtime preserves configuration and task data", async t => {
   const options = await fixture(t), asset = await release(t, options);
   const root = cliInstallRoot(options), data = dirname(root);
   await mkdir(root, { recursive: true });
@@ -167,9 +167,8 @@ test("replacing an incompatible runtime preserves configuration and task data", 
   for (const [name, content] of Object.entries(saved)) {
     await writeFile(join(data, name), content, { mode: 0o600 });
   }
-  const old = await binary(join(root, "versions", "incompatible"));
-  await writeFile(old, `#!${process.execPath}\nprocess.exitCode = 1;\n`);
-  const pointer = JSON.stringify({ binary: old, release: "development" });
+  const old = await binary(join(root, "versions", "older"), true, { ...version, version: "1.0.0" });
+  const pointer = JSON.stringify({ binary: old, release: "v1.0.0" });
   await writeFile(join(root, "current.json"), pointer);
   const badFetch = async url => new Response(url.endsWith("SHA256SUMS")
     ? `${"0".repeat(64)}  ${asset.prefix}.tar.gz\n` : asset.bytes);
@@ -177,7 +176,7 @@ test("replacing an incompatible runtime preserves configuration and task data", 
   assert.equal(await readFile(join(root, "current.json"), "utf8"), pointer);
   const installed = await ensureCli({ ...options, fetch: asset.fetch });
   assert.notEqual(installed, old);
-  assert.equal(await readFile(old, "utf8"), `#!${process.execPath}\nprocess.exitCode = 1;\n`);
+  assert.equal(JSON.parse((await runCli(old, ["--version"])).stdout).data.version, "1.0.0");
   assert.equal(await ensureCli({ ...options, fetch: async () => { throw new Error("must reuse"); } }), installed);
   for (const [name, content] of Object.entries(saved)) {
     assert.equal(await readFile(join(data, name), "utf8"), content);

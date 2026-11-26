@@ -9,7 +9,7 @@ import { setTimeout as delay } from "node:timers/promises";
 import { gunzipSync } from "node:zlib";
 
 const REPOSITORY = "allenvissong-source/starry-cli";
-export const CLI_RELEASE = "v1.0.0";
+export const CLI_RELEASE = "v1.0.1";
 export const CLI_SKILL_NAMES = ["starry-character", "starry-worldbook", "starry-assets", "starry-community"] as const;
 const MAX_ARCHIVE = 128 * 1024 * 1024;
 const MAX_OUTPUT = 16 * 1024 * 1024;
@@ -146,16 +146,23 @@ async function verifyCliPackage(binary: string, version: {
   }
 }
 
-export async function verifyCli(binary: string, options: CliOptions = {}): Promise<string> {
+export async function verifyCli(binary: string, options: CliOptions = {}, requireCurrent = false): Promise<string> {
   const path = await realpath(binary);
   if (!isAbsolute(path)) throw new Error("CLI path must be absolute");
   await access(path, constants.X_OK);
   const version = await runCli(path, ["--version"], { env: options.env, timeoutMs: 5000 });
   const data = JSON.parse(version.stdout).data;
   const target = cliTarget(options).split("-");
-  if (version.exitCode !== 0 || !data || !/^1\.\d+\.\d+$/.test(data.version) ||
+  if (version.exitCode !== 0 || !data || typeof data.version !== "string" || !/^1\.\d+\.\d+$/.test(data.version) ||
       data.os !== target[0] || data.arch !== target[1]) {
     throw new Error("Installed CLI is incompatible with the required V1 platform contract");
+  }
+  if (requireCurrent) {
+    const [, minor = 0, patch = 0] = data.version.split(".").map(Number);
+    const [, minimumMinor = 0, minimumPatch = 0] = CLI_RELEASE.slice(1).split(".").map(Number);
+    if (minor < minimumMinor || (minor === minimumMinor && patch < minimumPatch)) {
+      throw new Error(`Automatically discovered CLI must be at least ${CLI_RELEASE}`);
+    }
   }
   const help = await runCli(path, ["--help"], { env: options.env, timeoutMs: 5000 });
   if (help.exitCode !== 0) throw new Error("Installed CLI help check failed");
@@ -189,7 +196,7 @@ async function discover(options: CliOptions): Promise<string | undefined> {
     candidates.push(join(directory, name));
   }
   for (const candidate of candidates) {
-    try { return await verifyCli(candidate, options); }
+    try { return await verifyCli(candidate, options, true); }
     catch (error) {
       // Automatic discovery can skip absent or incompatible candidates. An explicit override above cannot.
       if (!(error instanceof Error)) throw error;
