@@ -198,5 +198,5 @@ test("current Workspace Host feeds production seams and applies binding changes 
   // Already injected worldbook entries are not duplicated after selecting a role.
   assert.doesNotMatch(JSON.stringify(roleDecision.messages), /HOST_ISLAND_LORE/);
   assert.equal(wire.length, beforeLegacy);
-  assert.ok(warnings.some(line => line.includes("旧角色会话") || line.includes("授权服务尚未准备好")));
+  assert.ok(warnings.some(line => line.includes("历史角色快照未认证")), warnings.join("\n"));
 });

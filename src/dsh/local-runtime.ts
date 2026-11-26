@@ -1,19 +1,21 @@
-import { CatalogReader, type SnapshotGraph } from "./catalog-reader.js";
+import { CatalogReader, locatorTarget } from "./catalog-reader.js";
+import { decodeSnapshot, RoleSnapshotReader, SNAPSHOT_ID, type SnapshotGraph, type SnapshotSummary } from "./role-snapshot-reader.js";
 import { InjectionCoreWorker } from "./core-worker.js";
 import { ApiError, isBackendUnavailable, PluginOAuth, type LocalAuthorization } from "./oauth.js";
-import { leaseEnvelope, leaseGraph, RENEW_AFTER_MS, trustedLease, verifyLease } from "./offline-lease.js";
-import { SnapshotCache, SnapshotCorruption } from "./snapshot-cache.js";
-import type { PreparedConversationRole, RoleSelection, ConversationRole } from "./role.js";
+import { leaseEnvelope, RENEW_AFTER_MS, trustedLease, verifyLease } from "./offline-lease.js";
+import { SnapshotCache } from "./snapshot-cache.js";
+import { ROLE_SCHEMA, type PreparedConversationRole, type RoleSelection, type ConversationRole } from "./role.js";
 import type { ResolveInjectionsRequest, ResolveInjectionsResult } from "../client/index.js";
 
 export interface FrozenRoleStep {
-  role: PreparedConversationRole;
+  role: ConversationRole;
   graph: SnapshotGraph;
   authorization: LocalAuthorization;
   offlineUntil?: number;
 }
 
 export type RoleAvailability = { state: "online" | "offline" | "unavailable"; message: string; expiresAt?: number };
+type ListedSnapshot = Omit<SnapshotSummary, "createdAt"> & { createdAt?: string; cached: boolean; offlineUntil?: number };
 
 /** The API transfers assets and proves current use rights; conversation text stays in this process. */
 export class LocalRoleRuntime {
@@ -80,24 +82,13 @@ export class LocalRoleRuntime {
     return cache;
   }
 
-  private async checkGraph(reader: CatalogReader, graph: SnapshotGraph): Promise<void> {
-    for (const locator of graph.assetLocators) {
-      if (await reader.currentVersion(locator) !== graph.versions[locator]) {
-        throw new Error("角色或世界书已有新版本，请重新准备角色");
-      }
-    }
-    const coverage = await reader.checkAccess(graph.assetLocators);
-    if (JSON.stringify(coverage) !== JSON.stringify(graph.accessResources)) {
-      throw new Error("角色使用授权或依赖范围已变化，请重新准备");
-    }
-  }
-
   async prepare(selection: RoleSelection, signal?: AbortSignal): Promise<PreparedConversationRole> {
     if (this.paused || selection.backendId !== this.auth.backendId) throw new Error("Starry 后端已变化，请重新授权");
     const generation = this.auth.generation;
     await this.waitForCleanup();
     if (this.paused) throw new Error("Starry 插件已停用");
     this.auth.assertCurrent(generation);
+    if (signal) return await this.prepareOnce(selection, signal);
     const key = JSON.stringify([generation, selection]);
     const existing = this.preparing.get(key);
     if (existing) return await existing;
@@ -108,49 +99,121 @@ export class LocalRoleRuntime {
   }
 
   private async prepareOnce(selection: RoleSelection, signal?: AbortSignal): Promise<PreparedConversationRole> {
-    const auth = await this.auth.operation(selection.accountId, signal, 120_000);
-    const reader = new CatalogReader(auth.request, auth.signal);
-    const cache = this.cache(auth.accountId);
-    let graph: SnapshotGraph | undefined;
-    let snapshot;
-    for (const ref of await cache.list()) {
-      let candidate: SnapshotGraph;
-      try { candidate = await cache.load(ref); }
-      catch (error) {
-        if (!(error instanceof SnapshotCorruption)) throw error;
-        await cache.discard(ref);
+    try { return await this.prepareOnline(selection, signal); }
+    catch (error) {
+      if (!selection.snapshotId || !isBackendUnavailable(error)) throw error;
+      const cache = this.cache(selection.accountId);
+      const graph = await cache.find(selection.snapshotId);
+      if (!graph) throw error;
+      const role = this.prepared(selection, graph, { ...cache.identity, id: selection.snapshotId });
+      await this.beginStep({ ...role, operationId: "offline-preview" });
+      signal?.throwIfAborted();
+      return role;
+    }
+  }
+
+  async listVersions(selection: RoleSelection, cursor: string, signal: AbortSignal): Promise<{
+    items: ListedSnapshot[]; nextCursor: string; mode: "online" | "offline"; reset: boolean;
+    sourceVersion?: string; sourceTitle?: string;
+  }> {
+    const generation = this.auth.generation;
+    const root = selection.assetLocators[0]!;
+    const characterId = locatorTarget(root).id;
+    const cache = this.cache(selection.accountId);
+    const offlineCursor = cursor.startsWith("offline:");
+    if (offlineCursor && !SNAPSHOT_ID.test(cursor.slice(8))) throw new Error("角色版本翻页参数无效");
+    const check = () => {
+      signal.throwIfAborted();
+      this.auth.assertCurrent(generation);
+      if (this.paused || selection.backendId !== this.auth.backendId) throw new Error("角色版本不属于当前配置");
+    };
+    await this.waitForCleanup();
+    check();
+    try {
+      const auth = await this.auth.operation(selection.accountId, signal, 6_000);
+      const reader = new RoleSnapshotReader(auth.request, auth.signal);
+      const page = await reader.list(characterId, offlineCursor ? "" : cursor);
+      const source = await new CatalogReader(auth.request, auth.signal).sourceSummary(root);
+      const saved = new Set(await cache.savedIds());
+      check();
+      return { ...page, items: page.items.map(item => ({ ...item, cached: saved.has(item.id) })),
+        sourceVersion: source.version, sourceTitle: source.title, mode: "online", reset: offlineCursor };
+    } catch (error) {
+      check();
+      if (!isBackendUnavailable(error)) throw error;
+    }
+    const items: ListedSnapshot[] = [];
+    let nextCursor = "";
+    const identity = await this.auth.offlineIdentity(selection.accountId, generation);
+    const keys = new Map<string, boolean>();
+    check();
+    if (!identity) return { items, nextCursor, mode: "offline", reset: Boolean(cursor && !offlineCursor) };
+    for (const id of await cache.savedIds()) {
+      check();
+      if (offlineCursor && id <= cursor.slice(8) || this.blockedLeases.has(id)) continue;
+      const ref = { ...cache.identity, id };
+      const saved = await cache.readLease(ref);
+      if (!saved) continue;
+      let lease: ReturnType<typeof verifyLease>;
+      try {
+        const envelope = leaseEnvelope(saved);
+        let trusted = keys.get(envelope.publicKey);
+        if (trusted === undefined) {
+          trusted = await this.auth.isTrustedOfflineKey(ref.accountId, envelope.publicKey);
+          keys.set(envelope.publicKey, trusted);
+        }
+        if (!trusted) continue;
+        lease = verifyLease(envelope, { ref, ...identity }, this.now());
+      } catch {
         continue;
       }
-      const bound = candidate.bindings.filter(binding => binding.enabled !== false)
-        .sort((a, b) => Number(a.sort_order ?? 0) - Number(b.sort_order ?? 0))
-        .map(binding => candidate.assetLocators[0]!.split("#")[0] + "#worldbook/" + binding.worldbook_id);
-      const selectedGraph = [...new Set([
-        selection.assetLocators.find(locator => locator.includes("#character/")),
-        ...bound, ...selection.assetLocators.filter(locator => locator.includes("#worldbook/")),
-      ])];
-      if (JSON.stringify(candidate.assetLocators) !== JSON.stringify(selectedGraph) ||
-          candidate.assetLocators[0] !== selection.assetLocators.find(locator => locator.includes("#character/")) ||
-          Object.entries(selection.expectedVersions).some(([locator, version]) => candidate.versions[locator] !== version)) continue;
-      // An old snapshot is reusable only when every dependency and its current use rights still match.
-      let stale = false;
-      for (const locator of candidate.assetLocators) {
-        if (await reader.currentVersion(locator) !== candidate.versions[locator]) stale = true;
-      }
-      if (stale) continue;
-      await this.checkGraph(reader, candidate);
-      graph = candidate;
-      snapshot = ref;
-      break;
+      check();
+      if (this.now() >= lease.expiresAt) continue;
+      const graph = await cache.find(id);
+      if (!graph || graph.assetLocators[0] !== root || this.blockedLeases.has(id) || this.now() >= lease.expiresAt) continue;
+      if (items.length === 10) { nextCursor = `offline:${items.at(-1)!.id}`; break; }
+      items.push({ id, characterId, characterVersion: graph.versions[root]!, title: graph.title,
+        cached: true, offlineUntil: lease.expiresAt });
     }
-    graph ??= await reader.graph(auth.accountId, selection.assetLocators, selection.expectedVersions);
+    check();
+    return { items, nextCursor, mode: "offline", reset: Boolean(cursor && !offlineCursor) };
+  }
+
+  private async prepareOnline(selection: RoleSelection, signal?: AbortSignal): Promise<PreparedConversationRole> {
+    const auth = await this.auth.operation(selection.accountId, signal, 120_000);
+    const reader = new RoleSnapshotReader(auth.request, auth.signal);
+    const cache = this.cache(auth.accountId);
+    const summary = selection.snapshotId ? await reader.checkUse(selection.snapshotId) : await reader.capture(selection);
+    const snapshot = { ...cache.identity, id: summary.id };
+    this.auth.assertCurrent(auth.generation);
+    const cached = await cache.find(snapshot.id);
+    const bytes = cached === null ? await reader.download(snapshot.id) : undefined;
+    const graph = cached ?? decodeSnapshot(bytes!, snapshot);
+    const role = this.prepared(selection, graph, snapshot);
+    if (role.identity.characterId !== summary.characterId || role.characterVersion !== summary.characterVersion) {
+      throw new Error("角色快照与选择或保存版本不一致");
+    }
     const resolved = await this.core.resolve(graph.payload, { assetLocators: graph.assetLocators });
     if (resolved.card === null || !resolved.card.systemText.trim()) throw new Error("角色正文不完整");
     this.auth.assertCurrent(auth.generation);
     auth.signal.throwIfAborted();
-    snapshot ??= await cache.publish(graph, auth.signal);
+    if (bytes !== undefined) await cache.publish(snapshot.id, bytes, auth.signal);
     this.auth.assertCurrent(auth.generation);
     auth.signal.throwIfAborted();
-    return { version: 2, title: selection.title, assetLocators: [...graph.assetLocators], snapshot };
+    return role;
+  }
+
+  private prepared(selection: RoleSelection, graph: SnapshotGraph, snapshot: Omit<ConversationRole["snapshot"], "manifestDigest">): PreparedConversationRole {
+    const root = selection.assetLocators.find(locator => locator.includes("#character/"));
+    if (!root || graph.assetLocators[0] !== root ||
+        Object.entries(selection.expectedVersions).some(([locator, version]) => graph.versions[locator] !== version)) {
+      throw new Error("角色快照与选择或保存版本不一致");
+    }
+    return { schema: ROLE_SCHEMA, schemaVersion: 1,
+      identity: { backendId: snapshot.backendId, accountId: snapshot.accountId, characterId: locatorTarget(root).id },
+      titleAtSelection: Array.from(graph.title.trim() || selection.title).slice(0, 128).join(""),
+      assetLocators: [...graph.assetLocators], characterVersion: graph.versions[root]!, worldbookIds: graph.worldbookIds,
+      snapshot: { ...snapshot, manifestDigest: snapshot.id } };
   }
 
   roleAvailability(role: ConversationRole): RoleAvailability | undefined {
@@ -177,6 +240,9 @@ export class LocalRoleRuntime {
     this.auth.assertCurrent(generation);
     const { accountId, id } = role.snapshot;
     const cache = this.cache(accountId);
+    if (role.snapshot.profileId !== cache.identity.profileId || role.snapshot.backendId !== cache.identity.backendId) {
+      throw new Error("角色快照不属于当前 DSH 配置");
+    }
     let permission = this.stepPermissions.get(id);
     if (!permission) {
       permission = new AbortController();
@@ -192,22 +258,34 @@ export class LocalRoleRuntime {
     };
     let graph: SnapshotGraph | undefined;
     try {
-      graph = await cache.load(role.snapshot);
-      if (JSON.stringify(graph.assetLocators) !== JSON.stringify(role.assetLocators)) throw new Error("角色记录与快照不一致");
+      graph = (await cache.find(id)) ?? undefined;
+      if (graph && JSON.stringify(graph.assetLocators) !== JSON.stringify(role.assetLocators)) throw new Error("角色记录与快照不一致");
       const online = await this.auth.operation(accountId, undefined, 6_000);
-      await this.checkGraph(new CatalogReader(online.request, online.signal), graph);
+      const reader = new RoleSnapshotReader(online.request, online.signal);
+      const summary = await reader.checkUse(id);
+      if (summary.characterId !== locatorTarget(role.assetLocators[0]!).id) throw new Error("角色记录与快照不一致");
+      if (!graph) {
+        const download = await this.auth.operation(accountId, undefined, 120_000);
+        const bytes = await new RoleSnapshotReader(download.request, download.signal).download(id);
+        const downloaded = decodeSnapshot(bytes, role.snapshot);
+        if (JSON.stringify(downloaded.assetLocators) !== JSON.stringify(role.assetLocators)) {
+          throw new Error("角色记录与快照不一致");
+        }
+        await cache.publish(id, bytes, download.signal);
+        graph = downloaded;
+      }
       let lease;
       try {
         const saved = this.blockedLeases.has(id) ? undefined : await cache.readLease(role.snapshot);
-        if (saved) lease = await trustedLease(this.auth, role.snapshot, graph, saved, generation, this.now());
+        if (saved) lease = await trustedLease(this.auth, role.snapshot, saved, generation, this.now());
       } catch {
         this.auth.assertCurrent(generation);
         await cache.revokeLease(role.snapshot);
       }
       if (!lease || this.now() - lease.issuedAt >= RENEW_AFTER_MS || this.now() >= lease.expiresAt) {
         try {
-          const envelope = leaseEnvelope(await online.offlineLease({ snapshot: id, graph: leaseGraph(graph) }));
-          const issued = verifyLease(envelope, { ref: role.snapshot, graph, installation: online.installation, grant: online.grant }, this.now());
+          const envelope = leaseEnvelope(await online.offlineLease({ snapshot: id }));
+          const issued = verifyLease(envelope, { ref: role.snapshot, installation: online.installation, grant: online.grant }, this.now());
           if (this.now() >= issued.expiresAt) throw new Error("Starry 签发的离线授权已到期");
           await this.auth.trustOfflineKey(accountId, envelope.publicKey, generation);
           await cache.writeLease(role.snapshot, envelope, authorization.signal);
@@ -228,7 +306,7 @@ export class LocalRoleRuntime {
       if (isBackendUnavailable(error) && !onlineOnly && graph) {
         try {
           const saved = this.blockedLeases.has(id) ? undefined : await cache.readLease(role.snapshot);
-          const lease = saved ? await trustedLease(this.auth, role.snapshot, graph, saved, generation, this.now()) : undefined;
+          const lease = saved ? await trustedLease(this.auth, role.snapshot, saved, generation, this.now()) : undefined;
           if (!lease) throw new Error("Starry 暂不可达，当前角色没有可用的离线授权");
           if (this.now() >= lease.expiresAt) throw new Error("角色离线授权已到期，请联网续期");
           this.auth.assertCurrent(generation);
@@ -252,8 +330,8 @@ export class LocalRoleRuntime {
           await this.auth.dropOfflineIdentity(accountId, generation).catch(() => {});
         }
       }
-      const message = error instanceof ApiError && [404, 409, 410].includes(error.status)
-        ? "角色资源已更新或删除，请重新准备"
+      const message = error instanceof ApiError && [404, 410].includes(error.status)
+        ? "角色快照或依赖已不可用，请选择仍可使用的版本"
         : error instanceof Error ? error.message : "角色核验失败";
       setAvailability({ state: "unavailable", message });
       throw new Error(message, { cause: error });

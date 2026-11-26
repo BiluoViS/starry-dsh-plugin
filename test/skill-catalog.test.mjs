@@ -2,12 +2,9 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import { serveSkillCatalog, listHostSessionSkills } from "../lib/dsh/skill-catalog.js";
 import { ROLE_RECORD } from "../lib/dsh/role.js";
-import { accountLibrary } from "../lib/dsh/catalog-reader.js";
+import { selectionRecord } from "./role-fixtures.mjs";
 
-const role = { version: 2, title: "Ada", assetLocators: [
-  accountLibrary("1001") + "#character/11111111-1111-4111-8111-111111111111",
-], snapshot: { profileId: "desktop", backendId: "https://api.starry.example",
-  accountId: "1001", id: "a".repeat(64) } };
+const role = selectionRecord();
 const request = (query = "?session=own-session", method = "GET") =>
   new Request("http://localhost/api/starry.skills" + query, { method });
 const invocation = { modelInvocable: true, userInvocable: true };
@@ -49,12 +46,12 @@ test("catalog reports actual mounted role winner and retains the overridden CLI 
   services.configured = async () => [{ name: "starry-character", description: "Role", source: "role",
     enabled: true, mounted: true, path: "/role/SKILL.md", activation: "always" }];
   services.host = async () => [{ name: "starry-character", description: "Role",
-    source: "starry", provider: "starry", path: "/role/SKILL.md", invocation }];
+    source: "starry", provider: "starry-role-1", path: "/role/SKILL.md", invocation }];
   const result = await (await serveSkillCatalog(request(), services)).json();
   assert.equal(result.skills.length, 2);
   assert.equal(result.skills[0].effective, true);
   assert.equal(result.skills[1].effective, false);
-  assert.equal(result.skills[1].shadowedBy.provider, "starry");
+  assert.equal(result.skills[1].shadowedBy.provider, "starry-role-1");
 });
 
 test("ordinary sessions never load configured role metadata", async () => {
@@ -68,7 +65,7 @@ test("ordinary sessions never load configured role metadata", async () => {
 test("catalog rejects a changed role during asynchronous listing and corrupt latest records", async () => {
   const { services, events } = fixture();
   services.host = async () => {
-    events.push({ type: ROLE_RECORD, data: { ...role, snapshot: { ...role.snapshot, id: "b".repeat(64) } } });
+    events.push({ type: ROLE_RECORD, data: selectionRecord({ id: "b".repeat(64) }) });
     return [];
   };
   const changed = await serveSkillCatalog(request(), services);

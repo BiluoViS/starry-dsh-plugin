@@ -69,6 +69,8 @@ export interface UserMessageLike {
     book: string;
     entryKey: string;
     uid: number | string;
+    contentDigest?: string;
+    snapshotId?: string;
   };
 }
 
@@ -129,8 +131,7 @@ export function sanitizeCardText(text: string, cardName: string, userName = USER
 }
 
 /**
- * Dedupe tokens (`"<book>:<uid>"`) for every entry this plugin already put in
- * the session log.
+ * Dedupe tokens for every entry this plugin already put in the session log.
  *
  * `uid` and NOT `key`: `uid` is the entry's identity, while `key` is whichever
  * keyword matched that time — keying on `key` would let the same entry return
@@ -140,20 +141,49 @@ export function sanitizeCardText(text: string, cardName: string, userName = USER
  * away was still shown to the model once, and re-injecting it on the next step
  * would undo the compaction the host just performed.
  * @param session - the agent's session.
- * @returns the exclusion set to send as `alreadyInjected`.
+ * @returns gateway `book:uid` tokens or the fixed role's body-aware exclusions.
  */
-export function scanInjectedKeys(session: BindableSession): Set<string> {
+export function scanInjectedKeys(session: BindableSession, exactContent = false): Set<string> {
   const seen = new Set<string>();
   for (const event of session.snapshotEvents()) {
     if (event?.type !== "user/message") continue;
-    const data = event.data as { source?: { kind?: unknown; book?: unknown; uid?: unknown } } | undefined;
+    const data = event.data as { source?: { kind?: unknown; book?: unknown; uid?: unknown; entryKey?: unknown;
+      contentDigest?: unknown }; content?: unknown } | undefined;
     const source = data?.source;
     if (source === undefined || source === null || source.kind !== STARRY_SOURCE_KIND) continue;
     if (typeof source.book !== "string") continue;
     if (typeof source.uid !== "string" && typeof source.uid !== "number") continue;
-    seen.add(`${source.book}:${source.uid}`);
+    if (!exactContent) {
+      seen.add(`${source.book}:${source.uid}`);
+      continue;
+    }
+    let digest = source.contentDigest;
+    if (typeof digest !== "string" || !/^[a-f0-9]{16}$/.test(digest)) {
+      // Old records do not carry a digest. Recover it only from a complete
+      // previously emitted body, not from its current worldbook definition.
+      const block = Array.isArray(data?.content) && data.content.length === 1 ? data.content[0] : undefined;
+      const text = block?.type === "text" && typeof block.text === "string" ? block.text as string : "";
+      const prefix = `${ENTRY_MARK_OPEN}${source.book}:`;
+      const marker = typeof source.entryKey === "string"
+        ? `${prefix}${source.entryKey || CONSTANT_ENTRY_MARK}】\n`
+        : undefined;
+      const end = text.indexOf("】\n", prefix.length);
+      const bodyOffset = marker ? (text.startsWith(marker) ? marker.length : -1)
+        : (text.startsWith(prefix) && end !== -1 && end === text.lastIndexOf("】\n") ? end + 2 : -1);
+      digest = bodyOffset === -1 ? null : entryContentDigest(text.slice(bodyOffset));
+    }
+    seen.add(JSON.stringify([source.book, String(source.uid), digest]));
   }
   return seen;
+}
+
+/** Same canonical UTF-8 JSON/FNV-1a digest as the Dart prompt compiler. */
+function entryContentDigest(content: string): string {
+  let hash = 0xcbf29ce484222325n;
+  for (const byte of Buffer.from(JSON.stringify(content))) {
+    hash = BigInt.asUintN(64, (hash ^ BigInt(byte)) * 0x100000001b3n);
+  }
+  return hash.toString(16).padStart(16, "0");
 }
 
 /**
@@ -165,7 +195,10 @@ export function scanInjectedKeys(session: BindableSession): Set<string> {
  * @param entry - the resolved entry.
  * @returns the message to hand to the pre-step decision.
  */
-export function entryToUserMessage(entry: ResolvedEntry): UserMessageLike {
+export function entryToUserMessage(entry: ResolvedEntry, snapshotId?: string): UserMessageLike {
+  if (snapshotId !== undefined && entry.contentDigest !== entryContentDigest(entry.content)) {
+    throw new Error("角色世界书正文摘要不一致");
+  }
   return {
     id: crypto.randomUUID(),
     role: "user",
@@ -177,6 +210,7 @@ export function entryToUserMessage(entry: ResolvedEntry): UserMessageLike {
       // have no keyword, so the marker text is stored instead of an empty string.
       entryKey: entry.key ?? CONSTANT_ENTRY_MARK,
       uid: entry.uid,
+      ...(snapshotId === undefined ? {} : { contentDigest: entry.contentDigest!, snapshotId }),
     },
   };
 }

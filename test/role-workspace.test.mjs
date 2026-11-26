@@ -4,7 +4,7 @@ import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import test from "node:test";
 import { accountLibrary } from "../lib/dsh/catalog-reader.js";
-import { documentsDirectory, prepareRoleWorkspace, ROLE_WORKSPACE_ROUTE } from "../lib/dsh/role-workspace.js";
+import { documentsDirectory, dedicatedRoleWorkspace } from "../lib/dsh/role-workspace.js";
 
 const cardId = "20000000-0000-4000-8000-000000000001";
 function role(accountId = "1001", id = cardId) {
@@ -14,11 +14,7 @@ function role(accountId = "1001", id = cardId) {
   };
 }
 
-function request(selection) {
-  return new Request(`https://dsh.example${ROLE_WORKSPACE_ROUTE}`, {
-    method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(selection),
-  });
-}
+const signal = new AbortController().signal;
 
 test("Documents lookup follows Windows folder redirection and preserves Unicode", async () => {
   assert.equal(await documentsDirectory("win32", async (command, args) => {
@@ -38,11 +34,7 @@ test("same character keeps its directory across concurrent launches, renames and
     if (!registered.has(path)) registered.set(path, { id: String(registered.size + 1), title });
     return registered.get(path);
   } };
-  async function open(selection) {
-    const response = await prepareRoleWorkspace(request(selection), registry, assert.fail, async () => docs);
-    assert.equal(response.status, 200);
-    return (await response.json()).workspaceId;
-  }
+  const open = selection => dedicatedRoleWorkspace(selection, registry, signal, async () => docs);
   const original = role();
   const [first, second] = await Promise.all([open(original), open(original)]);
   assert.equal(first, second);
@@ -62,12 +54,8 @@ test("invalid identifiers and redirected managed directories are never registere
   const root = await mkdtemp(join(tmpdir(), "starry-role-"));
   t.after(() => rm(root, { recursive: true, force: true }));
   const registry = { create: () => assert.fail("must not register") };
-  const invalid = await prepareRoleWorkspace(request(role("1001", "../outside")), registry, assert.fail,
-    async () => assert.fail("must validate before resolving Documents"));
-  assert.equal(invalid.status, 400);
+  await assert.rejects(dedicatedRoleWorkspace(role("1001", "../outside"), registry, signal,
+    async () => assert.fail("must validate before resolving Documents")), /Invalid account resource locator/);
   await symlink(tmpdir(), join(root, "Starry"), "junction");
-  const warnings = [];
-  const blocked = await prepareRoleWorkspace(request(role()), registry, error => warnings.push(error), async () => root);
-  assert.equal(blocked.status, 500);
-  assert.match(String(warnings[0]), /not a directory/);
+  await assert.rejects(dedicatedRoleWorkspace(role(), registry, signal, async () => root), /not a directory/);
 });

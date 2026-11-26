@@ -113,6 +113,8 @@ export interface ResolveInjectionsRequest {
    * not persistence (CONTRACT.md §3.6).
    */
   alreadyInjected?: string[];
+  /** Versioned role exclusions: JSON arrays of book, UID and body digest (null if the old body is unknown). */
+  alreadyInjectedContent?: string[];
   budget?: InjectionBudget;
   recall?: InjectionRecall;
 }
@@ -152,6 +154,8 @@ export interface ResolvedEntry {
   uid: string;
   /** Model-facing entry text, ready to use verbatim. */
   content: string;
+  /** Digest of the emitted body, present for a versioned role resolve. */
+  contentDigest?: string;
   /** The entry's `insertion_order`, ascending (CONTRACT.md §3.5). */
   insertionOrder: number;
   /**

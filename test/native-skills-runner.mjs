@@ -6,6 +6,7 @@ import { NativeSkills } from "../lib/dsh/native-skills.js";
 import { SnapshotCache } from "../lib/dsh/snapshot-cache.js";
 import { accountLibrary } from "../lib/dsh/catalog-reader.js";
 import { boundSkill } from "../lib/dsh/skill-package.js";
+import { publishGraph, selectionRecord } from "./role-fixtures.mjs";
 
 const host = "/Applications/DeepSeek Harness.app/Contents/Resources/app.asar/dsh/node_modules/@deepseek-ai/";
 const { Context } = await import(host + "cordis/lib/index.js");
@@ -34,8 +35,8 @@ const graph = {
 const cache = new SnapshotCache(scratch, { profileId: "native", backendId: "https://fixture", accountId: "1001" });
 try {
   await root.plugin(SkillRegistry);
-  const snapshot = await cache.publish(graph, controller.signal);
-  const role = { version: 2, snapshot, assetLocators: [locator], title: "Character" };
+  const snapshot = await publishGraph(cache, graph, controller.signal);
+  const role = selectionRecord({ ...snapshot, characterId: char, characterVersion: "1" });
   const step = { graph, role, authorization: { accountId: "1001", signal: controller.signal } };
   const runtime = {
     auth: { invalidationSignal: controller.signal },
@@ -101,8 +102,8 @@ try {
   const graphTwo = structuredClone(graph);
   graphTwo.skills[0].skill_snapshot.files[0] = file("SKILL.md",
     "---\nname: test-always\ndescription: Second character\n---\nSECOND_CHARACTER_BODY");
-  const snapshotTwo = await cache.publish(graphTwo, controller.signal);
-  const roleTwo = { ...role, snapshot: snapshotTwo, title: "Same display name, separate snapshot" };
+  const snapshotTwo = await publishGraph(cache, graphTwo, controller.signal);
+  const roleTwo = { ...role, snapshot: snapshotTwo, titleAtSelection: "Same display name, separate snapshot" };
   const stepTwo = { ...step, role: roleTwo, graph: graphTwo };
   selected.set(second, roleTwo);
   const runtimeTwo = { ...runtime, skillDirectory: (_, id) => cache.skillDirectory(snapshotTwo, id),
@@ -134,7 +135,7 @@ try {
   permitted = true;
   controller.abort();
   await bridge.remove(agent);
-  assert.equal((await root.skills.list({ scope: agent })).some(item => item.provider === "starry"), false);
+  assert.equal((await root.skills.list({ scope: agent })).some(item => item.source === "starry"), false);
   await bridge.dispose();
   assert.equal(await root.skills.get("starry-character", { scope: other }), undefined);
   await globalPlugin.dispose();
@@ -146,8 +147,16 @@ try {
   await root.plugin({ inject: ["skills"], apply(ctx) {
     bridge = new NativeSkills(ctx, specifier => import(host + specifier.split("/")[1] + "/lib/index.js"), () => false);
   } });
-  await assert.rejects(bridge.mount(other, step, runtime), /未提供的工具：skill/);
-  assert.equal((await root.skills.list({ scope: other })).length, 0, "failed preparation publishes no partial skills");
+  const optional = await bridge.stage(other, step, runtime);
+  assert.deepEqual(optional.unavailable.map(item => item.id), [graph.skills[1].id]);
+  await optional.dispose();
+  await bridge.mount(other, step, runtime);
+  assert.deepEqual((await root.skills.list({ scope: other })).map(item => item.name).sort(), ["test-always", "test-manual"]);
+  const required = structuredClone(graph);
+  required.skills[1].required = true;
+  const blocked = { ...step, graph: required };
+  await assert.rejects(bridge.stage(agent, blocked, runtime), /必要 Skill.*未提供的工具：skill/);
+  assert.equal((await root.skills.list({ scope: agent })).length, 0, "failed preparation publishes no partial skills");
   await bridge.dispose();
   console.log("verified native DSH SkillRegistry, YAML parser, scopes, activation, eager files, grants and cleanup");
 } finally {

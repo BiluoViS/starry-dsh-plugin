@@ -136,13 +136,24 @@ export class ConversationConfig {
     const local = read(paths.library, library);
     const session = read(paths.session, empty);
     return { applied: applied(session.value), library: local.value, sessionRevision: session.revision,
-      libraryRevision: local.revision, role: role.title,
+      libraryRevision: local.revision, role: role.titleAtSelection,
       scope: hash(this.directory(role)), selection: hash(JSON.stringify(role)) };
   }
 
   runtime(role: ConversationRole, id: string) {
     const paths = this.paths(role, id);
     return { config: applied(read(paths.session, empty).value), defaults: variables(read(paths.library, library).value.defaults) };
+  }
+
+  retainedFields(role: ConversationRole, id: string): string[] {
+    const { config, defaults } = this.runtime(role, id);
+    return [
+      ...(config.preset ? [`预设「${config.preset.name}」`] : []),
+      ...(config.persona ? [`用户人设「${config.persona.name}」`] : []),
+      ...(config.variables.length || defaults.length ? ["本地变量"] : []),
+      ...(config.rules.length ? ["正则规则"] : []),
+      ...(config.replies.length ? ["快捷回复"] : []),
+    ];
   }
 
   initialize(role: ConversationRole, id: string): void {

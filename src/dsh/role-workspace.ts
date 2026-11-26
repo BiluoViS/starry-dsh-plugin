@@ -4,9 +4,7 @@ import { lstat, mkdir, realpath } from "node:fs/promises";
 import { join, posix, win32 } from "node:path";
 import { promisify } from "node:util";
 import { locatorTarget } from "./catalog-reader.js";
-import { parseRoleSelection } from "./role.js";
-
-export const ROLE_WORKSPACE_ROUTE = "/api/starry.role-workspace";
+import type { RoleSelection } from "./role.js";
 
 type Run = (file: string, args: string[]) => Promise<string>;
 const runNative: Run = async (file, args) => (await promisify(execFile)(file, args, {
@@ -40,10 +38,6 @@ export interface RoleWorkspaceRegistry {
   create(path: string, title: string): Promise<{ id: string }>;
 }
 
-function reply(body: object, status = 200): Response {
-  return Response.json(body, { status, headers: { "cache-control": "no-store" } });
-}
-
 async function workspaceChild(parent: string, segment: string): Promise<string> {
   const directory = join(parent, segment);
   try {
@@ -55,34 +49,18 @@ async function workspaceChild(parent: string, segment: string): Promise<string> 
   return directory;
 }
 
-/** Called by the DSH connection's owner-only Fetch route. No path comes from the page. */
-export async function prepareRoleWorkspace(
-  request: Request, registry: RoleWorkspaceRegistry, warn: (error: unknown) => void,
+export async function dedicatedRoleWorkspace(
+  role: RoleSelection, registry: RoleWorkspaceRegistry, signal: AbortSignal,
   resolveDocuments = documentsDirectory,
-): Promise<Response> {
-  if (request.headers.get("content-type")?.split(";", 1)[0] !== "application/json") {
-    return reply({ message: "角色工作区请求格式无效" }, 415);
-  }
-  let role: ReturnType<typeof parseRoleSelection>;
-  try {
-    role = parseRoleSelection(await request.json());
-  } catch {
-    return reply({ message: "角色工作区参数无效" }, 400);
-  }
+): Promise<string> {
   const character = role.assetLocators.find(locator => locatorTarget(locator).type === "character")!;
   const key = createHash("sha256").update(JSON.stringify([role.backendId, character])).digest("hex");
-  try {
-    const documents = await resolveDocuments();
-    request.signal.throwIfAborted();
-    await mkdir(documents, { recursive: true });
-    const starry = await workspaceChild(await realpath(documents), "Starry");
-    const roles = await workspaceChild(starry, "角色工作区");
-    const directory = await workspaceChild(roles, key);
-    request.signal.throwIfAborted();
-    const workspace = await registry.create(directory, role.title);
-    return reply({ workspaceId: workspace.id });
-  } catch (error) {
-    warn(error);
-    return reply({ message: "无法准备角色工作区，请检查系统“文档”目录和 DSH 工作区权限" }, 500);
-  }
+  const documents = await resolveDocuments();
+  signal.throwIfAborted();
+  await mkdir(documents, { recursive: true });
+  const starry = await workspaceChild(await realpath(documents), "Starry");
+  const roles = await workspaceChild(starry, "角色工作区");
+  const directory = await workspaceChild(roles, key);
+  signal.throwIfAborted();
+  return (await registry.create(directory, role.title)).id;
 }

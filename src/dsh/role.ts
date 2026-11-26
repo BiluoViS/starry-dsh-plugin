@@ -5,6 +5,13 @@ import { accountLibrary, locatorTarget, MAX_ROLE_ASSETS } from "./catalog-reader
 
 export const ROLE_RECORD = "plugin:starry/role";
 export const ROLE_PROJECTION = "starry.role";
+export const ROLE_SCHEMA = "starry.conversation-role";
+
+export interface RoleIdentity {
+  backendId: string;
+  accountId: string;
+  characterId: string;
+}
 
 export interface RoleSelection {
   version: 2;
@@ -13,21 +20,27 @@ export interface RoleSelection {
   accountId: string;
   assetLocators: string[];
   expectedVersions: Record<string, string>;
+  snapshotId?: string;
 }
 
 export interface PreparedConversationRole {
-  version: 2;
-  title: string;
+  schema: typeof ROLE_SCHEMA;
+  schemaVersion: 1;
+  identity: RoleIdentity;
+  titleAtSelection: string;
+  characterVersion: string;
+  worldbookIds: string[];
   assetLocators: string[];
-  snapshot: SnapshotRef;
-  requestId?: string;
+  snapshot: SnapshotRef & { manifestDigest: string };
 }
 
-export type ConversationRole = PreparedConversationRole;
+export interface ConversationRole extends PreparedConversationRole {
+  operationId: string;
+}
 
-export function roleCharacter(role: ConversationRole) {
-  const character = role.assetLocators.map(locatorTarget).find(target => target.type === "character")!;
-  return { id: character.id, library: accountLibrary(role.snapshot.accountId) };
+export function roleCharacter(role: PreparedConversationRole) {
+  const { backendId, accountId, characterId } = role.identity;
+  return { id: characterId, library: accountLibrary(accountId), backendId, accountId };
 }
 
 function title(raw: unknown): string {
@@ -57,41 +70,84 @@ export function parseRoleSelection(raw: unknown): RoleSelection {
     }
     versions[locator] = version;
   }
+  if (value.snapshotId !== undefined && (typeof value.snapshotId !== "string" || !/^[a-f0-9]{64}$/.test(value.snapshotId))) {
+    throw new Error("角色快照标识无效");
+  }
   return { version: 2, title: title(value.title), backendId: backendOrigin(value.backendId),
-    accountId: value.accountId, assetLocators: [...value.assetLocators], expectedVersions: versions };
+    accountId: value.accountId, assetLocators: [...value.assetLocators], expectedVersions: versions,
+    ...(value.snapshotId === undefined ? {} : { snapshotId: value.snapshotId }) };
 }
 
 /** Detach and validate the only data accepted from the Starry page. */
 export function parseConversationRole(value: unknown): ConversationRole {
   if (typeof value !== "object" || value === null) throw new Error("角色参数无效");
-  const data = value as { version?: number; title?: string; assetLocators?: string[];
-    snapshot?: SnapshotRef; requestId?: string };
-  if (data.version === 1) throw new Error("旧角色会话需要从 Starry 页面重新准备");
-  if (data.version !== 2 || typeof data.title !== "string"
-    || !data.title.trim() || data.title.length > 256
-    || !Array.isArray(data.assetLocators) || data.assetLocators.length > MAX_ROLE_ASSETS) {
-    throw new Error("角色参数无效");
+  const data = value as Partial<ConversationRole> & { status?: string };
+  if (data.schema !== ROLE_SCHEMA || data.schemaVersion !== 1 || data.status === "unverified") {
+    throw new Error("历史角色快照未认证，请选择可用版本");
   }
+  const identity = parseRoleIdentity(data.identity);
+  if (!Array.isArray(data.assetLocators) || data.assetLocators.length > MAX_ROLE_ASSETS ||
+      typeof data.characterVersion !== "string" || !/^[0-9]+$/.test(data.characterVersion)) throw new Error("角色参数无效");
   const locators = data.assetLocators;
-  if (locators.length === 0 || locators.some(locator =>
-    typeof locator !== "string" || locator.length > 1024
-    || !/^(local|account:[^#/:\s]+)#(character|worldbook)\/[^#/\s]+$/.test(locator))
-    || locators.filter(locator => locator.includes("#character/")).length !== 1
-    || new Set(locators).size !== locators.length) {
+  const library = accountLibrary(identity.accountId);
+  if (locators[0] !== `${library}#character/${identity.characterId}` ||
+      locators.slice(1).some(locator => typeof locator !== "string" || !locator.startsWith(`${library}#worldbook/`)) ||
+      new Set(locators).size !== locators.length ||
+      !Array.isArray(data.worldbookIds) || data.worldbookIds.some(id => typeof id !== "string" ||
+        !locators.includes(`${library}#worldbook/${id}`)) ||
+      new Set(data.worldbookIds).size !== data.worldbookIds.length) {
     throw new Error("角色资源地址无效");
   }
   const ref = data.snapshot;
   if (!ref || typeof ref.profileId !== "string" || !ref.profileId || ref.profileId.length > 4096 ||
-      typeof ref.backendId !== "string" || backendOrigin(ref.backendId) !== ref.backendId ||
-      typeof ref.accountId !== "string" || !/^[0-9]+$/.test(ref.accountId) ||
-      typeof ref.id !== "string" || !/^[a-f0-9]{64}$/.test(ref.id) ||
-      locators.some(locator => !locator.startsWith(accountLibrary(ref.accountId) + "#"))) {
+      ref.backendId !== identity.backendId || ref.accountId !== identity.accountId ||
+      typeof ref.id !== "string" || !/^[a-f0-9]{64}$/.test(ref.id) || ref.manifestDigest !== ref.id) {
     throw new Error("角色快照引用无效，请重新准备角色");
   }
   locators.forEach(locatorTarget);
-  if (data.requestId !== undefined && !/^[a-zA-Z0-9-]{1,128}$/.test(data.requestId)) throw new Error("角色请求标识无效");
-  return { version: 2, title: data.title.trim(), assetLocators: [...locators], snapshot: { ...ref },
-    ...(data.requestId === undefined ? {} : { requestId: data.requestId }) };
+  if (typeof data.operationId !== "string" || !/^[a-zA-Z0-9-]{1,128}$/.test(data.operationId)) throw new Error("角色操作标识无效");
+  return { schema: ROLE_SCHEMA, schemaVersion: 1, identity, titleAtSelection: title(data.titleAtSelection),
+    characterVersion: data.characterVersion, worldbookIds: [...data.worldbookIds], assetLocators: [...locators],
+    snapshot: { id: ref.id, manifestDigest: ref.id, profileId: ref.profileId, backendId: ref.backendId,
+      accountId: ref.accountId }, operationId: data.operationId };
+}
+
+export function parseRoleIdentity(raw: unknown): RoleIdentity {
+  if (!raw || typeof raw !== "object") throw new Error("角色身份无效");
+  const value = raw as Partial<RoleIdentity>;
+  if (typeof value.backendId !== "string" || backendOrigin(value.backendId) !== value.backendId ||
+      typeof value.accountId !== "string" || !/^[0-9]+$/.test(value.accountId) ||
+      typeof value.characterId !== "string") throw new Error("角色身份无效");
+  locatorTarget(`${accountLibrary(value.accountId)}#character/${value.characterId}`);
+  return { backendId: value.backendId, accountId: value.accountId, characterId: value.characterId };
+}
+
+function migratedIdentity(raw: unknown): RoleIdentity | null {
+  const data = raw as { schema?: unknown; schemaVersion?: unknown; status?: unknown; identity?: unknown } | undefined;
+  if (data?.schema !== ROLE_SCHEMA || data.schemaVersion !== 1 || data.status !== "unverified") return null;
+  return parseRoleIdentity(data.identity);
+}
+
+export function lastRoleRecord(session: BindableSession): unknown {
+  const events = session.snapshotEvents();
+  for (let index = events.length - 1; index >= 0; index--) {
+    const event = events[index];
+    if (event?.type === ROLE_RECORD) return event.data;
+  }
+  return undefined;
+}
+
+/** An explicit replacement may use migrated identity, but never a migrated snapshot. */
+export function roleIntent(record: unknown): RoleSelection {
+  const migrated = migratedIdentity(record);
+  const role = migrated ? null : parseConversationRole(record);
+  const identity = migrated ?? role!.identity;
+  const library = accountLibrary(identity.accountId);
+  return parseRoleSelection({ version: 2, backendId: identity.backendId, accountId: identity.accountId,
+    title: migrated ? (record as { titleAtSelection: string }).titleAtSelection : role!.titleAtSelection,
+    assetLocators: [`${library}#character/${identity.characterId}`,
+      ...(role?.worldbookIds ?? []).map(id => `${library}#worldbook/${id}`)], expectedVersions: {},
+  });
 }
 
 /** Replay session-owned selection; a corrupt record must never select default. */
@@ -105,7 +161,10 @@ export function conversationRole(session: BindableSession): ConversationRole | n
 }
 
 function roleTitle(value: unknown): string {
-  try { return parseConversationRole(value).title; }
+  try {
+    if (migratedIdentity(value)) return title((value as { titleAtSelection: unknown }).titleAtSelection);
+    return parseConversationRole(value).titleAtSelection;
+  }
   catch { return "角色需要重新准备"; }
 }
 
@@ -118,7 +177,7 @@ function parseRoleTitle(value: unknown): string | null {
  * prepared records can replace them when the complete log is replayed. */
 export const roleProjection = {
   key: ROLE_PROJECTION,
-  stateVersion: 3,
+  stateVersion: 4,
   stateSchema: { parse: parseRoleTitle },
   init: () => null as string | null,
   apply: (state: string | null, event: { type: string; data?: unknown }) =>
@@ -135,23 +194,26 @@ type RoleAppearance = ReturnType<typeof roleCharacter>;
 function parseRoleAppearance(value: unknown): RoleAppearance | null {
   if (value === null) return null;
   if (!value || typeof value !== "object") throw new Error("invalid Starry role appearance");
-  const { id, library } = value as RoleAppearance;
-  if (typeof library !== "string" || typeof id !== "string") {
-    throw new Error("invalid Starry role appearance");
-  }
-  locatorTarget(`${library}#character/${id}`);
-  return { id, library };
+  const { id, library, backendId, accountId } = value as RoleAppearance;
+  parseRoleIdentity({ backendId, accountId, characterId: id });
+  if (library !== accountLibrary(accountId)) throw new Error("invalid Starry role appearance");
+  return { id, library, backendId, accountId };
 }
 
 /** Editor address only. The delivery route independently reads the owning session. */
 export const roleAppearanceProjection = {
   key: "starry.role-appearance",
-  stateVersion: 1,
+  stateVersion: 2,
   stateSchema: { parse: parseRoleAppearance },
   init: () => null as RoleAppearance | null,
   apply(state: RoleAppearance | null, event: { type: string; data?: unknown }) {
     if (event.type !== ROLE_RECORD) return state;
-    try { return roleCharacter(parseConversationRole(event.data)); }
+    try {
+      const identity = migratedIdentity(event.data);
+      if (identity) return { id: identity.characterId, library: accountLibrary(identity.accountId),
+        backendId: identity.backendId, accountId: identity.accountId };
+      return roleCharacter(parseConversationRole(event.data));
+    }
     catch { return null; }
   },
   wire: {

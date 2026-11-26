@@ -38,11 +38,11 @@ export class RoleBackgroundCache {
   private target(role: ConversationRole) {
     if (role.snapshot.profileId !== this.profileId) throw new Error("Background belongs to another DSH profile");
     const scope = this.scope(role.snapshot.backendId, role.snapshot.accountId);
-    const character = roleCharacter(role).id;
-    return { scope, character, key: scope + ":" + character,
+    const character = roleCharacter(role).id, snapshot = role.snapshot.id;
+    return { scope, key: scope + ":" + snapshot,
       directory: join(this.directory, scope),
-      file: join(this.directory, scope, digest(character) + ".image"),
-      identity: [this.profileId, role.snapshot.backendId, role.snapshot.accountId, character] };
+      file: join(this.directory, scope, `${snapshot}.image`),
+      identity: [this.profileId, role.snapshot.backendId, role.snapshot.accountId, character, snapshot] };
   }
 
   generation(role: ConversationRole): string {

@@ -4,7 +4,7 @@
 
 ## 1. 架构边界
 
-- 普通会话提交 `workspacePath`、可选 `workspaceId` 与本步可信 `model`，Gateway 按默认 profile 或工作区路径最长段前缀选择资源。用户从 Starry 角色详情开始对话时，新建正常 DSH 会话，后台通过现有 OAuth 与 `reading/catalog` 完整读取并核验资源，发布本插件的不可变快照后，用 `/starry-role` 写入 V2 `plugin:starry/role` 记录。角色会话只使用记录选定的本地快照与 Dart JS 核心，不回退 Gateway 或工作区默认选择。
+- 普通会话提交 `workspacePath`、可选 `workspaceId` 与本步可信 `model`，Gateway 按默认 profile 或工作区路径最长段前缀选择资源。角色会话由 owner-only `POST /api/starry.role-operations` 统一创建；先通过 OAuth 准备服务端可信快照，再登记工作区并持久写入 V1 `plugin:starry/role` 记录。角色会话只使用记录选定的快照与 Dart JS 核心，不回退 Gateway 或工作区默认选择。
 - DSH 不保存独立的 session ID → resource ID 映射，不提供默认角色配置。角色记录是会话的唯一选择来源，`starry.role` 投影仅用于侧栏展示与归类；侧栏在工作区上方展示角色入口及角色会话，点击恢复正常会话。角色会话不在工作区列表重复展示，但必须保留运行时工作区归属。无角色投影的普通会话不能按名称归到角色区。
 - `system-prompt/assemble` 承载角色卡；`agent/pre-step` 承载世界书条目。
 - 角色会话可从原生「对话配置」页签（空白会话从行菜单）管理本地配置。只读实际角色记录确定作用域，以宿主回合信号冻结已应用版本。预览与实际组装共享本地 Dart worker，新增段落使用官方 `interpolate: false`。不得改写世界书历史、普通会话或输入框内部状态。
@@ -13,7 +13,7 @@
 - 所有注入失败均 fail-open：不注入，但不得阻断正常对话。
 - 对话内容不离开本机；插件不读取 LLM key。
 - 会话日志使用当前 DSH 的 `snapshotEvents()`，写角色记录使用当前宿主 peer 的 `appendPluginRecord`。禁止误用旧 CLI 安装包或只提供 `events` 的 mock 证明宿主接线。
-- 缓存按宿主 `dshHomePath()`、启动根的 profile URL、后端 origin 与已验证账号隔离。授权与根版本每步重核；两个接缝共享冻结状态。坏摘要在重新准备时清除本插件对应快照并完整重取；磁盘读取/写入错误不得冒充缓存命中。
+- 缓存按宿主 `dshHomePath()`、启动根的 profile URL、后端 origin 与已验证账号隔离。每步按已选快照的历史依赖核验当前授权；两个接缝共享冻结状态。坏摘要在重新准备时清除对应快照并完整重取；磁盘读取/写入错误不得冒充缓存命中。
 - **服务端在同级 `starry_injection_service`（Dart），与本仓是协议两端。**
   改协议必须两侧一起改,并实际跑一次端到端注入 —— 两侧各自单测全绿也可能契约
   对不上。服务端那侧的约束见它自己的 `AGENTS.md`。
@@ -42,7 +42,7 @@ references 保留；实际命令经 `starry_cli` 执行，不从角色推断 CLI
 角色 Skill 只挂载到该会话的 agent scope。统一 Skill 面板和
 `GET /api/starry.skills` 补齐只读冷会话配置；只有原生当前目录的实际胜出项才
 标记生效。同名来源、停用、未挂载与缺少工具须可见，不能将配置目录当成权限。
-角色分组菜单的额外 group key 只作展示选择，读取时重新核对真实工作区成员与角色身份。
+角色分组由后端、账号、角色卡 ID 决定。执行工作区属于会话；创建时重新核对真实成员关系和目录。
 原生斜杠 source 和缓存维持宿主行为；插件另注册 `starry-skills` 查看入口。
 全局 Skill 入口的整个原生按钮与溢出菜单项激活均重置显式查看目标，
 覆盖文字点击和键盘激活；图标卸载时释放父入口监听。
@@ -51,9 +51,7 @@ references 保留；实际命令经 `starry_cli` 执行，不从角色推断 CLI
 宿主缺少必要能力时单独说明缺口、影响和替代方案，未经明确授权不修改宿主安装包。
 宿主扩展的验证不能作为插件在未修改官方宿主上已兼容的证据。
 
-`/starry-role` 是网页内部自动调用的命令，注册时设置 `hidden: true`；
-官方宿主忽略该字段，命令仍可能显示在斜杠候选列表中。
-手动误用只返回中文入口引导，授权、资源及协议错误仍保留具体原因。
+Starry 网页握手声明角色协议 V1 后才提交创建意图。持久操作、空草稿复用、版本升级和会话恢复由宿主服务统一负责；授权、资源及协议错误保留具体原因。
 
 DSH 0.2.2 的浏览器宿主支持 `sidebar.panellist` 与 `main` keyed slot。
 Starry 用同一个 `starry` 标识注册侧栏入口和主面板，追加星团、广场、我的，
@@ -245,12 +243,12 @@ npm test
 删除该 peer 会让 npm 不声明宿主必须提供 React，安装期失去版本对齐。
 
 `peerDependencies["@deepseek-ai/dsh-session"]` 同样是当前宿主契约：
-`/starry-role` 使用当前桌面宿主 0.2.2-rc.3 的 `appendPluginRecord` 写入当前会话。命令作用域
+角色服务使用当前桌面宿主 0.2.2-rc.3 的 `appendPluginRecord` 写入会话。角色服务作用域
 注入 `loader` 并以所选 profile URL 为父地址，通过 `loader.internal.import` 加载该 peer；插件
 源码目录不一定属于宿主拦截范围，原生动态 import 也不经过 DSH
 模块路由。DSH 的 linked package 加载器只将已声明 peer 的模块路由到当前安装；不能让这个导入落到
 机器上旧 CLI 的会话包，也不能复制另一份 Session 类参与宿主日志写入。
-该 peer 标记 optional，包管理器不另行安装会话模块；角色命令由当前 DSH
+该 peer 标记 optional，包管理器不另行安装会话模块；角色服务由当前 DSH
 宿主提供它，插件本地构建及协议测试不需要第二份宿主。
 
 改动生产 seam 时至少核对：

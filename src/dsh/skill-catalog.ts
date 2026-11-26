@@ -92,7 +92,7 @@ export async function serveSkillCatalog(request: Request, services: SkillCatalog
   const rows: CatalogRow[] = [...configured, ...cli].map(row => {
     const winner = host.find(item => item.name === row.name);
     const effective = row.enabled && row.mounted && Boolean(winner && winner.path === row.path
-      && winner.provider === (row.source === "role" ? "starry" : "starry-cli"));
+      && (row.source === "role" ? winner.source === "starry" : winner.provider === "starry-cli"));
     return { ...row, effective, invocation: effective ? winner!.invocation : undefined,
       ...(winner && !effective && winner.path !== row.path ? {
         shadowedBy: { source: winner.source, provider: winner.provider, path: winner.path },
@@ -104,6 +104,6 @@ export async function serveSkillCatalog(request: Request, services: SkillCatalog
       enabled: true, mounted: true, effective: true, activation: undefined,
       invocation: item.invocation, shadowedBy: undefined });
   }
-  return reply({ sessionId: id, role: role ? { title: role.title, snapshotId: role.snapshot.id } : null,
+  return reply({ sessionId: id, role: role ? { title: role.titleAtSelection, snapshotId: role.snapshot.id } : null,
     skills: rows, warnings });
 }

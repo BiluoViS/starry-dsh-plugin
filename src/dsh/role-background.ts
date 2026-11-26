@@ -1,7 +1,7 @@
 import { createHash } from "node:crypto";
 import type { BindableSession } from "./inject.js";
 import { ApiError, AuthorizationRequired, type Authorization } from "./oauth.js";
-import { conversationRole, roleCharacter } from "./role.js";
+import { conversationRole, type ConversationRole } from "./role.js";
 import { BACKGROUND_MAX_BYTES, backgroundType, type RoleBackgroundCache } from "./background-cache.js";
 
 export const ROLE_BACKGROUND_ROUTE = "/api/starry.role-background";
@@ -22,12 +22,38 @@ function deliveryURL(href: string, backend: string): URL {
   return url;
 }
 
+export async function readRoleImage(href: string, backend: string, hash: string,
+  signal: AbortSignal, fetchMedia: typeof fetch = fetch) {
+  const response = await fetchMedia(deliveryURL(href, backend), { signal, redirect: "error", credentials: "omit" });
+  if (!response.ok || !response.body || Number(response.headers.get("content-length")) > BACKGROUND_MAX_BYTES) {
+    await response.body?.cancel();
+    throw new Error("Starry media unavailable");
+  }
+  const reader = response.body.getReader();
+  const chunks: Uint8Array[] = [];
+  let size = 0;
+  try {
+    for (;;) {
+      signal.throwIfAborted();
+      const { done, value } = await reader.read();
+      if (done) break;
+      size += value.length;
+      if (size > BACKGROUND_MAX_BYTES) throw new Error("Starry media exceeds size limit");
+      chunks.push(value);
+    }
+  } finally { await reader.cancel().catch(() => {}); }
+  const bytes = Buffer.concat(chunks, size);
+  if (createHash("sha256").update(bytes).digest("hex") !== hash) throw new Error("Starry media digest mismatch");
+  return { bytes, type: backgroundType(bytes) };
+}
+
 /** The owner-only host route takes a session ID, never a URL, account or character ID. */
 export async function serveRoleBackground(
   request: Request,
   findSession: (id: string) => BindableSession | undefined,
   cache: RoleBackgroundCache,
   authorize: Authorize,
+  expectedHash: (role: ConversationRole) => Promise<string | undefined>,
   fetchMedia: typeof fetch = fetch,
 ): Promise<Response> {
   const headers: Record<string, string> = { "cache-control": "no-store", "x-content-type-options": "nosniff" };
@@ -45,13 +71,13 @@ export async function serveRoleBackground(
       const current = conversationRole(session);
       return current !== null && current.snapshot.profileId === role.snapshot.profileId &&
         current.snapshot.backendId === role.snapshot.backendId && current.snapshot.accountId === role.snapshot.accountId &&
-        roleCharacter(current).id === roleCharacter(role).id;
+        current.snapshot.id === role.snapshot.id;
     };
     const cached = await cache.load(role);
-    const deliverCached = () => {
+    const deliverCached = (expected?: string) => {
       request.signal.throwIfAborted();
       if (!sameSelection() || generation !== cache.generation(role)) return empty(404);
-      if (!cached) return empty(204);
+      if (!cached || expected !== undefined && cached.hash !== expected) return empty(204);
       const etag = `"${cached.hash}"`;
       return request.headers.get("if-none-match") === etag
         ? new Response(null, { status: 304, headers: { ...headers, etag } })
@@ -60,11 +86,13 @@ export async function serveRoleBackground(
         });
     };
     if (new URL(request.url).searchParams.get("cache") === "1") return deliverCached();
+    const hash = await expectedHash(role);
+    if (!hash) return empty(204);
     const { backendId, accountId } = role.snapshot;
     const authorization = await authorize(backendId, accountId, request.signal);
     if (authorization.backendId !== backendId || authorization.accountId !== accountId) return empty(403);
     const signal = AbortSignal.any([request.signal, authorization.signal]);
-    const path = `/api/v1/reading/catalog/characters/${roleCharacter(role).id}/media/background`;
+    const path = `/api/v1/reading/catalog/role-snapshots/${role.snapshot.id}/background`;
     let media;
     try { media = await authorization.request(path, signal); }
     catch (error) {
@@ -75,38 +103,15 @@ export async function serveRoleBackground(
       }
       throw error;
     }
-    if (media.role !== "background" || typeof media.hash !== "string" ||
-        !/^[0-9a-f]{64}$/.test(media.hash) || typeof media.href !== "string") return empty(502);
-    const url = deliveryURL(media.href, backendId);
+    if (media.role !== "background" || media.hash !== hash || typeof media.href !== "string") return empty(502);
+    deliveryURL(media.href, backendId);
     const etag = `"${media.hash}"`;
     signal.throwIfAborted();
     if (!sameSelection()) return empty(404);
-    if (cached?.hash === media.hash) return deliverCached();
-    const response = await fetchMedia(url, {
-      signal, redirect: "error", credentials: "omit",
-    });
-    if (!response.ok || !response.body || Number(response.headers.get("content-length")) > BACKGROUND_MAX_BYTES) {
-      await response.body?.cancel();
-      return empty(502);
-    }
-    const reader = response.body.getReader();
-    const chunks: Uint8Array[] = [];
-    let size = 0;
-    try {
-      for (;;) {
-        signal.throwIfAborted();
-        const { done, value } = await reader.read();
-        if (done) break;
-        size += value.length;
-        if (size > BACKGROUND_MAX_BYTES) return empty(502);
-        chunks.push(value);
-      }
-    } finally { await reader.cancel().catch(() => {}); }
-    const bytes = Buffer.concat(chunks, size);
-    if (createHash("sha256").update(bytes).digest("hex") !== media.hash) return empty(502);
+    if (cached?.hash === media.hash) return deliverCached(hash);
+    const { bytes, type } = await readRoleImage(media.href, backendId, hash, signal, fetchMedia);
     signal.throwIfAborted();
     if (!sameSelection()) return empty(404);
-    const type = backgroundType(bytes);
     await cache.store(role, bytes, media.hash, signal, generation);
     signal.throwIfAborted();
     if (!sameSelection() || generation !== cache.generation(role)) return empty(404);

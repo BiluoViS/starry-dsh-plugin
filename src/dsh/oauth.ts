@@ -73,9 +73,12 @@ export function isBackendUnavailable(error: unknown): boolean {
 function isConnectionFailure(error: unknown): boolean {
   if (!(error instanceof TypeError)) return false;
   const cause = error.cause as NodeJS.ErrnoException | undefined;
+  const proxyCause = cause?.cause as NodeJS.ErrnoException | undefined;
   return ["ECONNREFUSED", "ECONNRESET", "ENETUNREACH", "EHOSTUNREACH", "ENOTFOUND", "EAI_AGAIN",
     "EPIPE", "ETIMEDOUT", "UND_ERR_CONNECT_TIMEOUT", "UND_ERR_HEADERS_TIMEOUT", "UND_ERR_BODY_TIMEOUT",
-    "UND_ERR_SOCKET"].includes(cause?.code ?? "") ||
+    "UND_ERR_SOCKET", "UND_ERR_PRX_CONN"].includes(cause?.code ?? "") ||
+    [cause, proxyCause].some(item => item?.code === "UND_ERR_ABORTED" &&
+      /^Proxy response \(\d{3}\) !== 200 when HTTP Tunneling$/.test(item.message)) ||
     cause instanceof AggregateError && cause.errors.length > 0 && cause.errors.every(
       item => isConnectionFailure(new TypeError("connection failed", { cause: item })));
 }
@@ -94,11 +97,7 @@ function reference(...values: string[]): string {
   return "STARRY_DSH_" + createHash("sha256").update(JSON.stringify(values)).digest("hex").toUpperCase();
 }
 
-async function jsonResponse(response: Response, maxBytes = 1 << 20): Promise<Record<string, any>> {
-  if (!response.ok) {
-    void response.body?.cancel().catch(() => undefined);
-    throw new ApiError(response.status);
-  }
+async function readJSONObject(response: Response, maxBytes: number): Promise<Record<string, any>> {
   if (!response.headers.get("content-type")?.includes("application/json") || response.body === null) {
     throw new Error("Starry API 未返回 JSON");
   }
@@ -119,6 +118,19 @@ async function jsonResponse(response: Response, maxBytes = 1 << 20): Promise<Rec
   const value = JSON.parse(new TextDecoder("utf-8", { fatal: true }).decode(Buffer.concat(chunks)));
   if (!value || typeof value !== "object" || Array.isArray(value)) throw new Error("Starry API 响应无效");
   return value;
+}
+
+async function jsonResponse(response: Response, refreshing: boolean): Promise<Record<string, any>> {
+  if (response.ok) return await readJSONObject(response, 1 << 20);
+  if (refreshing && response.status === 400 && response.headers.get("content-type")?.includes("application/json")) {
+    // A rejected refresh grant needs consent again. Other 400s still indicate
+    // a request or protocol error, and must not open an authorization window.
+    const body = await readJSONObject(response, 4096).catch(() => undefined);
+    if (body?.error === "invalid_grant") throw new AuthorizationRequired("Starry 授权已失效，请重新授权");
+  } else {
+    void response.body?.cancel().catch(() => undefined);
+  }
+  throw new ApiError(response.status);
 }
 
 /** Node owns PKCE, the loopback receiver and secrets; the webpage sees only a consent URL. */
@@ -212,15 +224,16 @@ export class PluginOAuth {
     this.assertCurrent(generation);
   }
 
-  private async networkJSON(url: string | URL, init: RequestInit & { signal: AbortSignal }): Promise<Record<string, any>> {
+  private async networkJSON(url: string | URL, init: RequestInit & { signal: AbortSignal },
+    refreshing = false): Promise<Record<string, any>> {
     for (let attempt = 0; ; attempt++) {
       try {
         init.signal.throwIfAborted();
-        return await jsonResponse(await this.fetcher(url, { ...init, redirect: "manual" }));
+        return await jsonResponse(await this.fetcher(url, { ...init, redirect: "manual" }), refreshing);
       } catch (error) {
         // Once headers carry a definitive result, a failing response stream or
         // an expired timer must not overwrite that result.
-        if (error instanceof ApiError) throw error;
+        if (error instanceof ApiError || error instanceof AuthorizationRequired) throw error;
         if (init.signal.aborted && init.signal.reason?.name === "TimeoutError" &&
             (error === init.signal.reason || error instanceof Error && error.name === "AbortError" || isConnectionFailure(error))) {
           throw new BackendUnavailable("Starry 服务连接超时", { cause: error });
@@ -265,7 +278,7 @@ export class PluginOAuth {
       method: "POST", signal,
       headers: { "Content-Type": "application/x-www-form-urlencoded" },
       body: new URLSearchParams({ ...parameters, client_id: this.clientId, resource: metadata.resource }),
-    });
+    }, parameters.grant_type === "refresh_token");
     if (data.token_type !== "Bearer" || typeof data.access_token !== "string" || !data.access_token ||
         typeof data.refresh_token !== "string" || !data.refresh_token ||
         !Number.isFinite(data.expires_in) || data.expires_in <= 0) {
@@ -502,12 +515,16 @@ export class PluginOAuth {
         return await this.api("/api/v1/reading/catalog/role-offline-lease", token.accessToken, signal,
           { ...input, installation: token.offline!.installation });
       },
-      request: async (path, callerSignal) => {
+      request: async (path, callerSignal, body) => {
         this.assertCurrent(generation);
         let result;
-        try { result = await this.api(path, token.accessToken, AbortSignal.any([signal, callerSignal])); }
+        try { result = await this.api(path, token.accessToken, AbortSignal.any([signal, callerSignal]), body); }
         catch (error) {
-          if (error instanceof ApiError && (error.status === 401 || error.status === 403) && generation === this.generation) this.invalidate();
+          // A snapshot dependency may be denied while the account grant and
+          // unrelated snapshots are still valid. The runtime retires that lease.
+          const snapshotRoute = /^\/api\/v1\/reading\/catalog\/(?:role-snapshot-use$|role-snapshots(?:\/|\?|$)|characters\/[^/]+\/role-snapshots(?:\?|$))/.test(path);
+          if (error instanceof ApiError && (error.status === 401 || error.status === 403 && !snapshotRoute) &&
+              generation === this.generation) this.invalidate();
           throw error;
         }
         this.assertCurrent(generation);

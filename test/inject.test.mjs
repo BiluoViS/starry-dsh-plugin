@@ -133,6 +133,19 @@ test("scanInjectedKeys: reads the raw log, so a compacted entry stays excluded",
   assert.deepEqual([...scanInjectedKeys(session)], ["klbq-collapse:3"]);
 });
 
+test("versioned history recovers a complete old body and retains an unknown old identity", () => {
+  const session = fakeSession();
+  const complete = entryToUserMessage(entry());
+  session.append("user/message", complete);
+  session.append("user/message", { source: { ...complete.source, uid: 0 }, content: [] });
+  session.append("user/message", entryToUserMessage(entry({ uid: 42, key: "旧】\n关键词" })));
+  assert.deepEqual([...scanInjectedKeys(session, true)].map(JSON.parse), [
+    [complete.source.book, String(complete.source.uid), "cfa7a6844e450d81"],
+    [complete.source.book, "0", null],
+    [complete.source.book, "42", "cfa7a6844e450d81"],
+  ]);
+});
+
 // ------------------------------------------------------------------ message
 
 test("entryToUserMessage: carries the marker text and a durable identity", () => {

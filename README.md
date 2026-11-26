@@ -50,9 +50,13 @@ CLI 使用自己的用户配置与 `login`，不复制 DSH 的 OAuth 凭证，�
 工具取消、超时或输出超过 16 MiB 时先请求 CLI 正常退出，1 秒后仍未退出则强制终止；
 只有进程关闭后才向宿主返回失败，避免取消后命令继续运行。
 
-`/starry-role` 由网页自动调用，在支持 `hidden` 的宿主中不显示为斜杠命令候选。
-请从 Starry 角色详情开始对话，无需手动输入命令。本机宿主扩展及升级核验要求见
+请从 Starry 角色详情开始对话。网页和插件须握手确认角色协议 V1，宿主负责准备角色与创建会话。本机宿主扩展及升级核验要求见
 [AGENTS.md](./AGENTS.md)。
+
+侧栏把同一账号、同一来源的同一张角色卡放在一个入口。打开已有会话会保留原工作区和所选版本；
+新建默认用最新可用版本，也可以从「角色版本」选择旧版。对已有会话应用新版，从下个新回合生效。
+旧插件留下的会话需要停机迁移。`scripts/migrate-role-sessions.mjs` 默认只生成迁移计划；
+应用前须核对方案摘要并准备可校验备份。无法认证的旧快照保留会话历史，用户可显式重新准备版本。
 
 ## Binding authority
 
@@ -75,7 +79,8 @@ CLI 使用自己的用户配置与 `login`，不复制 DSH 的 OAuth 凭证，�
 
 侧栏“角色”区域位于工作区上方；标题右侧的小人加号打开“我的”选择角色。每个角色默认工作区显示为
 带小人图标的可折叠分组，名称显示角色名，内部列出多个会话，点击恢复正常会话。
-分组使用真实工作区成员关系与角色身份，普通会话不按同名标题归入角色区；
+分组只用后端、账号与角色卡 ID；工作区仍归各自会话，普通会话不按同名标题归入角色区。
+刷新角色版本会核对源角色名称，离线时显示最近一次核对的名称；
 折叠偏好保留，恢复当前会话时展开所属分组。角色会话不在工作区列表重复展示。
 小人图标沿用原生文件夹的蓝色描边与浅色填充；行高、悬停展开三角及右侧
 菜单/新建会话与工作区对齐。新建会话保留当前角色的资源选择，并重新检查
@@ -98,13 +103,16 @@ CLI 使用自己的用户配置与 `login`，不复制 DSH 的 OAuth 凭证，�
 当前账号；插件使用独立 `starry-dsh` OAuth PKCE 授权，复用网页登录完成同意。
 角色链路不要求独立 Starry Native 或 Gateway 运行。握手与会话动作不传账号凭证。
 
-角色准备采用同一 requestId 的 submit/status/commit；网页等待与刷新恢复使用
-同一接收会话。只有完整快照落盘并再次核权后才写角色记录和打开会话。
+角色准备由宿主持久管理，使用同一 requestId 查询进度和重试。只有完整快照落盘并再次核权后
+才写角色记录和打开会话。会话续聊保留已选版本；应用更新前可核对世界书版本、绑定、Skill
+和保留的会话配置，确认后从下个新回合生效。
 账号 API 的只读 GET 连接失败最多重试一次，仍受原操作超时约束；取消和
 HTTP 权限错误不重试。分组准备失败后再次点击新建，继续原请求和原会话；
 已取消的请求使用新请求。超时提示区分授权核验与角色资源准备。
 取消授权不会自动重开；退出或换号撤销插件凭证并清除对应账号缓存。
-每步只在线核验身份、根版本和使用资格，正文处理在本机；断网时本步不新增注入。
+每步在线核验历史快照及其依赖的当前使用权限，正文处理在本机。Starry 暂不可达时，
+可在签名凭证有效期内继续原会话，或显式用一份已下载、完整且凭证有效的快照新建。
+离线版本列表只显示符合这些条件的版本；未下载的版本需要联网准备。
 已进入 DSH 历史的正文仍由 DSH 保存，不随插件撤权追溯删除。
 
 ## Bound Skills
@@ -122,7 +130,8 @@ Skill 使用标准 `SKILL.md` 与完整相对目录，不新建运行器。插�
 旧授权需重新批准新增的 `catalog.skill.read`、`assets.skill.read` 与
 `assets.skill.package.read`，角色读取范围共十项，均为只读。
 Skill 所需脚本解释器、工具、MCP 或外部服务仍由 DSH 提供；
-声明工具缺失、同名冲突、无效 YAML 和触发限制会给出具体诊断。
+声明工具缺失、同名冲突、无效 YAML 和触发限制会给出具体诊断。必要 Skill 不可用会拦住切版，
+可选 Skill 因工具、解析或触发限制未能加载时会显示原因，其余 Skill 可继续使用。
 
 侧栏 **Skill**、角色分组 / 会话 / 工作区的 **查看 Skill** 菜单，以及
 `/starry-skills` 候选都打开同一列表。列表按所选会话展示角色绑定、
@@ -131,7 +140,7 @@ Skill 所需脚本解释器、工具、MCP 或外部服务仍由 DSH 提供；
 菜单和斜杠查看操作保留其明确指定的会话或分组。
 同名项显示当前生效来源，优先级以宿主原生注册表的实际结果为准。
 
-角色目录只读当前会话的 V2 记录和本地不可变快照，不写聊天事件、
+角色目录只读当前会话的 V1 选择和本地不可变快照，不写聊天事件、
 不激活冷 agent，也不以列表读取授予资源使用权限。尚未运行的会话显示
 “已配置”，运行挂载并核验后才显示“当前生效”。列表在选择变化、角色准备、
 宿主相关生命周期事件与连接重置时刷新；打开期间每 30 秒刷新，也支持手动刷新。
@@ -163,14 +172,14 @@ DSH ordinary workspace/session
 ```
 
 ```text
-Starry saved role → plugin OAuth + existing reading/catalog API
-                 → complete immutable account/profile/backend snapshot
+Starry saved role → plugin OAuth + trusted role snapshot API
+                 → verified immutable snapshot in the selected host profile
 DSH role record  → local Dart JS Worker
                  → character system section + durable worldbook messages
 fixed Skill files → agent-scoped native SkillRegistry → native discovery/calls
 ```
 
-Injected worldbook entries are logged in the session, so DSH can replay and compact them. The plugin scans those events and sends `alreadyInjected`, preventing the same entry from being appended twice.
+Injected worldbook entries are logged in the session. The plugin uses the book identity, entry UID and body digest to deduplicate them; a changed body can be injected once after an explicit snapshot update.
 
 The current DSH adapter does not invent a model name. The host-agnostic wire field is optional; it is sent only when a host exposes a trustworthy model identifier. Budget still comes from DSH's real token meter when available.
 

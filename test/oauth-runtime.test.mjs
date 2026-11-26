@@ -12,6 +12,10 @@ import { LocalRoleRuntime } from "../lib/dsh/local-runtime.js";
 import { accountLibrary } from "../lib/dsh/catalog-reader.js";
 import { RoleCommands } from "../lib/dsh/role-commands.js";
 import { SnapshotCache } from "../lib/dsh/snapshot-cache.js";
+import { RoleBackgroundCache } from "../lib/dsh/background-cache.js";
+import { serveRoleBackground } from "../lib/dsh/role-background.js";
+import { ROLE_RECORD } from "../lib/dsh/role.js";
+import { archiveBytes } from "./role-fixtures.mjs";
 
 const cardId = "20000000-0000-4000-8000-000000000001";
 const bookId = "20000000-0000-4000-8000-000000000002";
@@ -42,7 +46,7 @@ function offlineLease(state, input) {
     iss: state.origin, aud: "starry-dsh:offline-role-use", sub: state.account,
     token_type: "role_offline_lease", iat: now, exp: now + 8 * day / 1000,
     integration_id: "integration", credential_id: "credential", grant_version: state.grantVersion,
-    ...input,
+    ...input, graph: { manifestDigest: input.snapshot },
   })}`;
   return { token: `${prefix}.${sign("sha256", Buffer.from(prefix), leaseKeys.privateKey).toString("base64url")}`, publicKey: spki };
 }
@@ -69,7 +73,8 @@ function memoryCredentials() {
 
 async function fixture(t) {
   const state = { origin: "", account: "1001", scopes: [...readScopes],
-    requests: [], tokens: [], pkce: null, refreshes: 0, revoked: false, access: true, version: "6", grantVersion: 1 };
+    requests: [], tokens: [], pkce: null, refreshes: 0, revoked: false, access: true, version: "6", grantVersion: 1,
+    snapshots: new Map() };
   const server = createServer(async (req, res) => {
     const url = new URL(req.url, state.origin);
     const body = [];
@@ -102,6 +107,10 @@ async function fixture(t) {
         state.refreshes++;
         assert.equal(form.get("grant_type"), "refresh_token");
         assert.equal(form.get("refresh_token"), state.tokens.at(-1).refresh_token);
+        if (state.refreshError) {
+          res.statusCode = 400;
+          return json({ error: state.refreshError });
+        }
       }
       const token = { token_type: "Bearer", access_token: "not-a-jwt-access-" + state.tokens.length,
         refresh_token: "refresh-" + state.tokens.length, expires_in: 600 };
@@ -128,8 +137,69 @@ async function fixture(t) {
     if (req.method === "POST" && url.pathname === "/api/v1/reading/catalog/role-offline-lease") {
       return envelope(offlineLease(state, JSON.parse(raw)));
     }
-    if (url.pathname === `/api/v1/reading/catalog/characters/${cardId}/media/background`) {
+    if (req.method === "POST" && url.pathname.endsWith("/role-snapshots")) {
+      const { characterId, worldbookIds, expectedVersions } = JSON.parse(raw);
+      assert.equal(characterId, cardId);
+      const current = { [`character/${cardId}`]: "5", [`worldbook/${bookId}`]: state.version };
+      if (expectedVersions.some(item => current[`${item.type}/${item.id}`] !== item.version)) {
+        res.statusCode = 409;
+        return json({ success: false, error: { code: "content_changed" } });
+      }
+      const binding = { id: bindingId, character_id: cardId, worldbook_id: bookId, enabled: true, reference_type: "embedded" };
+      const bytes = archiveBytes({
+        backendId: state.origin, accountId: state.account, title: "Ada", worldbookIds, bindings: [binding],
+        background: { hash: createHash("sha256").update(backgroundPNG).digest("hex"), assetId: "media-item" },
+        assets: [{ type: "character", id: cardId, version: "5", content: {
+          id: cardId, name: "Ada", description: "PERSONA_LOCAL_ONLY", bindings: [binding],
+        } }, { type: "worldbook", id: bookId, version: state.version, content: { id: bookId, name: "World",
+          entries: [{ id: entryId, worldbook_id: bookId, entry_uid: "star",
+            content: "WORLD_LOCAL_ONLY", keys: ["星河"], use_probability: false },
+          ...(state.desktopOffline ? [{ id: offlineEntryId, worldbook_id: bookId, entry_uid: "day-seven",
+            content: "WORLD_NEW_ON_SECOND_TURN", keys: ["黄昏"], use_probability: false }] : [])],
+        } }],
+        skills: [{ id: skillBindingId, character_id: cardId, skill_id: skillId, enabled: true,
+          recommended_config: { activation: "always" },
+          skill_snapshot: { display_name: "Native test", files: [{ path: "SKILL.md", media_type: "text/markdown",
+            content: Buffer.from("---\nname: native-test\ndescription: Native test skill\n---\n" +
+              (state.desktopOffline && state.version === "7" ? "SKILL_FIXED_CUTOVER" : "SKILL_FIXED_LOCAL_ONLY")).toString("base64"),
+          }] },
+        }],
+      });
+      const summary = { id: bytes.id, characterId: cardId, characterVersion: "5", title: "Ada",
+        createdAt: new Date(state.now?.() ?? Date.now()).toISOString() };
+      state.snapshots.set(bytes.id, { ...bytes, summary });
+      return envelope(summary);
+    }
+    if (req.method === "POST" && url.pathname.endsWith("/role-snapshot-use")) {
+      const snapshot = state.snapshots.get(JSON.parse(raw).snapshot);
+      if (!state.access || state.useDenied || !snapshot) {
+        res.statusCode = snapshot ? 403 : 404;
+        return json({ success: false, error: { code: snapshot ? "permission_denied" : "not_found" } });
+      }
+      return envelope(snapshot.summary);
+    }
+    if (req.method === "GET" && url.pathname.endsWith(`/characters/${cardId}/role-snapshots`)) {
+      if (!state.access) { res.statusCode = 403; return json({ success: false }); }
+      return envelope({ items: [...state.snapshots.values()].map(item => item.summary),
+        page: { hasMore: false, nextCursor: "" } });
+    }
+    const chunk = /\/role-snapshots\/([a-f0-9]{64})$/.exec(url.pathname);
+    if (chunk) {
+      const snapshot = state.snapshots.get(chunk[1]);
+      if (!snapshot || !state.access) {
+        res.statusCode = snapshot ? 403 : 404;
+        return json({ success: false });
+      }
+      const offset = Number(url.searchParams.get("offset"));
+      return envelope({ id: snapshot.id, total: snapshot.bytes.length, offset,
+        bytes: snapshot.bytes.subarray(offset, offset + (512 << 10)).toString("base64") });
+    }
+    if (/\/role-snapshots\/[a-f0-9]{64}\/background$/.test(url.pathname)) {
       return envelope({ role: "background", hash: createHash("sha256").update(backgroundPNG).digest("hex"),
+        href: state.origin + "/fixture/background" });
+    }
+    if (url.pathname.endsWith(`/characters/${cardId}/media/cover`)) {
+      return envelope({ role: "cover", hash: createHash("sha256").update(backgroundPNG).digest("hex"),
         href: state.origin + "/fixture/background" });
     }
     if (url.pathname.endsWith("/use-access")) {
@@ -164,9 +234,10 @@ async function fixture(t) {
     if (url.pathname.endsWith("/entries/" + offlineEntryId)) return envelope(content(offlineEntryId, {
       worldbook_id: bookId, entry_uid: "day-seven", content: "WORLD_NEW_ON_SECOND_TURN", keys: ["黄昏"], use_probability: false,
     }, state.version));
-    if (url.pathname.endsWith("/characters/" + cardId)) return envelope(content(cardId, {
-      name: "Ada", description: "PERSONA_LOCAL_ONLY",
-    }, "5"));
+    if (url.pathname.endsWith("/characters/" + cardId)) return envelope({
+      ...content(cardId, { name: "Ada", description: "PERSONA_LOCAL_ONLY" }, "5"),
+      title: state.version === "7" ? "改名后的源角色" : "Ada",
+    });
     if (url.pathname.endsWith("/worldbooks/" + bookId)) return envelope(content(bookId, {
       name: "World",
     }, state.version));
@@ -234,6 +305,41 @@ test("corrupt provider credentials invalidate the grant and permit fresh authori
   assert.equal((await auth.operation("1001")).accountId, "1001");
 });
 
+test("only an invalid refresh grant asks for consent and lets the same role request complete", async t => {
+  const state = await fixture(t), credentials = memoryCredentials();
+  const root = await mkdtemp(join(tmpdir(), "starry-refresh-consent-"));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const events = [];
+  const commands = new RoleCommands(root, "desktop", credentials, "starry-dsh", async (_, type, data) => {
+    events.push({ type, data });
+  });
+  t.after(() => commands.dispose());
+  const { auth } = commands.runtime(state.origin);
+  await auth.authorize(state.open, "1001");
+  for (const [ref, raw] of credentials.values) {
+    if (raw.startsWith("{")) credentials.values.set(ref, JSON.stringify({ ...JSON.parse(raw), expiresAt: 0 }));
+  }
+  const agent = { id: "test-session", session: { snapshotEvents: () => events } };
+  const role = { version: 2, title: "Refresh recovery", backendId: state.origin, accountId: "1001",
+    assetLocators: [card], expectedVersions: {} };
+  const requestId = "refresh-consent";
+  const signal = new AbortController().signal;
+
+  state.refreshError = "invalid_request";
+  await assert.rejects(commands.prepare(role, requestId, signal, (_, url) => assert.equal(url, undefined)), /Starry API 400/);
+  assert.equal(events.length, 0);
+
+  state.refreshError = "invalid_grant";
+  let markOpened;
+  const opened = new Promise(resolve => { markOpened = resolve; });
+  const task = commands.prepare(role, requestId, signal, (_, url) => { if (url) markOpened(url); });
+  const url = await Promise.race([opened, task.then(() => assert.fail("expected consent"))]);
+  await state.open(url);
+  await commands.applySelection(agent, await task, signal, () => undefined);
+  assert.equal(events.length, 1);
+  assert.equal(events[0].type, "plugin:starry/role");
+});
+
 test("catalog-only grants require consent for acquired sources before reading resources", async t => {
   const state = await fixture(t), credentials = memoryCredentials();
   const auth = new PluginOAuth("desktop", state.origin, credentials);
@@ -290,7 +396,8 @@ test("snapshot runtime prepares once, freezes both seams, never sends probe or a
     assetLocators: [card], expectedVersions: { [card]: "5" } };
   const [role, duplicate] = await Promise.all([runtime.prepare(selection), runtime.prepare(selection)]);
   assert.deepEqual(role, duplicate);
-  assert.equal(state.requests.filter(req => req.path.endsWith("/bindings")).length, 1);
+  const downloads = () => state.requests.filter(req => /\/role-snapshots\/[a-f0-9]{64}$/.test(req.path)).length;
+  assert.equal(downloads(), 1);
   const beforeMetadata = state.requests.length;
   const localGraph = await runtime.configuredGraph(role);
   assert.deepEqual(localGraph.assetLocators, role.assetLocators);
@@ -304,23 +411,33 @@ test("snapshot runtime prepares once, freezes both seams, never sends probe or a
     alreadyInjected: [], recall: { minScore: 999 } });
   assert.match(persona.card.systemText, /PERSONA_LOCAL_ONLY/);
   assert.equal(lore.entries[0].content, "WORLD_LOCAL_ONLY");
+  const known = await runtime.resolve(frozen, { probe: "星河", alreadyInjectedContent: [] });
+  const entry = known.entries[0];
+  assert.ok(entry.contentDigest);
+  for (const digest of [entry.contentDigest, null]) {
+    const once = await runtime.resolve(frozen, { probe: "星河",
+      alreadyInjectedContent: [JSON.stringify([entry.book, String(entry.uid), digest])] });
+    assert.deepEqual(once.entries, []);
+  }
   assert.equal(state.requests.length, before, "both core resolves are local, without repeated auth or payload reads");
   const restarted = new LocalRoleRuntime(root, auth);
   t.after(() => restarted.dispose());
   assert.match((await restarted.resolve(await restarted.beginStep(role), {})).card.systemText, /PERSONA_LOCAL_ONLY/);
   assert.deepEqual((await runtime.prepare(selection)).snapshot, role.snapshot);
-  assert.equal(state.requests.filter(req => req.path.endsWith("/bindings")).length, 1, "cache reuse does not re-download正文");
-  await writeFile(join(new SnapshotCache(root, role.snapshot).directory, "snapshots", role.snapshot.id, "payload.json"), "{}");
-  await assert.rejects(runtime.beginStep(role), /integrity/);
+  assert.equal(downloads(), 1, "cache reuse does not re-download the archive");
+  await writeFile(join(new SnapshotCache(root, role.snapshot).directory, "snapshots", role.snapshot.id, "package.json"), "{}");
+  await runtime.beginStep(role);
   const repaired = await runtime.prepare(selection);
   assert.match((await runtime.resolve(await runtime.beginStep(repaired), {})).card.systemText, /PERSONA_LOCAL_ONLY/);
-  assert.equal(state.requests.filter(req => req.path.endsWith("/bindings")).length, 2, "corruption requires a complete authenticated re-download");
+  assert.equal(downloads(), 2, "corruption requires a complete authenticated re-download");
   assert.ok(state.requests.every(req => !JSON.stringify(req).includes("PRIVATE_CHAT") && !JSON.stringify(req).includes("alreadyInjected")));
   state.version = "7";
-  await assert.rejects(runtime.beginStep(role), /新版本/);
+  const edited = await runtime.prepare(selection);
+  assert.notEqual(edited.snapshot.id, role.snapshot.id);
+  assert.equal((await runtime.beginStep(role)).role.snapshot.id, role.snapshot.id);
   state.version = "6";
   state.access = false;
-  await assert.rejects(runtime.beginStep(role), /approved/);
+  await assert.rejects(runtime.beginStep(role), /资源读取或使用权限不足/);
   state.access = true;
   auth.invalidate();
   await assert.rejects(runtime.resolve(frozen, {}), /状态已变化/);
@@ -329,7 +446,7 @@ test("snapshot runtime prepares once, freezes both seams, never sends probe or a
   await assert.rejects(runtime.configuredGraph(role), /停用/);
 });
 
-test("cancelled authorization stays cancelled on retries and removes the consent URL", async t => {
+test("cancelled role authorization clears the pending grant before a later preparation", async t => {
   const state = await fixture(t);
   const root = await mkdtemp(join(tmpdir(), "starry-cancel-"));
   t.after(() => rm(root, { recursive: true, force: true }));
@@ -337,24 +454,16 @@ test("cancelled authorization stays cancelled on retries and removes the consent
     assert.fail("cancelled request must not write a session record");
   });
   t.after(() => commands.dispose());
-  const runtime = commands.runtime(state.origin);
   let opened;
   const ready = new Promise(resolve => { opened = resolve; });
-  const authorize = runtime.auth.authorize.bind(runtime.auth);
-  runtime.auth.authorize = (open, account, signal) => authorize(async url => { await open(url); opened(); }, account, signal);
-  const agent = { id: "cancel-session", session: { snapshotEvents: () => [] } };
   const role = { version: 2, title: "Ada", backendId: state.origin, accountId: "1001", assetLocators: [card], expectedVersions: {} };
-  const handle = action => commands.handle({ agent, rawInput: JSON.stringify({ version: 2, requestId: "cancel-request", action, role }) });
-  await handle("submit");
-  await ready;
-  assert.ok(JSON.parse((await handle("status")).text).authorizationUrl);
-  await handle("cancel");
-  await commands.requests.get(agent.id + "\0cancel-request").task;
-  const status = JSON.parse((await handle("submit")).text);
-  assert.equal(status.status, "error");
-  assert.equal(status.message, "角色准备已取消");
-  assert.equal(status.authorizationUrl, undefined);
-  assert.equal((await handle("commit")).kind, "error");
+  const controller = new AbortController();
+  const preparing = commands.prepare(role, "cancel-request", controller.signal, (_, url) => { if (url) opened(url); });
+  const rejected = assert.rejects(preparing, /授权取消或超时/);
+  assert.ok(await Promise.race([ready, preparing]));
+  controller.abort();
+  await rejected;
+  await assert.rejects(commands.runtime(state.origin).auth.operation("1001"), /请先为当前账号授权/);
 });
 
 test("failed snapshot cleanup blocks reuse until a later attempt succeeds", async t => {
@@ -386,11 +495,11 @@ test("failed snapshot cleanup blocks reuse until a later attempt succeeds", asyn
   assert.equal(clear.mock.callCount(), 2);
 
   failRemoval = false;
-  await assert.rejects(runtime.beginStep(role), /snapshot/i);
+  await runtime.beginStep(role);
   assert.equal(clear.mock.callCount(), 3);
   const fresh = await runtime.prepare(selection);
   assert.match((await runtime.resolve(await runtime.beginStep(fresh), {})).card.systemText, /PERSONA_LOCAL_ONLY/);
-  assert.equal(state.requests.filter(req => req.path.endsWith("/bindings")).length, 2);
+  assert.equal(state.requests.filter(req => /\/role-snapshots\/[a-f0-9]{64}$/.test(req.path)).length, 2);
 });
 
 test("a renewed role resumes after restart on outage day seven, then expires", async t => {
@@ -403,8 +512,9 @@ test("a renewed role resumes after restart on outage day seven, then expires", a
   const reopen = () => new LocalRoleRuntime(root, new PluginOAuth("desktop", state.origin, credentials), undefined, () => now);
   const runtime = reopen();
   await runtime.auth.authorize(state.open, "1001");
-  const role = await runtime.prepare({ version: 2, title: "Ada", backendId: state.origin,
-    accountId: "1001", assetLocators: [card], expectedVersions: {} });
+  const selection = { version: 2, title: "Ada", backendId: state.origin,
+    accountId: "1001", assetLocators: [card], expectedVersions: {} };
+  const role = await runtime.prepare(selection);
   const requests = () => state.requests.filter(req => req.path.endsWith("/role-offline-lease")).length;
   await runtime.beginStep(role, true);
   assert.equal(requests(), 1);
@@ -414,12 +524,29 @@ test("a renewed role resumes after restart on outage day seven, then expires", a
   now += 1000;
   await runtime.beginStep(role);
   assert.equal(requests(), 2);
+  state.version = "99";
+  const unleased = await runtime.prepare(selection);
+  assert.notEqual(unleased.snapshot.id, role.snapshot.id);
+  const online = await runtime.listVersions(selection, "", new AbortController().signal);
+  assert.equal(online.mode, "online");
+  assert.equal(online.sourceVersion, "5");
+  assert.equal(online.items.length, 2);
+  assert.ok(online.items.every(item => item.cached));
+  state.access = false;
+  await assert.rejects(runtime.listVersions(selection, "", new AbortController().signal), /403/);
+  state.access = true;
   runtime.dispose();
 
   state.unavailable = true;
   const restarted = reopen();
   t.after(() => restarted.dispose());
   now += 7 * day;
+  const offline = await restarted.listVersions(selection, "", new AbortController().signal);
+  assert.equal(offline.mode, "offline");
+  assert.equal(offline.sourceVersion, undefined, "cache age cannot identify the current source");
+  assert.deepEqual(offline.items.map(item => [item.id, item.offlineUntil]), [[role.snapshot.id, now + day]]);
+  assert.equal((await restarted.prepare({ ...selection, snapshotId: role.snapshot.id })).snapshot.id, role.snapshot.id);
+  await assert.rejects(restarted.prepare(selection), /503/);
   const first = await restarted.beginStep(role);
   assert.equal(first.offlineUntil, now + day);
   const cardPlan = await restarted.resolve(first, { model: "test-model" });
@@ -429,11 +556,52 @@ test("a renewed role resumes after restart on outage day seven, then expires", a
   assert.ok(worldPlan.entries.some(entry => JSON.stringify(entry).includes("WORLD_LOCAL_ONLY")));
   assert.equal(await restarted.beginStep(role, true).then(() => true, () => false), false, "cannot commit a new role offline");
   now += day;
+  assert.deepEqual((await restarted.listVersions(selection, "", new AbortController().signal)).items, []);
   await assert.rejects(restarted.beginStep(role), /离线授权已到期/);
   await assert.rejects(restarted.resolve(second, { model: "test-model" }), /离线授权已到期/);
 });
 
-test("an observed version mismatch removes the old lease before a later outage or restart", async t => {
+test("proxy connection failure preserves the offline lease across restart, but API denial still revokes it", async t => {
+  const state = await fixture(t);
+  const root = await mkdtemp(join(tmpdir(), "starry-offline-proxy-"));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const credentials = memoryCredentials();
+  let mode = "";
+  const fetcher = (url, init) => {
+    if (mode === "proxy") return Promise.reject(new TypeError("fetch failed", { cause: { code: "UND_ERR_PRX_CONN" } }));
+    if (mode === "proxy-rejected") {
+      const cause = Object.assign(new DOMException("Request was cancelled.", "Error"), {
+        cause: Object.assign(new Error("Proxy response (502) !== 200 when HTTP Tunneling"), { code: "UND_ERR_ABORTED" }),
+      });
+      return Promise.reject(new TypeError("fetch failed", { cause }));
+    }
+    if (mode === "denied") return Promise.resolve(new Response("denied", { status: 403 }));
+    return fetch(url, init);
+  };
+  const reopen = () => new LocalRoleRuntime(root, new PluginOAuth("desktop", state.origin, credentials, "starry-dsh", fetcher));
+  const runtime = reopen();
+  await runtime.auth.authorize(state.open, "1001");
+  const role = await runtime.prepare({ version: 2, title: "Ada", backendId: state.origin,
+    accountId: "1001", assetLocators: [card], expectedVersions: {} });
+  await runtime.beginStep(role, true);
+  mode = "proxy";
+  assert.ok((await runtime.beginStep(role)).offlineUntil);
+  assert.equal(runtime.roleAvailability(role).state, "offline");
+  runtime.dispose();
+  const restarted = reopen();
+  t.after(() => restarted.dispose());
+  assert.ok((await restarted.beginStep(role)).offlineUntil);
+  mode = "proxy-rejected";
+  assert.match((await restarted.resolve(await restarted.beginStep(role), {})).card.systemText, /PERSONA_LOCAL_ONLY/);
+  assert.ok(await new SnapshotCache(root, role.snapshot).readLease(role.snapshot));
+  mode = "denied";
+  await assert.rejects(restarted.beginStep(role), /Starry API 403/);
+  assert.equal(await new SnapshotCache(root, role.snapshot).readLease(role.snapshot), undefined);
+  mode = "proxy";
+  await assert.rejects(restarted.beginStep(role), /连接 Starry 服务失败/);
+});
+
+test("edits preserve the old lease, but permission denial removes it before outage or restart", async t => {
   const state = await fixture(t);
   const root = await mkdtemp(join(tmpdir(), "starry-offline-denial-"));
   t.after(() => rm(root, { recursive: true, force: true }));
@@ -444,12 +612,18 @@ test("an observed version mismatch removes the old lease before a later outage o
   const role = await runtime.prepare({ version: 2, title: "Ada", backendId: state.origin,
     accountId: "1001", assetLocators: [card], expectedVersions: {} });
   await runtime.beginStep(role, true);
+  const cache = new SnapshotCache(root, role.snapshot);
   state.unavailable = true;
   const stillValid = await runtime.beginStep(role);
   state.unavailable = false;
   state.version = "7";
-  await assert.rejects(runtime.beginStep(role), /新版本/);
-  assert.throws(() => runtime.assertStep(stillValid), /新版本/);
+  await runtime.beginStep(role);
+  runtime.assertStep(stillValid);
+  state.access = false;
+  await assert.rejects(runtime.beginStep(role), /权限不足/);
+  assert.throws(() => runtime.assertStep(stillValid), /权限不足/);
+  assert.equal(await cache.readLease(role.snapshot), undefined);
+  assert.ok(await cache.find(role.snapshot.id), "a resource denial removes the lease without evicting the immutable package");
   runtime.dispose();
   state.unavailable = true;
   const restarted = reopen();
@@ -469,8 +643,8 @@ test("denial retires the installation identity when the lease file cannot be rem
     accountId: "1001", assetLocators: [card], expectedVersions: {} });
   await runtime.beginStep(role, true);
   const remove = t.mock.method(SnapshotCache.prototype, "revokeLease", async () => { throw new Error("read only"); });
-  state.version = "7";
-  await assert.rejects(runtime.beginStep(role), /新版本/);
+  state.useDenied = true;
+  await assert.rejects(runtime.beginStep(role), /权限不足/);
   assert.equal(remove.mock.callCount(), 1);
   remove.mock.restore();
   assert.ok(await new SnapshotCache(root, role.snapshot).readLease(role.snapshot));
@@ -516,42 +690,6 @@ test("read requests recover one connection failure without retrying permission f
   assert.equal(calls, 1, "permission errors keep the original authorization behavior");
 });
 
-test("Node request state is idempotent and commit writes one session-owned record", async t => {
-  const state = await fixture(t);
-  const root = await mkdtemp(join(tmpdir(), "starry-command-"));
-  t.after(() => rm(root, { recursive: true, force: true }));
-  const credentials = memoryCredentials();
-  const commands = new RoleCommands(root, "desktop", credentials, "starry-dsh", async (session, type, data) => {
-    session.events.push({ type, data });
-  });
-  t.after(() => commands.dispose());
-  await commands.runtime(state.origin).auth.authorize(state.open, "1001");
-  const unprepared = { type: "plugin:starry/role", data: {
-    version: 1, title: "Unprepared", assetLocators: ["local#character/old"],
-    requestId: "request-1",
-  } };
-  const agent = { id: "normal-session", session: { events: [unprepared], snapshotEvents() { return this.events; } } };
-  const role = { version: 2, title: "Ada", backendId: state.origin, accountId: "1001", assetLocators: [card], expectedVersions: {} };
-  const handle = async action => {
-    const result = await commands.handle({ agent, rawInput: JSON.stringify({ version: 2, requestId: "request-1", action, role }) });
-    assert.equal(result.kind, "success", result.text);
-    return JSON.parse(result.text);
-  };
-  assert.equal((await handle("submit")).status, "preparing");
-  assert.equal((await handle("submit")).status, "preparing");
-  // Wait on the owned task rather than retrying a network operation or using sleeps.
-  await commands.requests.get(agent.id + "\0request-1").task;
-  assert.equal((await handle("status")).status, "ready");
-  assert.deepEqual((await Promise.all([handle("commit"), handle("commit")])).map(result => result.status), ["committed", "committed"]);
-  assert.equal(agent.session.events.length, 2);
-  assert.equal(agent.session.events[0], unprepared, "preparation preserves durable history");
-  assert.equal(agent.session.events[1].data.version, 2);
-  assert.equal((await handle("submit")).status, "committed");
-  assert.equal(state.requests.filter(req => req.path.endsWith("/bindings")).length, 1);
-  assert.equal((await commands.handle({ agent: { id: "other", session: { snapshotEvents: () => [] } },
-    rawInput: JSON.stringify({ version: 2, requestId: "request-1", action: "status" }) })).kind, "error");
-});
-
 test("revoked or changed grants clear cached content and prevent frozen-step reuse", async t => {
   const state = await fixture(t);
   const root = await mkdtemp(join(tmpdir(), "starry-revoke-"));
@@ -563,19 +701,38 @@ test("revoked or changed grants clear cached content and prevent frozen-step reu
   t.after(() => runtime.dispose());
   const selection = { version: 2, title: "Ada", backendId: state.origin, accountId: "1001",
     assetLocators: [card], expectedVersions: {} };
-  const role = await runtime.prepare(selection);
+  const role = { ...await runtime.prepare(selection), operationId: "background-recovery" };
   const frozen = await runtime.beginStep(role);
   const cache = new SnapshotCache(root, role.snapshot);
+  const backgrounds = new RoleBackgroundCache(root, role.snapshot.profileId);
+  const backgroundHash = createHash("sha256").update(backgroundPNG).digest("hex");
+  await backgrounds.store(role, backgroundPNG, backgroundHash,
+    new AbortController().signal, backgrounds.generation(role));
+  const session = { snapshotEvents: () => [{ type: ROLE_RECORD, data: role }] };
+  const local = new Request("http://localhost/api/starry.role-background?session=role&cache=1");
+  const noNetwork = () => assert.fail("Restoring a downloaded background must not request authorization or media");
+  const restoreBackground = async () => {
+    const restarted = new RoleBackgroundCache(root, role.snapshot.profileId);
+    const pinnedHash = async selected => (await runtime.configuredGraph(selected)).backgroundHash;
+    const response = await serveRoleBackground(local, () => session, restarted, noNetwork, pinnedHash, noNetwork);
+    assert.equal(response.status, 200, "background survives cleared role content in a new cache instance");
+    assert.deepEqual(Buffer.from(await response.arrayBuffer()), backgroundPNG);
+    const conditional = new Request(local.url, { headers: { "if-none-match": `"${backgroundHash}"` } });
+    const unchanged = await serveRoleBackground(conditional, () => session, restarted, noNetwork, pinnedHash, noNetwork);
+    assert.equal(unchanged.status, 304);
+  };
   state.grantVersion++;
   await assert.rejects(runtime.beginStep(role), /授权范围/);
   await runtime.cleanup;
   await assert.rejects(access(cache.directory), { code: "ENOENT" });
+  await restoreBackground();
   await assert.rejects(runtime.resolve(frozen, {}), /状态已变化/);
   await runtime.prepare(selection);
   state.revoked = true;
   await assert.rejects(runtime.beginStep(role), /401/);
   await runtime.cleanup;
   await assert.rejects(access(cache.directory), { code: "ENOENT" });
+  await restoreBackground();
 });
 
 test("logout racing a committed provider write removes token and pointer before a late prepare can publish", async t => {
@@ -606,14 +763,10 @@ test("logout racing a committed provider write removes token and pointer before 
   await assert.rejects(runtime.prepare({ backendId: state.origin }), /重新授权/);
 });
 
-test("installed desktop runs the real command lifecycle, durable role record and local seams", {
-  skip: !existsSync("/Applications/DeepSeek Harness.app/Contents/MacOS/DeepSeek Harness"),
-  timeout: 45000,
-}, async t => {
-  const state = await fixture(t);
-  state.desktopOffline = true;
-  const child = spawn("/Applications/DeepSeek Harness.app/Contents/MacOS/DeepSeek Harness",
-    [new URL("./desktop-role-runner.mjs", import.meta.url).pathname, state.origin, "skills"], {
+const desktopElectron = "/Applications/DeepSeek Harness.app/Contents/MacOS/DeepSeek Harness";
+async function runDesktopRoleFixture(t, state, ...args) {
+  const child = spawn(desktopElectron,
+    [new URL("./desktop-role-runner.mjs", import.meta.url).pathname, state.origin, "skills", ...args], {
       env: { ...process.env, ELECTRON_RUN_AS_NODE: "1" }, stdio: ["ignore", "pipe", "pipe", "ipc"],
     });
   let output = "", verified;
@@ -628,18 +781,44 @@ test("installed desktop runs the real command lifecycle, durable role record and
       state.unavailable = message.offline;
       child.send({ offline: message.offline });
     }
+    if (message.version) { state.version = message.version; child.send({ version: message.version }); }
     if (message.verified) verified = message.verified;
   });
   t.after(() => { if (child.exitCode === null) child.kill(); });
-  const code = await new Promise((resolve, reject) => {
+  const exit = await new Promise((resolve, reject) => {
     child.on("error", reject);
-    child.on("exit", resolve);
+    child.on("exit", (code, signal) => resolve({ code, signal }));
   });
+  return { ...exit, output, verified };
+}
+
+test("installed desktop runs the owner route with native session services and local seams", {
+  skip: !existsSync(desktopElectron), timeout: 45000,
+}, async t => {
+  const state = await fixture(t);
+  state.desktopOffline = true;
+  const { code, output, verified } = await runDesktopRoleFixture(t, state);
   assert.equal(code, 0, output);
-  assert.equal(verified.length, 11);
+  assert.ok(verified.includes("source cover is authorized and separate from session selection"));
+  assert.ok(verified.includes("native fork preserves the history, workspace and snapshot at its cut"));
+  assert.ok(verified.includes("native preview, durable cutover, preserved config and updated Skill"));
   assert.ok(verified.includes("day-seven, two real host seams after reload, no duplicate injection, expired lease"));
-  assert.equal(state.requests.filter(request => request.path.endsWith("/bindings")).length, 1);
-  assert.equal(state.requests.filter(request => request.path === "/fixture/background").length, 1);
+  assert.equal(state.requests.filter(req => /\/role-snapshots\/[a-f0-9]{64}$/.test(req.path)).length, 2);
+  assert.equal(state.requests.filter(request => request.path === "/fixture/background").length, 3);
   assert.ok(state.requests.every(request => !JSON.stringify(request).includes("PRIVATE_CHAT") &&
     !JSON.stringify(request).includes("alreadyInjected")));
+});
+
+test("installed desktop recovers a role cutover after process death between log and journal commits", {
+  skip: !existsSync(desktopElectron), timeout: 45000,
+}, async t => {
+  const state = await fixture(t);
+  state.desktopOffline = true;
+  const scratch = await mkdtemp(join(tmpdir(), "starry-desktop-crash-"));
+  t.after(() => rm(scratch, { recursive: true, force: true }));
+  const stopped = await runDesktopRoleFixture(t, state, "crash", scratch);
+  assert.equal(stopped.signal, "SIGKILL", stopped.output);
+  const resumed = await runDesktopRoleFixture(t, state, "resume", scratch);
+  assert.equal(resumed.code, 0, resumed.output);
+  assert.deepEqual(resumed.verified, ["cold boot completes persisted selection once and restores the matching Skill"]);
 });

@@ -1,9 +1,8 @@
 import { createHash } from "node:crypto";
 import { lstat, mkdir, mkdtemp, open, readFile, readdir, rename, rm } from "node:fs/promises";
 import { join } from "node:path";
-import type { SnapshotGraph } from "./catalog-reader.js";
-import { accountLibrary, locatorTarget } from "./catalog-reader.js";
-import { boundSkill, skillFiles } from "./skill-package.js";
+import { decodeSnapshot, MAX_SNAPSHOT_BYTES, SNAPSHOT_ID, type SnapshotGraph } from "./role-snapshot-reader.js";
+import { skillFiles } from "./skill-package.js";
 
 export interface CacheIdentity {
   profileId: string;
@@ -15,15 +14,7 @@ export interface SnapshotRef extends CacheIdentity {
   id: string;
 }
 
-interface Manifest {
-  schemaVersion: 1;
-  identity: CacheIdentity;
-  id: string;
-  payloadSha256: string;
-  payloadBytes: number;
-}
-
-function hash(value: string | Buffer): string {
+function hash(value: string): string {
   return createHash("sha256").update(value).digest("hex");
 }
 
@@ -32,47 +23,6 @@ function sameIdentity(a: CacheIdentity, b: CacheIdentity): boolean {
 }
 
 export class SnapshotCorruption extends Error {}
-
-function validateGraph(graph: SnapshotGraph, identity: CacheIdentity): void {
-  if (graph?.payload?.schemaVersion !== 1 || graph.payload.accountId !== identity.accountId ||
-      !Array.isArray(graph.payload.assets) || !Array.isArray(graph.assetLocators) ||
-      graph.assetLocators.length === 0 || graph.assetLocators.length > 256 ||
-      new Set(graph.assetLocators).size !== graph.assetLocators.length ||
-      typeof graph.versions !== "object" || graph.versions === null || Array.isArray(graph.versions) ||
-      !Array.isArray(graph.accessResources) || !Array.isArray(graph.bindings)) {
-    throw new SnapshotCorruption("Invalid snapshot schema");
-  }
-  const library = accountLibrary(identity.accountId);
-  const targets = graph.assetLocators.map(locator => {
-    try {
-      if (!locator.startsWith(library + "#")) throw new Error("account mismatch");
-      return locatorTarget(locator);
-    } catch { throw new SnapshotCorruption("Invalid snapshot resource identity"); }
-  });
-  if (targets[0]?.type !== "character" || targets.slice(1).some(target => target.type !== "worldbook") ||
-      graph.payload.assets.length !== targets.length || Object.keys(graph.versions).length !== targets.length ||
-      targets.some((target, index) => {
-        const asset = graph.payload.assets[index];
-        return asset === undefined || asset.locator !== graph.assetLocators[index] || asset.content?.id !== target.id ||
-          !/^[0-9]+$/.test(graph.versions[asset.locator] ?? "") ||
-          target.type === "worldbook" && (!Array.isArray(asset.content.entries) ||
-            asset.content.entries.some((entry: any) => entry?.worldbook_id !== target.id));
-      }) ||
-      graph.bindings.some(binding => !binding || binding.character_id !== targets[0]!.id ||
-        binding.enabled !== false && !targets.some(target => target.type === "worldbook" && target.id === binding.worldbook_id))) {
-    throw new SnapshotCorruption("Incomplete snapshot dependencies");
-  }
-  if (graph.skills !== undefined) {
-    if (!Array.isArray(graph.skills) || graph.skills.length > 256) throw new SnapshotCorruption("Invalid Skill graph");
-    try {
-      for (const skill of graph.skills) boundSkill(skill.id, skill, targets[0]!.id);
-    } catch { throw new SnapshotCorruption("Invalid fixed Skill package"); }
-  }
-}
-
-function identityKey(identity: CacheIdentity): string {
-  return JSON.stringify([identity.profileId, identity.backendId, identity.accountId]);
-}
 
 async function writeDurable(path: string, bytes: string | Buffer): Promise<void> {
   const file = await open(path, "wx", 0o600);
@@ -91,7 +41,7 @@ export class SnapshotCache {
   constructor(dshHome: string, identity: CacheIdentity) {
     if (!identity.profileId || !identity.backendId || !identity.accountId) throw new Error("Incomplete cache identity");
     this.identity = Object.freeze({ ...identity });
-    this.directory = join(dshHome, "starry", hash(identity.profileId), hash(identity.backendId), hash(identity.accountId));
+    this.directory = join(dshHome, "starry", "role-snapshots", hash(identity.profileId), hash(identity.backendId), hash(identity.accountId));
   }
 
   private async initialize(): Promise<void> {
@@ -102,14 +52,10 @@ export class SnapshotCache {
     }
   }
 
-  async publish(graph: SnapshotGraph, signal: AbortSignal): Promise<SnapshotRef> {
+  async publish(id: string, bytes: Buffer, signal: AbortSignal): Promise<SnapshotRef> {
     signal.throwIfAborted();
-    validateGraph(graph, this.identity);
-    const bytes = Buffer.from(JSON.stringify(graph));
-    if (bytes.length > 32 << 20) throw new Error("Snapshot exceeds cache limit");
-    const payloadSha256 = hash(bytes);
-    const id = hash(identityKey(this.identity) + "\0" + payloadSha256);
     const ref = { ...this.identity, id };
+    const graph = decodeSnapshot(bytes, ref);
     await this.initialize();
     const existing = await this.find(id);
     if (existing !== null) {
@@ -118,10 +64,8 @@ export class SnapshotCache {
     }
     const staging = await mkdtemp(join(this.directory, "staging", "prepare-"));
     try {
-      const manifest: Manifest = { schemaVersion: 1, identity: this.identity, id, payloadSha256, payloadBytes: bytes.length };
-      await writeDurable(join(staging, "payload.json"), bytes);
-      await writeDurable(join(staging, "manifest.json"), JSON.stringify(manifest));
-      for (const skill of graph.skills ?? []) {
+      await writeDurable(join(staging, "package.json"), bytes);
+      for (const skill of graph.skills) {
         if (!skill.enabled) continue;
         const directory = join(staging, "skills", skill.id);
         for (const file of skillFiles(skill.skill_snapshot)) {
@@ -139,7 +83,6 @@ export class SnapshotCache {
         // Concurrent publication of identical bytes is safe only after validation.
         await this.load(ref);
       }
-      await this.rebuildIndex();
       return ref;
     } finally {
       await rm(staging, { recursive: true, force: true });
@@ -154,22 +97,15 @@ export class SnapshotCache {
     const directory = join(this.directory, "snapshots", ref.id);
     const directoryStat = await lstat(directory);
     if (!directoryStat.isDirectory() || directoryStat.isSymbolicLink()) throw new SnapshotCorruption("Invalid snapshot directory");
-    const manifestPath = join(directory, "manifest.json"), payloadPath = join(directory, "payload.json");
-    const manifestStat = await lstat(manifestPath), payloadStat = await lstat(payloadPath);
-    if (!manifestStat.isFile() || manifestStat.isSymbolicLink() || manifestStat.size > 4096 ||
-        !payloadStat.isFile() || payloadStat.isSymbolicLink() || payloadStat.size > 32 << 20) {
-      throw new SnapshotCorruption("Invalid snapshot cache files");
+    const payloadPath = join(directory, "package.json");
+    const payloadStat = await lstat(payloadPath);
+    if (!payloadStat.isFile() || payloadStat.isSymbolicLink() || payloadStat.size > MAX_SNAPSHOT_BYTES) {
+      throw new SnapshotCorruption("Invalid snapshot cache file");
     }
-    const manifest = JSON.parse(await readFile(manifestPath, "utf8")) as Manifest;
-    const bytes = await readFile(payloadPath);
-    if (manifest.schemaVersion !== 1 || manifest.id !== ref.id || !sameIdentity(manifest.identity, this.identity) ||
-        manifest.payloadBytes !== bytes.length || manifest.payloadSha256 !== hash(bytes) ||
-        hash(identityKey(this.identity) + "\0" + manifest.payloadSha256) !== ref.id) {
-      throw new SnapshotCorruption("Snapshot cache integrity mismatch");
-    }
-    const graph = JSON.parse(new TextDecoder("utf-8", { fatal: true }).decode(bytes)) as SnapshotGraph;
-    validateGraph(graph, this.identity);
-    for (const skill of graph.skills ?? []) {
+    let graph: SnapshotGraph;
+    try { graph = decodeSnapshot(await readFile(payloadPath), ref); }
+    catch (error) { throw new SnapshotCorruption("Snapshot cache integrity mismatch", { cause: error }); }
+    for (const skill of graph.skills) {
       if (!skill.enabled) continue;
       const files = skillFiles(skill.skill_snapshot);
       const expected = new Set(files.map(file => file.path));
@@ -263,16 +199,13 @@ export class SnapshotCache {
     }
   }
 
-  /** The index is a convenience; immutable manifests and session references are authoritative. */
-  async list(): Promise<SnapshotRef[]> {
-    await this.initialize();
-    const refs: SnapshotRef[] = [];
-    for (const id of await readdir(join(this.directory, "snapshots"))) {
-      if (!/^[a-f0-9]{64}$/.test(id)) continue;
-      const ref = { ...this.identity, id };
-      if (await this.find(id) !== null) refs.push(ref);
-    }
-    return refs;
+  async savedIds(): Promise<string[]> {
+    const entries = await readdir(join(this.directory, "snapshots"), { withFileTypes: true }).catch(error => {
+      if ((error as NodeJS.ErrnoException).code === "ENOENT") return [];
+      throw error;
+    });
+    return entries.filter(entry => entry.isDirectory() && SNAPSHOT_ID.test(entry.name))
+      .map(entry => entry.name).sort();
   }
 
   /** Only an invalid immutable snapshot in this plugin account cache is removed. */
@@ -281,17 +214,6 @@ export class SnapshotCache {
       throw new Error("Snapshot belongs to another account, backend or profile");
     }
     await rm(join(this.directory, "snapshots", ref.id), { recursive: true, force: true });
-  }
-
-  async rebuildIndex(): Promise<void> {
-    const refs = await this.list();
-    const stage = await mkdtemp(join(this.directory, "staging", "index-"));
-    try {
-      await writeDurable(join(stage, "index.json"), JSON.stringify({ schemaVersion: 1, snapshots: refs }));
-      await rename(join(stage, "index.json"), join(this.directory, "index.json"));
-    } finally {
-      await rm(stage, { recursive: true, force: true });
-    }
   }
 
   /** This cache object can only clear its own hashed account directory. */

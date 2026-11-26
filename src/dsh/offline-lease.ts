@@ -1,5 +1,4 @@
 import { createPublicKey, verify } from "node:crypto";
-import { locatorTarget, type SnapshotGraph } from "./catalog-reader.js";
 import type { PluginOAuth } from "./oauth.js";
 import type { SnapshotRef } from "./snapshot-cache.js";
 
@@ -12,13 +11,6 @@ export interface LeaseEnvelope {
   publicKey: string;
 }
 
-export function leaseGraph(graph: SnapshotGraph) {
-  return {
-    roots: graph.assetLocators.map(locator => ({ ...locatorTarget(locator), version: graph.versions[locator] })),
-    coverage: graph.accessResources,
-  };
-}
-
 export function leaseEnvelope(raw: unknown): LeaseEnvelope {
   const value = raw as Partial<LeaseEnvelope> | null | undefined;
   if (typeof value?.token !== "string" || value.token.length > 100_000 ||
@@ -28,18 +20,9 @@ export function leaseEnvelope(raw: unknown): LeaseEnvelope {
   return { token: value.token, publicKey: value.publicKey };
 }
 
-function canonical(value: unknown): string {
-  if (Array.isArray(value)) return "[" + value.map(canonical).join(",") + "]";
-  if (value && typeof value === "object") {
-    const record = value as Record<string, unknown>;
-    return "{" + Object.keys(record).sort().map(key => JSON.stringify(key) + ":" + canonical(record[key])).join(",") + "}";
-  }
-  return JSON.stringify(value);
-}
-
 export function verifyLease(
   candidate: LeaseEnvelope,
-  expected: { ref: SnapshotRef; graph: SnapshotGraph; grant: string; installation: string },
+  expected: { ref: SnapshotRef; grant: string; installation: string },
   now: number,
 ): { issuedAt: number; expiresAt: number } {
   const invalid = () => new Error("Starry 离线授权无法核验，请联网重新确认");
@@ -60,7 +43,7 @@ export function verifyLease(
       claims.aud !== "starry-dsh:offline-role-use" || claims.token_type !== "role_offline_lease" ||
       claims.snapshot !== expected.ref.id || claims.installation !== expected.installation ||
       JSON.stringify([claims.integration_id, claims.credential_id, claims.grant_version]) !== expected.grant ||
-      canonical(claims.graph) !== canonical(leaseGraph(expected.graph)) ||
+      claims.graph?.manifestDigest !== expected.ref.id || Object.keys(claims.graph).length !== 1 ||
       !Number.isSafeInteger(claims.iat) || !Number.isSafeInteger(claims.exp)) throw invalid();
   const issuedAt = claims.iat * 1000;
   const expiresAt = claims.exp * 1000;
@@ -71,7 +54,6 @@ export function verifyLease(
 export async function trustedLease(
   auth: PluginOAuth,
   ref: SnapshotRef,
-  graph: SnapshotGraph,
   candidate: unknown,
   generation: number,
   now: number,
@@ -83,5 +65,5 @@ export async function trustedLease(
     throw new Error("Starry 离线授权签名密钥未受信任，请联网重新确认");
   }
   auth.assertCurrent(generation);
-  return verifyLease(envelope, { ref, graph, ...identity }, now);
+  return verifyLease(envelope, { ref, ...identity }, now);
 }

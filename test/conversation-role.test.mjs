@@ -1,15 +1,10 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import { conversationRole, parseConversationRole, ROLE_RECORD, roleProjection } from "../lib/dsh/role.js";
-import { accountLibrary } from "../lib/dsh/catalog-reader.js";
+import { selectionRecord } from "./role-fixtures.mjs";
 
-const role = { version: 2, title: "Ada", assetLocators: [
-  `${accountLibrary("1000")}#character/20000000-0000-4000-8000-000000000001`,
-  `${accountLibrary("1000")}#worldbook/20000000-0000-4000-8000-000000000002`,
-], snapshot: {
-  profileId: "file:///test/profile", backendId: "https://starry.test",
-  accountId: "1000", id: "a".repeat(64),
-} };
+const role = selectionRecord({ accountId: "1000", backendId: "https://starry.test",
+  profileId: "file:///test/profile", worldbookIds: ["20000000-0000-4000-8000-000000000002"] });
 
 test("session selection retains account addresses and replays without an ID map", () => {
   const parsed = parseConversationRole(role);
@@ -28,7 +23,7 @@ test("invalid role records cannot fall through to workspace defaults", () => {
     { ...role, assetLocators: ["local#worldbook/a"] },
     { ...role, assetLocators: ["local#character/a", "local#character/a"] },
     { ...role, snapshot: undefined },
-    { ...role, version: 3 },
+    { ...role, schemaVersion: 3 },
   ]) {
     assert.throws(() => parseConversationRole(value));
     assert.throws(() => conversationRole({ snapshotEvents: () => [{ type: ROLE_RECORD, data: value }] }));
@@ -39,12 +34,12 @@ test("unprepared records reject selection and display the preparation requiremen
   const unprepared = { version: 1, title: "Ada",
     assetLocators: ["local#character/same-id"] };
   const events = [{ type: ROLE_RECORD, data: role }, { type: ROLE_RECORD, data: unprepared }];
-  assert.throws(() => parseConversationRole(unprepared), /重新准备/);
-  assert.throws(() => conversationRole({ snapshotEvents: () => events }), /重新准备/);
+  assert.throws(() => parseConversationRole(unprepared), /未认证/);
+  assert.throws(() => conversationRole({ snapshotEvents: () => events }), /未认证/);
   assert.throws(() => roleProjection.stateSchema.parse(unprepared), /invalid Starry role title/);
-  const unavailable = roleProjection.apply(role.title, events[1]);
+  const unavailable = roleProjection.apply(role.titleAtSelection, events[1]);
   assert.match(roleProjection.wire.view(unavailable), /重新准备/);
-  assert.equal(roleProjection.apply(unavailable, events[0]), role.title);
+  assert.equal(roleProjection.apply(unavailable, events[0]), role.titleAtSelection);
 });
 
 test("sidebar projection follows the same durable record and survives unrelated events", () => {

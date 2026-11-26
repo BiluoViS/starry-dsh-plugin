@@ -4,14 +4,12 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
 import { ConversationConfig } from "../lib/dsh/conversation-config.js";
-import { accountLibrary } from "../lib/dsh/catalog-reader.js";
 import { ROLE_RECORD } from "../lib/dsh/role.js";
+import { selectionRecord } from "./role-fixtures.mjs";
 
 const profile = "/profile/";
-const role = (accountId = "1001") => ({
-  version: 2, title: "Ada", assetLocators: [`${accountLibrary(accountId)}#character/20000000-0000-4000-8000-000000000001`],
-  snapshot: { profileId: profile, backendId: "https://example.test", accountId, id: "0".repeat(64) },
-});
+const role = (accountId = "1001") => selectionRecord({ profileId: profile, accountId,
+  backendId: "https://example.test", id: "0".repeat(64), characterId: "20000000-0000-4000-8000-000000000001" });
 const config = {
   preset: { name: "叙事", blocks: [
     { name: "场景", text: "{{char}} 与 {{user}}：{{getvar::region}}/{{getvar::weather}}/{{time}}", enabled: true },

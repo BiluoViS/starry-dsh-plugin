@@ -18,6 +18,8 @@ export interface ConfiguredSkill {
   reason?: string;
 }
 
+export type UnavailableRoleSkill = { id: string; name: string; reason: string };
+
 interface Definition {
   name: string;
   description: string;
@@ -41,12 +43,14 @@ export type HostImporter = (specifier: string) => Promise<any>;
 
 /** Adapt fixed packages into the host registry; parsing, discovery and calls remain native DSH behavior. */
 export class NativeSkills {
-  private mounts = new Map<object, { id: string; role: ConversationRole; scope: { dispose(): Promise<void> }; always: Definition[]; definitions: Definition[] }>();
+  private mounts = new Map<object, { id: string; role: ConversationRole; scope: { dispose(): Promise<void> };
+    always: Definition[]; definitions: Definition[]; toolState: string; unavailable: UnavailableRoleSkill[] }>();
   private pending = new Map<object, Promise<Definition[]>>();
   private disposed = false;
   private modules: Promise<any[]> | undefined;
   private cliDisposer: (() => void) | undefined;
   private cliParser: any;
+  private providerSequence = 0;
 
   constructor(
     private readonly ctx: SkillContext,
@@ -66,10 +70,22 @@ export class NativeSkills {
   private assertSelected(agent: object, role: ConversationRole): void {
     if (!this.selectedRole) return;
     const current = this.selectedRole(agent);
-    if (!current || JSON.stringify(current.snapshot) !== JSON.stringify(role.snapshot)
+    if (!current || current.snapshot.id !== role.snapshot.id ||
+      current.snapshot.profileId !== role.snapshot.profileId || current.snapshot.backendId !== role.snapshot.backendId ||
+      current.snapshot.accountId !== role.snapshot.accountId
       || JSON.stringify(current.assetLocators) !== JSON.stringify(role.assetLocators)) {
       throw new Error("会话角色已变化，请刷新 Skill 列表");
     }
+  }
+
+  private missingTools(skill: BoundSkill, agent: object): string[] {
+    const tools = new Set(textList(skill.skill_snapshot.required_tools));
+    if (skill.activation === "on_demand") tools.add("skill");
+    return [...tools].filter(name => !this.toolAvailable(name, agent));
+  }
+
+  private toolState(skills: BoundSkill[], agent: object): string {
+    return JSON.stringify(skills.filter(skill => skill.enabled).map(skill => this.missingTools(skill, agent)));
   }
 
   /** Shared management skills use the independent CLI identity, never the character's name or account. */
@@ -134,18 +150,18 @@ export class NativeSkills {
           description: skill.purpose, source: "role", enabled: skill.enabled,
           activation: skill.activation, mounted: false };
         if (!skill.enabled) { rows.push({ ...row, reason: "绑定已停用" }); continue; }
+        const mount = agent && this.mounts.get(agent);
+        const state = mount && mount.id === role.snapshot.id ? mount.unavailable.find(item => item.id === skill.id) : undefined;
+        if (state) { rows.push({ ...row, enabled: false, reason: state.reason }); continue; }
         const directory = runtime.configuredSkillDirectory(role, skill.id);
         const path = join(directory, "SKILL.md");
         const parsed = await parser.get({ source: "bundled", locator: { path, directory } }, {});
         if (!parsed) { rows.push({ ...row, reason: "SKILL.md 无法解析，请重新准备角色" }); continue; }
         const canonicalPath = parsed.path;
-        const missing = agent ? textList(skill.skill_snapshot.required_tools)
-          .filter(name => !this.toolAvailable(name, agent)) : [];
-        if (agent && skill.activation === "on_demand" && !this.toolAvailable("skill", agent)) missing.push("skill");
-        const mount = agent && this.mounts.get(agent);
+        const missing = agent ? this.missingTools(skill, agent) : [];
         const mounted = Boolean(mount && mount.id === role.snapshot.id
           && mount.definitions.some(item => item.path === canonicalPath) && !missing.length);
-        rows.push({ ...row, name: parsed.name, description: parsed.description, path: canonicalPath, mounted,
+        rows.push({ ...row, enabled: skill.required || !missing.length, name: parsed.name, description: parsed.description, path: canonicalPath, mounted,
           ...missing.length ? { reason: `缺少工具：${missing.join("、")}` }
             : !mounted ? { reason: "已配置；会话运行时核验权限并挂载" } : {} });
       }
@@ -159,17 +175,7 @@ export class NativeSkills {
   async mount(agent: object, step: FrozenRoleStep, runtime: LocalRoleRuntime): Promise<Definition[]> {
     runtime.assertStep(step);
     const previous = this.mounts.get(agent);
-    if (previous?.id === step.role.snapshot.id) {
-      for (const skill of step.graph.skills ?? []) {
-        if (!skill.enabled) continue;
-        const missing = textList(skill.skill_snapshot.required_tools).filter(name => !this.toolAvailable(name, agent));
-        if (missing.length) {
-          await this.remove(agent);
-          throw new Error(`Skill 工具授权已变化：${missing.join("、")}`);
-        }
-      }
-      return previous.always;
-    }
+    if (previous?.id === step.role.snapshot.id && previous.toolState === this.toolState(step.graph.skills, agent)) return previous.always;
     const pending = this.pending.get(agent);
     if (pending) {
       await pending;
@@ -178,15 +184,36 @@ export class NativeSkills {
     const task = this.mountOnce(agent, step, runtime);
     this.pending.set(agent, task);
     try { return await task; }
+    catch (error) {
+      if (previous?.id === step.role.snapshot.id) await this.remove(agent);
+      throw error;
+    }
     finally { if (this.pending.get(agent) === task) this.pending.delete(agent); }
   }
 
   private async mountOnce(agent: object, step: FrozenRoleStep, runtime: LocalRoleRuntime): Promise<Definition[]> {
-    await this.remove(agent);
+    const staged = await this.stage(agent, step, runtime);
+    await staged.activate();
+    return staged.always;
+  }
+
+  /** Parse and register the next catalog while the old selection still owns invocation. */
+  async stage(agent: object, step: FrozenRoleStep, runtime: LocalRoleRuntime): Promise<{
+    always: Definition[];
+    unavailable: UnavailableRoleSkill[];
+    activate(): Promise<void>;
+    dispose(): Promise<void>;
+  }> {
+    runtime.assertStep(step);
     const bindings = (step.graph.skills ?? []).filter(skill => skill.enabled);
-    if (!bindings.length) return [];
+    const reportCleanup = (error: unknown) => this.ctx.logger.warn(`starry: Skill scope cleanup: ${String(error)}`);
+    if (!bindings.length) return { always: [], unavailable: [], activate: () => this.remove(agent).catch(reportCleanup), dispose: async () => {} };
+    const toolState = this.toolState(bindings, agent);
     const [{ createScope }, { FileSystemSkillProvider }] = await this.hostModules();
     if (this.disposed) throw new Error("DSH Skill 服务已停用");
+    // DSH keys providers by owner and name. A candidate must coexist with the
+    // old scope until the session record has selected it.
+    const provider = `starry-role-${++this.providerSequence}`;
     const scope = createScope(this.ctx, agent);
     try {
       const scoped = scope.ctx as SkillContext;
@@ -194,22 +221,27 @@ export class NativeSkills {
       scoped.effect(() => () => lifecycle.abort());
       const parser = new FileSystemSkillProvider(scoped, {
         signal: lifecycle.signal, invalidate: () => undefined,
-      }, { providerName: "starry", includeDefaultRoots: false, watch: false });
+      }, { providerName: provider, includeDefaultRoots: false, watch: false });
       const definitions = new Map<string, { skill: BoundSkill; definition: Definition }>();
+      const unavailable: UnavailableRoleSkill[] = [];
       for (const skill of bindings) {
+        const name = String(skill.skill_snapshot.display_name ?? skill.skill_id);
+        const skip = (reason: string) => {
+          if (skill.required) throw new Error(`必要 Skill「${name}」${reason}`);
+          unavailable.push({ id: skill.id, name, reason });
+        };
         const directory = runtime.skillDirectory(step, skill.id);
         const candidate = { source: "bundled", locator: { path: join(directory, "SKILL.md"), directory } };
         const parsed = await parser.get(candidate, { signal: step.authorization.signal });
-        if (!parsed) throw new Error(`Skill「${skill.skill_snapshot.display_name ?? skill.skill_id}」的 SKILL.md 无法由 DSH 解析，请检查 name、description 和 YAML`);
-        const missing = textList(skill.skill_snapshot.required_tools).filter(name => !this.toolAvailable(name, agent));
-        if (skill.activation === "on_demand" && !this.toolAvailable("skill", agent)) missing.push("skill");
-        if (missing.length) throw new Error(`Skill「${parsed.name}」需要当前会话未提供的工具：${missing.join("、")}。请启用对应工具或调整绑定`);
+        if (!parsed) { skip("的 SKILL.md 无法由 DSH 解析"); continue; }
+        const missing = this.missingTools(skill, agent);
+        if (missing.length) { skip(`需要当前会话未提供的工具：${missing.join("、")}`); continue; }
         if (definitions.has(parsed.name)) throw new Error(`角色绑定了同名 Skill「${parsed.name}」，请保留唯一调用名称`);
         if (skill.activation === "always" && !parsed.invocation.modelInvocable) {
-          throw new Error(`Skill「${parsed.name}」禁止模型调用，不能设为始终触发`);
+          skip("禁止模型调用，不能设为始终触发"); continue;
         }
         if (skill.activation === "manual" && !parsed.invocation.userInvocable) {
-          throw new Error(`Skill「${parsed.name}」禁止手动调用，请调整触发方式`);
+          skip("禁止手动调用"); continue;
         }
         const eager: string[] = [];
         for (const path of textList(skill.skill_snapshot.eager_paths)) {
@@ -217,7 +249,7 @@ export class NativeSkills {
           eager.push(`\n\n<skill_resource path="${path}">\n${new TextDecoder("utf-8", { fatal: true }).decode(
             await readFile(join(directory, path)))}\n</skill_resource>`);
         }
-        const definition: Definition = { ...parsed, provider: "starry", source: "starry",
+        const definition: Definition = { ...parsed, provider, source: "starry",
           invocation: { modelInvocable: skill.activation !== "manual" && parsed.invocation.modelInvocable,
             userInvocable: parsed.invocation.userInvocable },
           content: parsed.content + eager.join("") };
@@ -226,43 +258,50 @@ export class NativeSkills {
       const candidates = [...definitions.values()].map(({ definition }) => ({
         ...definition, content: undefined, rank: 0, locator: definition.name,
       }));
+      const active = () => this.mounts.get(agent)?.scope === scope;
       scoped.skills.registerProvider(() => ({
-        name: "starry",
+        name: provider,
         list: async () => {
+          if (!active()) return { candidates: [], complete: false };
           this.assertSelected(agent, step.role);
           await runtime.beginStep(step.role);
+          if (!active()) return { candidates: [], complete: false };
           this.assertSelected(agent, step.role);
           return { candidates: candidates.filter(candidate => {
             const binding = definitions.get(candidate.locator)!.skill;
-            return textList(binding.skill_snapshot.required_tools).every(name => this.toolAvailable(name, agent))
-              && (binding.activation !== "on_demand" || this.toolAvailable("skill", agent));
+            return this.missingTools(binding, agent).length === 0;
           }), complete: false };
         },
         get: async candidate => {
+          if (!active()) return undefined;
           this.assertSelected(agent, step.role);
           await runtime.beginStep(step.role);
+          if (!active()) return undefined;
           this.assertSelected(agent, step.role);
           const item = definitions.get(candidate.locator);
           if (!item) return undefined;
-          const missing = textList(item.skill.skill_snapshot.required_tools).filter(name => !this.toolAvailable(name, agent));
-          if (item.skill.activation === "on_demand" && !this.toolAvailable("skill", agent)) missing.push("skill");
+          const missing = this.missingTools(item.skill, agent);
           if (missing.length) throw new Error(`Skill 工具授权已变化：${missing.join("、")}`);
           return item.definition;
         },
       }));
       runtime.assertStep(step);
+      if (toolState !== this.toolState(bindings, agent)) throw new Error("Skill 工具权限在准备期间已变化，请重试");
       if (this.disposed) throw new Error("DSH Skill 服务已停用");
       const always = [...definitions.values()].filter(item => item.skill.activation === "always")
         .map(item => item.definition);
-      this.mounts.set(agent, { id: step.role.snapshot.id, role: step.role, scope, always,
-        definitions: [...definitions.values()].map(item => item.definition) });
-      step.authorization.signal.addEventListener("abort", () => {
-        if (this.mounts.get(agent)?.scope !== scope) return;
-        void this.remove(agent).catch(error => {
-          this.ctx.logger.warn(`starry: Skill scope cleanup: ${String(error)}`);
-        });
-      }, { once: true });
-      return always;
+      let activated = false;
+      return { always, unavailable, dispose: async () => { if (!activated) await scope.dispose(); }, activate: async () => {
+        const previous = this.mounts.get(agent);
+        this.mounts.set(agent, { id: step.role.snapshot.id, role: step.role, scope, always, toolState, unavailable,
+          definitions: [...definitions.values()].map(item => item.definition) });
+        activated = true;
+        step.authorization.signal.addEventListener("abort", () => {
+          if (!active()) return;
+          void this.remove(agent).catch(reportCleanup);
+        }, { once: true });
+        await previous?.scope.dispose().catch(reportCleanup);
+      } };
     } catch (error) {
       await scope.dispose();
       throw error;

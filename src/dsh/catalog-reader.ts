@@ -1,20 +1,9 @@
 import { createHash } from "node:crypto";
-import type { SnapshotPayload } from "./core-worker.js";
-import { boundSkill, type BoundSkill } from "./skill-package.js";
 
-export type ReadingRequest = (path: string, signal: AbortSignal) => Promise<Record<string, unknown>>;
+export type ReadingRequest = (path: string, signal: AbortSignal, body?: object) => Promise<Record<string, unknown>>;
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
 const MAX_GRAPH_BYTES = 32 << 20;
 export const MAX_ROLE_ASSETS = 256;
-
-export interface SnapshotGraph {
-  payload: SnapshotPayload;
-  assetLocators: string[];
-  versions: Record<string, string>;
-  bindings: Record<string, unknown>[];
-  accessResources: { type: string; id: string }[];
-  skills?: BoundSkill[];
-}
 
 function object(raw: unknown, field: string): Record<string, unknown> {
   if (typeof raw !== "object" || raw === null || Array.isArray(raw)) throw new Error(`Invalid ${field}`);
@@ -113,37 +102,15 @@ export class CatalogReader {
     throw new Error("Catalog content pagination exceeds limit");
   }
 
-  async readCollection(path: string, expectedVersion: string): Promise<Record<string, unknown>[]> {
-    const items: Record<string, unknown>[] = [];
-    const ids = new Set<string>();
-    const cursors = new Set<string>([""]);
-    let cursor = "";
-    for (let page = 0; page < 512; page++) {
-      this.signal.throwIfAborted();
-      const data = await this.request(`${path}?limit=50&cursor=${encodeURIComponent(cursor)}`, this.signal);
-      if (version(data) !== expectedVersion || !Array.isArray(data.items)) {
-        throw new Error("Catalog collection changed during read");
-      }
-      for (const raw of data.items) {
-        const item = object(raw, "collection item");
-        if (typeof item.id !== "string" || !UUID.test(item.id) || ids.has(item.id) ||
-            version(item) !== expectedVersion) throw new Error("Invalid or duplicate catalog item");
-        ids.add(item.id);
-        items.push(item);
-        this.bytes += Buffer.byteLength(JSON.stringify(item));
-        if (this.bytes > MAX_GRAPH_BYTES) throw new Error("Catalog graph exceeds content limit");
-      }
-      const next = nextCursor(data, cursors);
-      if (next === null) return items;
-      cursor = next;
-    }
-    throw new Error("Catalog collection pagination exceeds limit");
-  }
-
-  async currentVersion(locator: string): Promise<string> {
+  async sourceSummary(locator: string): Promise<{ version: string; title?: string }> {
     const data = await this.request(`${catalogPath(locator)}?group=basic&bodyLimit=1000`, this.signal);
     if (data.id !== locator.slice(locator.lastIndexOf("/") + 1)) throw new Error("Catalog root identity mismatch");
-    return version(data);
+    const title = typeof data.title === "string" ? Array.from(data.title.trim()).slice(0, 128).join("") : "";
+    return { version: version(data), ...(title ? { title } : {}) };
+  }
+
+  private async currentVersion(locator: string): Promise<string> {
+    return (await this.sourceSummary(locator)).version;
   }
 
   async personaSource(locator: string): Promise<{ name: string; description: string }> {
@@ -160,7 +127,7 @@ export class CatalogReader {
     return { name: card.content.name, description: card.content.description };
   }
 
-  async checkAccess(locators: string[]): Promise<{ type: string; id: string }[]> {
+  private async checkAccess(locators: string[]): Promise<void> {
     const covered = new Map<string, { type: string; id: string }>();
     for (const locator of locators) {
       const target = locatorTarget(locator);
@@ -178,80 +145,6 @@ export class CatalogReader {
       }
       if (!covered.has(`${target.type}/${target.id}`)) throw new Error("Incomplete access coverage");
     }
-    return [...covered.values()].sort((a, b) => `${a.type}/${a.id}`.localeCompare(`${b.type}/${b.id}`));
-  }
-
-  async graph(accountId: string, selected: string[], expectedVersions: Record<string, string> = {}): Promise<SnapshotGraph> {
-    const library = accountLibrary(accountId);
-    if (selected.some(locator => !locator.startsWith(library + "#")) ||
-        selected.filter(locator => locator.includes("#character/")).length !== 1 ||
-        selected.length > MAX_ROLE_ASSETS || new Set(selected).size !== selected.length) {
-      throw new Error("角色库与插件授权账号不一致");
-    }
-    selected.forEach(locatorTarget);
-    const cardLocator = selected.find(locator => locator.includes("#character/"))!;
-    const cardPath = catalogPath(cardLocator);
-    const preflightVersion = await this.currentVersion(cardLocator);
-    const skills = await this.readCollection(cardPath + "/skills", preflightVersion);
-    const fixedSkills: BoundSkill[] = [];
-    for (const item of skills) {
-      const detail = await this.readContent(cardPath + "/skills/" + item.id);
-      if (version(detail.metadata) !== preflightVersion || detail.metadata.id !== item.id) {
-        throw new Error("Skill 绑定在准备期间发生变化");
-      }
-      fixedSkills.push(boundSkill(item.id as string, detail.content, locatorTarget(cardLocator).id));
-    }
-    fixedSkills.sort((a, b) => a.sort_order - b.sort_order || a.id.localeCompare(b.id));
-    const accessBefore = await this.checkAccess(selected);
-    const card = await this.readContent(cardPath);
-    const cardVersion = version(card.metadata);
-    if (cardVersion !== preflightVersion) throw new Error("角色在准备期间发生变化");
-    const bindings = await this.readCollection(cardPath + "/bindings", cardVersion);
-    const enabled = bindings.filter(item => object(item.metadata, "binding").enabled !== false);
-    enabled.sort((a, b) => {
-      const left = object(a.metadata, "binding"), right = object(b.metadata, "binding");
-      return Number(left.sort_order ?? 0) - Number(right.sort_order ?? 0);
-    });
-    const books = [...new Set([
-      ...enabled.map(item => {
-        const metadata = object(item.metadata, "binding");
-        if (metadata.character_id !== locatorTarget(cardLocator).id || typeof metadata.worldbook_id !== "string" ||
-            !UUID.test(metadata.worldbook_id)) throw new Error("Incomplete character worldbook binding");
-        return `${library}#worldbook/${metadata.worldbook_id}`;
-      }),
-      ...selected.filter(locator => locator.includes("#worldbook/")),
-    ])];
-    const locators = [cardLocator, ...books];
-    if (locators.length > MAX_ROLE_ASSETS) throw new Error("Character dependency graph exceeds limit");
-    const versions = { [cardLocator]: cardVersion };
-    const assets: SnapshotPayload["assets"] = [{ locator: cardLocator, content: { ...card.content, id: card.metadata.id } }];
-    for (const locator of books) {
-      const path = catalogPath(locator);
-      const book = await this.readContent(path);
-      const bookVersion = version(book.metadata);
-      versions[locator] = bookVersion;
-      const entries = await this.readCollection(path + "/entries", bookVersion);
-      const full: Record<string, unknown>[] = [];
-      for (const entry of entries) {
-        const content = await this.readContent(path + "/entries/" + entry.id);
-        if (version(content.metadata) !== bookVersion || content.metadata.id !== entry.id ||
-            content.content.worldbook_id !== locatorTarget(locator).id) throw new Error("Worldbook entry version or identity mismatch");
-        full.push({ ...content.content, id: entry.id });
-      }
-      full.sort((a, b) => Number(a.entry_order ?? 0) - Number(b.entry_order ?? 0));
-      assets.push({ locator, content: { ...book.content, id: book.metadata.id, entries: full } });
-    }
-    for (const [locator, saved] of Object.entries(expectedVersions)) {
-      if (versions[locator] !== saved) throw new Error("网页保存版本已变化，请重新准备角色");
-    }
-    for (const locator of locators) {
-      if (await this.currentVersion(locator) !== versions[locator]) throw new Error("角色或世界书在准备期间发生变化");
-    }
-    const accessAfter = await this.checkAccess(locators);
-    if (JSON.stringify(accessBefore) !== JSON.stringify(accessAfter)) throw new Error("角色依赖在准备期间发生变化");
-    return { payload: { schemaVersion: 1, accountId, assets }, assetLocators: locators, versions,
-      bindings: bindings.map(item => ({ id: item.id, ...object(item.metadata, "binding") })),
-      skills: fixedSkills, accessResources: accessAfter };
   }
 }
 

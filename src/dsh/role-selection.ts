@@ -1,5 +1,5 @@
 import type { BindableSession } from "./inject.js";
-import { conversationRole, parseRoleSelection, type ConversationRole } from "./role.js";
+import { conversationRole, lastRoleRecord, roleIntent, type ConversationRole } from "./role.js";
 import type { RoleAvailability } from "./local-runtime.js";
 
 export const ROLE_SELECTION_ROUTE = "/api/starry.role-selection";
@@ -18,13 +18,19 @@ export function serveRoleSelection(
   try {
     const session = findSession(id);
     if (!session) return reply({ message: "角色会话不存在" }, 404);
-    const role = conversationRole(session);
+    const record = lastRoleRecord(session);
+    if (!record) return reply({ message: "当前会话未关联角色" }, 409);
+    const selection = roleIntent(record);
+    let role: ConversationRole | null;
+    try { role = conversationRole(session); }
+    catch {
+      return reply({ role: selection,
+        status: { state: "unavailable", message: "历史角色快照未认证；本会话保留历史，当前不应用角色" } }, 200);
+    }
     if (!role) return reply({ message: "当前会话未关联角色" }, 409);
-    const selection = parseRoleSelection({ version: 2, title: role.title,
-      backendId: role.snapshot.backendId, accountId: role.snapshot.accountId,
-      assetLocators: role.assetLocators, expectedVersions: {} });
     const status = availability?.(role);
-    return reply({ role: selection, ...(status ? { status } : {}) }, 200);
+    return reply({ role: selection, snapshot: { id: role.snapshot.id, characterVersion: role.characterVersion },
+      ...(status ? { status } : {}) }, 200);
   } catch (error) {
     return reply({ message: error instanceof Error ? error.message : "无法读取角色" }, 409);
   }

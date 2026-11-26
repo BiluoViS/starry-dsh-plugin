@@ -55,9 +55,9 @@ import { conversationRole, roleAppearanceProjection, roleProjection } from "./ro
 import { ROLE_BACKGROUND_ROUTE, serveRoleBackground } from "./role-background.js";
 import { ROLE_SELECTION_ROUTE, serveRoleSelection } from "./role-selection.js";
 import { RoleCommands } from "./role-commands.js";
+import { ROLE_OPERATIONS_ROUTE, ROLE_SOURCE_ROUTE, RoleOperations, type RoleOperationHost } from "./role-operations.js";
 import { accountLibrary, CatalogReader } from "./catalog-reader.js";
 import { CONVERSATION_CONFIG_ROUTE, ConversationConfig } from "./conversation-config.js";
-import { prepareRoleWorkspace, ROLE_WORKSPACE_ROUTE, type RoleWorkspaceRegistry } from "./role-workspace.js";
 import type { Credentials } from "./oauth.js";
 import type { FrozenRoleStep } from "./local-runtime.js";
 import { NativeSkills } from "./native-skills.js";
@@ -389,19 +389,6 @@ export function apply(ctx: Context, config: Config) {
     }));
     webCtx.effect(() => () => preview.dispose());
   });
-  void ctx.inject(["connection", "workspaceRegistry"], (workspaceCtx) => {
-    const { connection, workspaceRegistry } = workspaceCtx as unknown as {
-      connection: { fetch: { register(route: {
-        path: string; methods: string[]; requestBody: "buffered"; fetch(request: Request): Promise<Response>;
-      }): unknown } };
-      workspaceRegistry: RoleWorkspaceRegistry;
-    };
-    connection.fetch.register({
-      path: ROLE_WORKSPACE_ROUTE, methods: ["POST"], requestBody: "buffered",
-      fetch: request => prepareRoleWorkspace(request, workspaceRegistry,
-        error => adapter.logger.warn(`starry: role workspace unavailable: ${message(error)}`)),
-    });
-  });
   void ctx.inject(["sessionProjections"], async (projectionCtx) => {
     const { sessionProjections } = projectionCtx as unknown as {
       sessionProjections: {
@@ -670,8 +657,40 @@ export function apply(ctx: Context, config: Config) {
     };
   };
 
-  let roleCommands: RoleCommands | undefined;
   let conversationConfig: ConversationConfig | undefined;
+  let roleCommands: RoleCommands | undefined;
+  let roleOperations: RoleOperations | undefined;
+  const recoverRoleOperations = () => {
+    if (roleCommands && roleOperations) void roleOperations.recover().catch(error =>
+      adapter.logger.warn(`starry: role recovery: ${message(error)}`));
+  };
+  void ctx.inject(["connection", "dshHomePath", "sessionController", "sessionQuery", "agents", "sessions", "workspaceRegistry"],
+    operationCtx => {
+      const profile = (ctx as unknown as { root?: { baseUrl?: string }; baseUrl?: string });
+      const profileUrl = profile.root?.baseUrl ?? profile.baseUrl;
+      if (!profileUrl?.startsWith("file:")) return;
+      const services = operationCtx as unknown as RoleOperationHost & {
+        dshHomePath(): string;
+        connection: { fetch: { register(route: {
+          path: string; methods: string[]; requestBody: "buffered"; fetch(request: Request): Promise<Response>;
+        }): () => void } };
+      };
+      const operations = new RoleOperations(services.dshHomePath(), fileURLToPath(profileUrl), services, () => {
+        if (!roleCommands) throw new Error("角色授权服务尚未就绪");
+        return roleCommands;
+      }, error => adapter.logger.warn(`starry: role draft cleanup: ${message(error)}`), undefined,
+      (role, id) => conversationConfig?.retainedFields(role, id) ?? []);
+      roleOperations = operations;
+      operationCtx.effect(() => services.connection.fetch.register({ path: ROLE_OPERATIONS_ROUTE,
+        methods: ["POST"], requestBody: "buffered", fetch: request => operations.serve(request) }));
+      operationCtx.effect(() => services.connection.fetch.register({ path: ROLE_SOURCE_ROUTE,
+        methods: ["GET"], requestBody: "buffered", fetch: request => operations.source(request) }));
+      operationCtx.effect(() => () => {
+        operations.dispose();
+        if (roleOperations === operations) roleOperations = undefined;
+      });
+      recoverRoleOperations();
+    });
   void ctx.inject(["dshHomePath"], stateCtx => {
     const root = ctx as unknown as { root?: { baseUrl?: string }; baseUrl?: string };
     const profile = root.root?.baseUrl ?? root.baseUrl;
@@ -731,7 +750,8 @@ export function apply(ctx: Context, config: Config) {
         const commands = roleCommands;
         if (!commands) return Promise.resolve(new Response(null, { status: 503 }));
         return serveRoleBackground(request, id => sessions.get(id), commands.backgrounds,
-          (backend, account, signal) => commands.runtime(backend).auth.operation(account, signal));
+          (backend, account, signal) => commands.runtime(backend).auth.operation(account, signal),
+          async role => (await commands.runtime(role.identity.backendId).configuredGraph(role)).backgroundHash);
       },
     }));
     mediaCtx.effect(() => connection.fetch.register({
@@ -815,8 +835,8 @@ export function apply(ctx: Context, config: Config) {
       adapter.logger.warn(`starry: restored Skill catalog unavailable: ${message(error)}`);
     }
   });
-  void ctx.inject(["commands", "credentials", "dshHomePath", "loader"], (commandCtx) => {
-    const scoped = commandCtx as unknown as {
+  void ctx.inject(["credentials", "dshHomePath", "loader"], (roleCtx) => {
+    const scoped = roleCtx as unknown as {
       credentials: Credentials;
       dshHomePath: (...segments: string[]) => string;
       loader: { internal?: {
@@ -824,50 +844,39 @@ export function apply(ctx: Context, config: Config) {
           appendPluginRecord(session: BindableSession, type: string, data: unknown): void;
         }>;
       } };
-      commands: { register(definition: {
-        name: string;
-        description: string;
-        hidden: boolean;
-        recordInput: boolean;
-        input: { hint: string };
-        handler(invocation: { rawInput: string; agent: AgentLike; signal?: AbortSignal }): Promise<
-          { kind: "success" | "error"; text: string }
-        >;
-      }): unknown };
     };
     // The boot root's config directory is the real selected profile. Never infer it from this linked package.
     const root = ctx as unknown as { root?: { baseUrl?: string }; baseUrl?: string };
     const profileUrl = root.root?.baseUrl ?? root.baseUrl;
     if (!profileUrl || !profileUrl.startsWith("file:")) {
-      adapter.logger.warn("starry: DSH profile identity unavailable; role commands disabled");
+      adapter.logger.warn("starry: DSH profile identity unavailable; role preparation disabled");
       return;
     }
     const controller = new RoleCommands(scoped.dshHomePath(), fileURLToPath(profileUrl), scoped.credentials,
-      config.oauthClientId ?? "starry-dsh", async (session, type, data) => {
+      config.oauthClientId ?? "starry-dsh", async (session, type, data, guard, after) => {
         const importer = scoped.loader.internal;
         if (!importer) throw new Error("DSH 会话模块加载器不可用");
         const { appendPluginRecord } = await importer.import("@deepseek-ai/dsh-session", profileUrl, {});
+        guard?.();
         appendPluginRecord(session, type, data);
-      }, async (agent, step, runtime) => {
-        if (!(step.graph.skills ?? []).some(skill => skill.enabled)) return;
-        if (!nativeSkills) throw new Error("DSH 原生 Skill 服务尚未启用，请启用后重新准备");
-        await nativeSkills.mount(agent, step, runtime);
+        after?.();
       }, (role, id) => {
         try { conversationConfig?.initialize(role, id); }
         catch { adapter.logger.warn("starry: 无法为新角色会话保存默认预设"); }
+      }, async (agent, step, runtime) => {
+        if (nativeSkills) return await nativeSkills.stage(agent, step, runtime);
+        const enabled = step.graph.skills.filter(skill => skill.enabled);
+        const reason = "DSH 原生 Skill 服务尚未启用";
+        if (enabled.some(skill => skill.required)) throw new Error(reason);
+        return { unavailable: enabled.map(skill => ({ id: skill.id,
+          name: String(skill.skill_snapshot.display_name ?? skill.skill_id), reason })),
+          activate: async () => {}, dispose: async () => {} };
       });
     roleCommands = controller;
-    commandCtx.effect(() => () => {
+    recoverRoleOperations();
+    roleCtx.effect(() => () => {
       controller.dispose();
       if (roleCommands === controller) roleCommands = undefined;
-    });
-    scoped.commands.register({
-      name: "starry-role",
-      description: "由 Starry 网页自动接入角色",
-      hidden: true,
-      recordInput: false,
-      input: { hint: "请从 Starry 角色详情开始对话" },
-      handler: invocation => controller.handle(invocation),
     });
   });
   (ctx.on as AdapterCtx["on"])("credentials/updated", (ref: string) => roleCommands?.credentialUpdated(ref));
@@ -996,8 +1005,10 @@ export function apply(ctx: Context, config: Config) {
         const runtime = roleCommands.runtime(role.snapshot.backendId);
         const frozen = await runtime.beginStep(role);
         if ((frozen.graph.skills ?? []).some(skill => skill.enabled)) {
-          if (!nativeSkills) throw new Error("DSH 原生 Skill 服务尚未启用");
-          await nativeSkills.mount(agent, frozen, runtime);
+          if (!nativeSkills && frozen.graph.skills.some(skill => skill.enabled && skill.required)) {
+            throw new Error("DSH 原生 Skill 服务尚未启用");
+          }
+          await nativeSkills?.mount(agent, frozen, runtime);
         } else {
           await nativeSkills?.remove(agent);
         }
@@ -1097,7 +1108,9 @@ export function apply(ctx: Context, config: Config) {
         const request = {
             model,
             probe,
-            alreadyInjected: [...scanInjectedKeys(agent.session)],
+            ...(role === null
+              ? { alreadyInjected: [...scanInjectedKeys(agent.session)] }
+              : { alreadyInjectedContent: [...scanInjectedKeys(agent.session, true)] }),
             ...budget === undefined ? {} : { budget },
             ...recall === undefined ? {} : { recall },
         };
@@ -1134,7 +1147,7 @@ export function apply(ctx: Context, config: Config) {
         if (plan.entries.length === 0) return decision;
 
         const at = insertionIndex(decision.messages, claimed);
-        const injected = plan.entries.map(entryToUserMessage);
+        const injected = plan.entries.map(entry => entryToUserMessage(entry, role?.snapshot.id));
         const messages = [
           ...decision.messages.slice(0, at),
           ...injected,
