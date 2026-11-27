@@ -1416,6 +1416,121 @@ test("durable role projections partition sidebar data without changing workspace
   assert.equal(subscribers.size, 0);
 });
 
+function roleMenuHarness() {
+  const h = (type, props, ...children) => ({ type, props: { ...props, children } });
+  const api = loadClient(null, new Map(), null, { react: { createElement: h } });
+  const { registrations, pendingSettings, ctx, cleanups } = registerClient(api);
+  const identity = { backendId: "https://api.starry.example", accountId: "one", id: "ada" };
+  const role = (id, accountId = "one") => ({ id, projectionValues: {
+    "starry.role": "Ada", "starry.role-appearance": { ...identity, accountId },
+  } });
+  const snapshot = { ids: ["a", "b", "other", "ordinary"], byId: {
+    a: role("a"), b: role("b"), other: role("other", "two"), ordinary: { id: "ordinary" },
+  } };
+  const workspace = { items: [{ workspaceId: "mixed", path: "/project", sessionIds: snapshot.ids }],
+    archivedSessionIds: [], pinnedSessionIds: [] };
+  const denied = new Set(), calls = [], opened = [], menus = new Map(), notices = [];
+  let failure = null;
+  const source = value => ({ getSnapshot: () => value, subscribe: () => () => {} });
+  pendingSettings.find(entry => entry.services.length === 3 && entry.services.includes("workspaces")).apply({
+    sessions: { list: source(snapshot) }, workspaces: { list: source(workspace) },
+    uiWorkspace: {
+      openSession: id => opened.push(id),
+      archiveSession: async (id, options) => {
+        calls.push({ id, options });
+        if (id === failure) throw new Error("归档服务暂时失败");
+        workspace.archivedSessionIds.push(id);
+      },
+    },
+  });
+  pendingSettings.find(entry => entry.services.join() === "contextMenus").apply({
+    contextMenus: {
+      register: entry => { menus.set(entry.id, entry); return () => menus.delete(entry.id); },
+      notify: (...args) => notices.push(args),
+    },
+  });
+  pendingSettings.find(entry => entry.services.join() === "remoteAccess").apply({
+    remoteAccess: { source: (kind, id, action) => {
+      assert.equal(kind, "session");
+      assert.equal(action, "workspace/archiveSession");
+      return { getSnapshot: () => !denied.has(id), subscribe: () => () => {} };
+    } },
+  });
+  const target = { key: JSON.stringify([identity.backendId, identity.accountId, identity.id]), sessionId: "a" };
+  const dialog = () => registrations.get("shell.overlay:starry-role-delete").renderer();
+  const confirm = () => {
+    const node = dialog();
+    findElement(node.props.footer, child => child.type === "native-button"
+      && child.props.children.includes("删除角色")).props.onClick();
+    return new Promise(resolve => setImmediate(resolve));
+  };
+  return { ctx, snapshot, workspace, calls, opened, menus, notices, denied, target, dialog, confirm, cleanups,
+    failOn: id => { failure = id; }, role };
+}
+
+test("native role menu opens the captured role and requires confirmation before local removal", async () => {
+  const { ctx, target, menus, opened, calls, dialog, confirm, workspace, snapshot, notices } = roleMenuHarness();
+  const actions = menus.get("starry.role.actions");
+  assert.equal(actions.target, "starry-role");
+  assert.equal(actions.resolve({ ...target, sessionId: "other" }).length, 0);
+  assert.deepEqual(Array.from(actions.resolve(target), item => item.label), ["查看角色", "版本管理"]);
+  actions.resolve(target)[1].run();
+  assert.deepEqual(opened, ["a"]);
+  assert.equal(ctx.selected, null, "version management uses the native conversation page");
+  const deletion = menus.get("starry.role.delete").resolve(target)[0];
+  assert.equal(deletion.label, "删除角色");
+  assert.equal(deletion.danger && deletion.separatorBefore, true);
+  deletion.run();
+  assert.equal(calls.length, 0);
+  assert.equal(dialog().type, "native-modal");
+  assert.match(dialog().props.description, /2 个会话/);
+  assert.match(dialog().props.description, /Starry 角色卡保留/);
+  dialog().props.onClose();
+  assert.equal(dialog(), null);
+  assert.equal(calls.length, 0, "cancelling does not archive anything");
+  deletion.run();
+  await confirm();
+  assert.deepEqual(calls.map(call => call.id), ["a", "b"], "other accounts and ordinary members stay untouched");
+  assert.ok(calls.every(call => call.options.stopActivity === true));
+  assert.deepEqual(workspace.archivedSessionIds, ["a", "b"]);
+  assert.equal(snapshot.ids.length, 4, "logs and workspace membership are not removed");
+  assert.equal(workspace.items[0].sessionIds.length, 4);
+  assert.equal(dialog(), null);
+  assert.equal(notices[0][1], true);
+});
+
+test("role removal rechecks permission, membership changes and retries only unarchived sessions", async () => {
+  const harness = roleMenuHarness();
+  const { target, menus, denied, calls, dialog, confirm, snapshot, workspace, role } = harness;
+  const contribution = menus.get("starry.role.delete");
+  denied.add("b");
+  assert.equal(contribution.resolve(target)[0].disabled, true);
+  contribution.resolve(target)[0].run();
+  assert.equal(dialog(), null);
+  denied.clear();
+  contribution.resolve(target)[0].run();
+  denied.add("b");
+  await confirm();
+  assert.equal(calls.length, 0);
+  assert.match(findElement(dialog(), node => node.props?.role === "alert").props.children[0], /权限/);
+  denied.clear();
+  snapshot.ids.push("new");
+  snapshot.byId.new = role("new");
+  await confirm();
+  assert.equal(calls.length, 0, "new sessions outside the confirmation cannot be silently included");
+  dialog().props.onClose();
+  contribution.resolve(target)[0].run();
+  harness.failOn("b");
+  await confirm();
+  assert.deepEqual(workspace.archivedSessionIds, ["a"]);
+  assert.match(findElement(dialog(), node => node.props?.role === "alert").props.children[0], /暂时失败/);
+  harness.failOn(null);
+  await confirm();
+  assert.deepEqual(calls.map(call => call.id), ["a", "b", "b", "new"]);
+  assert.deepEqual(workspace.archivedSessionIds, ["a", "b", "new"]);
+  assert.equal(dialog(), null);
+});
+
 test("blank role detail entry lives in the native menu and revalidates its selected session", () => {
   const { pendingSettings, ctx, cleanups } = registerClient(loadClient());
   let snapshot = { byId: {

@@ -3489,6 +3489,7 @@ window.__ModuleLoader__.load({
             for (var entry of [
               ["starry.role.detail", primitives.IconEyeOutlineRegular],
               ["starry.role.versions", primitives.IconLayersOutlineRegular],
+              ["starry.role.delete", primitives.IconTrashOutlineRegular],
             ]) yield menuCtx.slots.register({ name: "contextMenu.icon", key: entry[0] }, entry[1]);
           });
           menuCtx.effect(function () {
@@ -3510,6 +3511,83 @@ window.__ModuleLoader__.load({
                 });
               },
             });
+          });
+          menuCtx.inject(["remoteAccess"], function (accessCtx) {
+            var request = null, listeners = new Set();
+            var deletion = {
+              getSnapshot: () => request,
+              subscribe: function (listener) { listeners.add(listener); return () => listeners.delete(listener); },
+            };
+            function publish(value) { request = value; listeners.forEach(listener => listener()); }
+            function archiveAccess(id) {
+              return accessCtx.remoteAccess.source("session", id, "workspace/archiveSession");
+            }
+            function remaining(target) {
+              var archived = sidebarCtx.workspaces.list.getSnapshot().archivedSessionIds;
+              return roleGroup(target)?.sessions.filter(session => !archived.includes(session.id)) || [];
+            }
+            accessCtx.effect(function () {
+              return menuCtx.contextMenus.register({
+                id: "starry.role.delete", target: "starry-role", order: 300,
+                observe: target => [sidebarCtx.sessions.list, sidebarCtx.workspaces.list,
+                  ...remaining(target).map(session => archiveAccess(session.id))],
+                resolve: function (target) {
+                  var rows = remaining(target);
+                  if (!rows.length) return [];
+                  return [{ id: "delete", label: "删除角色", icon: { key: "starry.role.delete" },
+                    danger: true, separatorBefore: true,
+                    disabled: rows.some(session => !archiveAccess(session.id).getSnapshot()),
+                    run: function () {
+                      var group = roleGroup(target), current = remaining(target);
+                      if (!group || !current.length || current.some(session => !archiveAccess(session.id).getSnapshot())) return;
+                      publish({ target: target, title: group.title, ids: current.map(session => session.id) });
+                    } }];
+                },
+              });
+            });
+            function close() { if (!request?.busy) publish(null); }
+            async function confirm() {
+              if (!request || request.busy) return;
+              var captured = request;
+              publish(Object.assign({}, captured, { busy: true, error: null }));
+              try {
+                var rows = remaining(captured.target);
+                if (rows.some(session => !captured.ids.includes(session.id))) {
+                  throw new Error("角色会话列表已变化，请关闭后重新选择「删除角色」。");
+                }
+                if (rows.some(session => !archiveAccess(session.id).getSnapshot())) {
+                  throw new Error("没有归档全部角色会话的权限，请核对权限后重试。");
+                }
+                for (var id of captured.ids) {
+                  if (!remaining(captured.target).some(session => session.id === id)) continue;
+                  if (!archiveAccess(id).getSnapshot()) throw new Error("会话归档权限已变化，请核对后重试。");
+                  await sidebarCtx.uiWorkspace.archiveSession(id, { stopActivity: true });
+                }
+                if (remaining(captured.target).length) {
+                  throw new Error("仍有未归档的角色会话，请关闭后重新选择「删除角色」。");
+                }
+                publish(null);
+                menuCtx.contextMenus.notify("角色已移出默认侧栏，可从归档列表恢复。", true);
+              } catch (error) {
+                publish(Object.assign({}, captured, { busy: false, error: error.message || String(error) }));
+              }
+            }
+            accessCtx.slots.inject("shell.overlay", function () {
+              return accessCtx.slots.register({ name: "shell.overlay", id: "starry-role-delete" }, function () {
+                var value = react.useSyncExternalStore(deletion.subscribe, deletion.getSnapshot);
+                var h = react.createElement;
+                return value && h(primitives.Modal, { open: true, title: "删除角色", closeLabel: "关闭",
+                  onClose: close,
+                  description: "将「" + value.title + "」的 " + value.ids.length
+                    + " 个会话归档并移出默认侧栏。聊天记录、工作区文件和 Starry 角色卡保留，可从归档列表恢复。运行中的会话将停止。",
+                  footer: h(react.Fragment, null,
+                    h(Button, { variant: "outline", disabled: value.busy, onClick: close }, "取消"),
+                    h(Button, { variant: "outline", disabled: value.busy, onClick: () => { void confirm(); },
+                      style: { color: "var(--dsw-alias-state-error-primary)" } }, value.busy ? "正在移除…" : "删除角色")),
+                }, value.error && h("p", { role: "alert" }, value.error));
+              });
+            });
+            accessCtx.effect(function () { return () => { listeners.clear(); request = null; }; });
           });
           ["session", "workspace"].forEach(function (kind) {
             menuCtx.effect(function () {
