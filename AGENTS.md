@@ -56,6 +56,9 @@ Starry 网页握手声明角色协议 V1 后才提交创建意图。持久操作
 DSH 0.2.2 的浏览器宿主支持 `sidebar.panellist` 与 `main` keyed slot。
 Starry 用同一个 `starry` 标识注册侧栏入口和主面板，追加星团、广场、我的，
 底部 `sidebar.footer.action` 头像入口打开个人中心，不修改 DSH 本体。
+账号入口对齐原生账号菜单：展开时 44px 行高、24px 圆形头像、14px 文字与 8px 间距，
+收起时使用 36px 图标按钮；颜色、圆角与悬停使用宿主变量。
+个人中心选中态订阅 `layout.panelInfo`，离开面板立即撤销，不以鼠标焦点判断选中。
 网页地址默认 `https://dustarry.com/`，可在面板的“网页地址”中修改；
 该偏好保存在当前浏览器，不是 Gateway 服务地址，不包含 key 或查询参数。
 开发预览使用显式配置的网页地址。线上网页通过 `https://api.dustarry.com`

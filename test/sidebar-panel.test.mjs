@@ -85,7 +85,11 @@ function registerClient(api) {
     slots: testSlots(registrations),
     effect: effect => { const cleanup = effect(); if (cleanup) cleanups.push(cleanup); return cleanup; },
     inject: (services, apply) => pendingSettings.push({ services, apply: values => apply({ ...ctx, ...values }) }),
-    layout: { selectPanel: id => { ctx.selected = id; } },
+    layout: {
+      selectPanel: id => { ctx.selected = id; },
+      panelInfo: { getSnapshot: () => ({ activePanelId: ctx.selected ?? null }),
+        subscribe: () => () => {} },
+    },
   };
   assert.equal(api.apply(ctx), undefined, "Cordis apply must not return a disposer");
   return { registrations, pendingSettings, ctx, cleanups };
@@ -1861,6 +1865,10 @@ test("three sidebar destinations use real routes and footer selects the register
     const footer = registrations.get("sidebar.footer.action:starry-profile").renderer({ wide: true });
     footer.props.onClick();
     assert.equal(ctx.selected, "starry-profile");
+    assert.equal(footer.type(footer.props).props["aria-current"], "page");
+    ctx.layout.selectPanel("starry-me");
+    assert.equal(footer.type(footer.props).props["aria-current"], undefined,
+      "leaving the profile removes selection even if the button retains focus");
     const profile = registrations.get("main:starry-profile").renderer();
     assert.equal(profile.props.children.at(-1).props.src, base + "profile");
   }

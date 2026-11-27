@@ -278,15 +278,23 @@ window.__ModuleLoader__.load({
         return function () { profileListeners.delete(state[1]); };
       }, []);
       var profile = state[0];
+      var active = react.useSyncExternalStore(
+        function (listener) { return props.panelInfo.subscribe(listener); },
+        function () { return props.panelInfo.getSnapshot().activePanelId === "starry-profile"; },
+      );
       return reactJsxRuntime.jsxs("button", {
         type: "button", className: "starry-profile-action",
+        "data-collapsed": !props.wide, "aria-current": active ? "page" : undefined,
         title: "Starry 个人中心", "aria-label": "Starry 个人中心",
         onClick: props.onClick,
         children: [
           profile && validAvatar(profile.avatar)
-            ? reactJsxRuntime.jsx("img", { src: profile.avatar, alt: "", width: 28, height: 28 })
-            : reactJsxRuntime.jsx(StarryPanelIcon, { size: 24 }),
+            ? reactJsxRuntime.jsx("img", { className: "starry-profile-avatar",
+              src: profile.avatar, alt: "", width: 24, height: 24 })
+            : reactJsxRuntime.jsx("span", { className: "starry-profile-avatar", "aria-hidden": true,
+              children: reactJsxRuntime.jsx(primitives.IconUserOutlineMedium, { size: 16 }) }),
           props.wide ? reactJsxRuntime.jsx("span", {
+            className: "starry-profile-label",
             children: profile && profile.username ? profile.username : "个人中心",
           }) : null,
         ],
@@ -965,11 +973,12 @@ window.__ModuleLoader__.load({
      * Starry layout and diagnostic styles. Injected once per document.
      */
     var CSS = [
-      ".starry-profile-action{display:flex;align-items:center;gap:10px;width:100%;padding:8px;border:0;border-radius:8px;background:transparent;color:var(--dsw-alias-label-primary);font:inherit;cursor:pointer;text-align:left}",
-      ".starry-profile-action:hover{background:var(--dsw-alias-bg-layer-3)}",
-      ".starry-profile-action img{border-radius:50%;object-fit:cover;flex-shrink:0}",
-      ".starry-profile-action span{overflow:hidden;text-overflow:ellipsis;white-space:nowrap}",
-      ".starry-profile-action:focus-visible{outline:2px solid var(--dsw-alias-brand-primary)}",
+      ".starry-profile-action{box-sizing:border-box;display:flex;align-items:center;gap:8px;flex:1;min-width:0;height:44px;margin-inline:2px;padding:6px;border:0;border-radius:var(--dsw-radius-md);background:transparent;color:var(--dsw-alias-label-primary);font:inherit;font-size:14px;cursor:pointer;text-align:left;user-select:none}",
+      ".starry-profile-action[data-collapsed=true]{flex:none;justify-content:center;gap:0;width:36px;height:36px;margin:0;padding:0}",
+      "@media (hover:hover){.starry-profile-action:hover{background-color:var(--dsw-alias-interactive-bg-hover)}}",
+      ".starry-profile-action[aria-current=page]{background-color:var(--dsw-alias-interactive-bg-hover)}",
+      ".starry-profile-action .starry-profile-avatar{corner-shape:round;box-sizing:border-box;display:flex;align-items:center;justify-content:center;flex:none;width:24px;height:24px;border-radius:50%;clip-path:circle(50%);overflow:hidden;object-fit:cover;background:var(--dsw-alias-bg-skeleton);color:var(--dsw-alias-label-tertiary)}",
+      ".starry-profile-action .starry-profile-label{min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}",
       ".starry-sidebar-browser{display:contents}",
       ".starry-role-section>summary{box-sizing:border-box;height:36px;display:flex;align-items:center;justify-content:flex-end;gap:4px;padding-inline:var(--dsh-sidebar-row-padding) 1px;margin-inline-end:-4px;color:var(--dsw-alias-label-tertiary);cursor:pointer;font:inherit;line-height:20px;list-style:none}",
       ".starry-role-section-label{flex:1;min-width:0;position:relative;left:-1px}",
@@ -3082,6 +3091,7 @@ window.__ModuleLoader__.load({
         return ctx.slots.register({ name: "sidebar.footer.action", id: "starry-profile", order: 5 },
           function (props) {
             return reactJsxRuntime.jsx(StarryProfileAction, Object.assign({}, props, {
+              panelInfo: ctx.layout.panelInfo,
               onClick: function () { ctx.layout.selectPanel("starry-profile"); },
             }));
           });
