@@ -6,7 +6,7 @@ import type { BindableSession } from "./inject.js";
 import { ApiError, AuthorizationRequired, backendOrigin } from "./oauth.js";
 import { CatalogReader } from "./catalog-reader.js";
 import { readRoleImage } from "./role-background.js";
-import { lastRoleRecord, parseConversationRole, parseRoleSelection, roleIntent, ROLE_RECORD,
+import { lastRoleRecord, parseConversationRole, parseRoleSelection, recoveryRoleIdentity, roleIntent, ROLE_RECORD,
   type ConversationRole, type RoleSelection } from "./role.js";
 import { RolePreviewChanged, type RoleCommands } from "./role-commands.js";
 import type { UnavailableRoleSkill } from "./native-skills.js";
@@ -56,6 +56,7 @@ type Intent = {
   workspaceId?: string;
   dedicatedWorkspace?: true;
   snapshotId?: string;
+  recoveryOnly?: true;
 };
 type Phase = "received" | "prepared" | "committing" | "ready" | "cancelled";
 type BookState = { version?: string; order?: number; bindings: { enabled: boolean; order?: number }[] };
@@ -84,6 +85,7 @@ interface Active {
   controller: AbortController;
   selection?: RoleSelection;
   status: "preparing" | "authorizing" | "error";
+  code?: "preview_required";
   message: string;
   authorizationUrl?: string;
   done: boolean;
@@ -92,16 +94,18 @@ interface Active {
 function parseIntent(input: Record<string, unknown>): Intent {
   const kind = input.kind;
   if (kind !== "new" && kind !== "update") throw new Error("角色操作无效");
-  const { sourceId, workspaceId, snapshotId, dedicatedWorkspace } = input;
+  const { sourceId, workspaceId, snapshotId, dedicatedWorkspace, recoveryOnly } = input;
   const valid = (value: unknown, pattern: RegExp): value is string => typeof value === "string" && pattern.test(value);
   if (sourceId !== undefined && !valid(sourceId, ID) || workspaceId !== undefined && !valid(workspaceId, ID) ||
       snapshotId !== undefined && !valid(snapshotId, HASH) ||
+      recoveryOnly !== undefined && (recoveryOnly !== true || kind !== "update") ||
       dedicatedWorkspace !== undefined && (dedicatedWorkspace !== true || !sourceId || kind !== "new" || workspaceId !== undefined) ||
       kind === "update" && (!sourceId || input.role !== undefined || workspaceId !== undefined) ||
       kind === "new" && Boolean(sourceId) === (input.role !== undefined) ||
       snapshotId !== undefined && sourceId === undefined) throw new Error("角色会话参数无效");
   return { kind, ...(sourceId === undefined ? {} : { sourceId }), ...(workspaceId === undefined ? {} : { workspaceId }),
     ...(dedicatedWorkspace ? { dedicatedWorkspace } : {}),
+    ...(recoveryOnly ? { recoveryOnly } : {}),
     ...(snapshotId === undefined ? {} : { snapshotId }), ...(input.role === undefined ? {} : { role: parseRoleSelection(input.role) }) };
 }
 
@@ -228,6 +232,10 @@ export class RoleOperations {
     const observation = await this.observe(intent.sourceId!);
     if (!observation) throw new Error("原会话不存在");
     const record = lastRoleRecord(viewed(observation.events));
+    if (intent.recoveryOnly && (!recoveryRoleIdentity(record) ||
+        this.host.workspaceRegistry.archivedSessionIds.includes(intent.sourceId!))) {
+      throw new Error("此会话已恢复或已归档，请重新选择待恢复会话");
+    }
     if (intent.kind === "update") value.base = digest(record);
     const selection = roleIntent(record);
     return intent.snapshotId ? { ...selection, snapshotId: intent.snapshotId } : selection;
@@ -364,6 +372,9 @@ export class RoleOperations {
         const events = agent.session.snapshotEvents();
         if (agent.status !== "idle") throw new Error("请待当前回合结束后再应用角色");
         const record = lastRoleRecord(agent.session);
+        if (value.intent.recoveryOnly && this.host.workspaceRegistry.archivedSessionIds.includes(sessionId)) {
+          throw new Error("此会话已归档，未应用角色版本");
+        }
         if (update ? digest(record) !== value.base : record !== undefined || !noTurns(events)) {
           throw new Error("会话在准备期间已改变，请重新检查角色版本");
         }
@@ -486,6 +497,7 @@ export class RoleOperations {
             delete value.base;
             delete value.selection;
             await this.save(id, value);
+            state.code = "preview_required";
           }).catch(this.warn);
         }
         if (value.phase === "committing" && !this.disposed) {
@@ -506,6 +518,7 @@ export class RoleOperations {
     if (value.phase === "prepared") return { status: "prepared", snapshotId: value.role?.snapshot.id,
       characterVersion: value.role?.characterVersion, ...value.preview };
     return { status: state?.status ?? "preparing", message: state?.message ?? "正在准备角色…",
+      ...(state?.code ? { code: state.code } : {}),
       authorizationUrl: state?.authorizationUrl };
   }
 
@@ -564,7 +577,8 @@ export class RoleOperations {
           }
         } else if (input.action === "apply") {
           if (value.intent.kind !== "update" || !["prepared", "committing", "ready"].includes(value.phase)) {
-            return reply({ message: "角色版本尚未准备好" }, 409);
+            return reply({ message: "角色版本尚未准备好",
+              ...(value.intent.kind === "update" && value.phase === "received" ? { code: "preview_required" } : {}) }, 409);
           }
           if (value.phase === "prepared") { value.phase = "committing"; await this.save(id, value); }
           if (value.phase === "committing") this.launch(id, value);

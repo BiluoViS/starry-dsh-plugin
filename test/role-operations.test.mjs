@@ -215,13 +215,44 @@ test("changed optional Skill availability requires a fresh preview and explicit 
   const lost = [{ id: "skill-binding", name: "寻路", reason: "缺少工具" }];
   suite.unavailable(lost);
   await suite.post(apply);
-  assert.match((await suite.settled("update")).message, /重新准备/);
+  const stale = await suite.settled("update");
+  assert.match(stale.message, /重新准备/);
+  assert.equal(stale.code, "preview_required");
   assert.equal(agent.events.length, 1);
-  assert.equal((await suite.post(apply)).http, 409);
+  const retry = await suite.post(apply);
+  assert.equal(retry.http, 409);
+  assert.equal(retry.code, "preview_required");
   await suite.post(update);
   assert.deepEqual((await suite.settled("update")).unavailable, lost);
   assert.equal(agent.events.length, 1);
   await suite.post(apply);
   assert.equal((await suite.settled("update")).status, "committed");
   assert.equal(agent.events.length, 2);
+});
+
+test("batch recovery operations cannot overwrite a restored or archived conversation", async t => {
+  const suite = await fixture(t);
+  await suite.start("origin");
+  const { sessionId } = await suite.settled("origin");
+  const agent = suite.agents.get(sessionId);
+  const start = requestId => suite.post({ action: "start", kind: "update", sourceId: sessionId,
+    snapshotId: suite.nextId, recoveryOnly: true, requestId });
+  await start("already-active");
+  assert.match((await suite.settled("already-active")).message, /已恢复/);
+  const { schema, schemaVersion, identity, titleAtSelection } = agent.events[0].data;
+  agent.events.push({ type: ROLE_RECORD, data: { schema, schemaVersion, identity, titleAtSelection, status: "unverified" } });
+  await start("archived-during-preview");
+  assert.equal((await suite.settled("archived-during-preview")).status, "prepared");
+  assert.equal(agent.events.length, 2);
+  suite.archived.push(sessionId);
+  await suite.post({ action: "apply", requestId: "archived-during-preview" });
+  assert.match((await suite.settled("archived-during-preview")).message, /已归档/);
+  assert.equal(agent.events.length, 2);
+  suite.archived.pop();
+  await start("restore");
+  assert.equal((await suite.settled("restore")).status, "prepared");
+  await suite.post({ action: "apply", requestId: "restore" });
+  assert.equal((await suite.settled("restore")).status, "committed");
+  assert.equal(agent.events.length, 3);
+  assert.equal(agent.events.at(-1).data.snapshot.id, suite.nextId);
 });

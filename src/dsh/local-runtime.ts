@@ -139,8 +139,8 @@ export class LocalRoleRuntime {
       return { ...page, items: page.items.map(item => ({ ...item, cached: saved.has(item.id) })),
         sourceVersion: source.version, sourceTitle: source.title, mode: "online", reset: offlineCursor };
     } catch (error) {
-      check();
       if (!isBackendUnavailable(error)) throw error;
+      check();
     }
     const items: ListedSnapshot[] = [];
     let nextCursor = "";

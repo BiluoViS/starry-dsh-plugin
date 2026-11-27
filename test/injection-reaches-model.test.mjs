@@ -572,3 +572,16 @@ test("a non-enter decision is passed through", async () => {
 
   assert.deepEqual(result, decision);
 });
+
+test("an explicitly pending legacy role cannot continue as an ordinary model turn", async () => {
+  const agent = makeAgent();
+  agent.session.snapshotEvents = () => [{ type: "plugin:starry/role", data: {
+    schema: "starry.conversation-role", schemaVersion: 1, status: "unverified",
+    identity: { backendId: "https://api.dustarry.com", accountId: "7",
+      characterId: "20000000-0000-4000-8000-000000000001" },
+    titleAtSelection: "Ada",
+  } }];
+  const messages = [userMessage("继续")];
+  const decision = await seams.get("agent/pre-step")({ agent, messages }, async () => ({ kind: "enter", messages }));
+  assert.deepEqual(decision, { kind: "reject" });
+});

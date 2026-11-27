@@ -502,6 +502,35 @@ test("failed snapshot cleanup blocks reuse until a later attempt succeeds", asyn
   assert.equal(state.requests.filter(req => /\/role-snapshots\/[a-f0-9]{64}$/.test(req.path)).length, 2);
 });
 
+test("version listing preserves the authorization failure and can resume after consent", async t => {
+  const state = await fixture(t), credentials = memoryCredentials();
+  const root = await mkdtemp(join(tmpdir(), "starry-version-consent-"));
+  const runtime = new LocalRoleRuntime(root, new PluginOAuth("desktop", state.origin, credentials));
+  t.after(async () => { runtime.dispose(); await rm(root, { recursive: true, force: true }); });
+  const selection = { version: 2, title: "Ada", backendId: state.origin,
+    accountId: "1001", assetLocators: [card], expectedVersions: {} };
+  const list = () => runtime.listVersions(selection, "", new AbortController().signal);
+  const initialGeneration = runtime.auth.generation;
+  await assert.rejects(list(), /请先为当前账号授权 DSH 插件/);
+  assert.ok(runtime.auth.generation > initialGeneration, "failed grants still invalidate frozen work");
+  await runtime.auth.authorize(state.open, "1001");
+  await runtime.prepare(selection);
+  assert.equal((await list()).mode, "online");
+  for (const [ref, value] of credentials.values) {
+    if (!value.startsWith("{")) continue;
+    const token = JSON.parse(value);
+    token.expiresAt = 0;
+    credentials.values.set(ref, JSON.stringify(token));
+  }
+  state.refreshError = "invalid_grant";
+  await assert.rejects(list(), /重新授权/);
+  state.refreshError = undefined;
+  await runtime.auth.authorize(state.open, "1001");
+  assert.equal((await list()).items.length, 1);
+  state.revoked = true;
+  await assert.rejects(list(), /Starry API 401/);
+});
+
 test("a renewed role resumes after restart on outage day seven, then expires", async t => {
   const state = await fixture(t);
   const root = await mkdtemp(join(tmpdir(), "starry-offline-restart-"));

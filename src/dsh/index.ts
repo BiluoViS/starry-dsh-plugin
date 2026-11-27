@@ -50,7 +50,7 @@ import type {
   ResolvedCard,
 } from "../client/index.js";
 import type { BindableSession } from "./inject.js";
-import { conversationRole, roleAppearanceProjection, roleProjection } from "./role.js";
+import { conversationRole, lastRoleRecord, recoveryRoleIdentity, roleAppearanceProjection, roleProjection } from "./role.js";
 import { ROLE_BACKGROUND_ROUTE, serveRoleBackground } from "./role-background.js";
 import { ROLE_SELECTION_ROUTE, serveRoleSelection } from "./role-selection.js";
 import { RoleCommands } from "./role-commands.js";
@@ -1061,6 +1061,8 @@ export function apply(ctx: Context, config: Config) {
       try {
         if (decision?.kind !== "enter" || !Array.isArray(decision.messages)) return decision;
         if (agent === undefined) return decision;
+        // Awaiting an explicit version choice is a product state, not an injection failure.
+        if (recoveryRoleIdentity(lastRoleRecord(agent.session))) return { kind: "reject" };
         const model = stepModels.get(agent);
         // The only trusted producer is this step's prompt assembly. Never guess
         // a default and never fall back to session.requestContext(), which is
