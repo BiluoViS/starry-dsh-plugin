@@ -4,6 +4,7 @@ import { runInNewContext } from "node:vm";
 import { createHash, webcrypto } from "node:crypto";
 import test from "node:test";
 import { Context } from "@deepseek-ai/cordis";
+import { defaultRolePreset } from "../lib/dsh/conversation-config.js";
 
 const clientSource = readFileSync(new URL("../client/index.js", import.meta.url), "utf8");
 
@@ -31,6 +32,7 @@ function loadClient(savedUrl, stored = new Map(), desktop = null, runtime = {}) 
       constructor(type, options) { this.type = type; this.detail = options.detail; }
     },
     Promise,
+    structuredClone,
     AbortController,
     console,
     fetch: runtime.fetch,
@@ -42,6 +44,8 @@ function loadClient(savedUrl, stored = new Map(), desktop = null, runtime = {}) 
       crypto: runtime.crypto,
       indexedDB: runtime.indexedDB,
       location: runtime.location,
+      innerWidth: runtime.innerWidth || 1200,
+      innerHeight: runtime.innerHeight || 800,
       btoa,
       setTimeout: runtime.setTimeout || setTimeout,
       clearTimeout,
@@ -64,7 +68,10 @@ function loadClient(savedUrl, stored = new Map(), desktop = null, runtime = {}) 
           if (name === "react-dom") return { createPortal: (child, container) => ({ child, container }) };
           if (name === "react/jsx-runtime") return { jsx, jsxs: jsx, Fragment: "Fragment" };
           if (name === "@deepseek-ai/dsh-client-ui-primitives") return {
+            Menu: "native-menu", MenuItemButton: "native-menu-item", Modal: "native-modal", Button: "native-button",
             SettingsForm: "native-settings-form", SettingsSecretField: "native-secret-field", SettingsValueField: "native-value-field",
+            IconEllipsisOutlineRegular: "ellipsis", IconTrashOutlineRegular: "trash",
+            IconEyeOutlineRegular: "eye", IconLayersOutlineRegular: "layers",
             relativeTime: () => ({ unit: "now", n: 0 }),
             IconTriangleRightFillRegular: "triangle", IconNewChatOutlineRegular: "new-chat",
             IconPinFillRegular: "pin", StateDot: "state-dot",
@@ -91,6 +98,14 @@ function registerClient(api) {
         subscribe: () => () => {} },
     },
   };
+  ctx.selectedViews = [];
+  ctx.slots.register({ name: "conversation.session.header",
+    store: { native: true },
+    inject: (sessionId, actions) => ({ selectView: view => {
+      ctx.selectedViews.push({ sessionId, view });
+      actions.setView(view);
+    } }),
+  }, () => null);
   assert.equal(api.apply(ctx), undefined, "Cordis apply must not return a disposer");
   return { registrations, pendingSettings, ctx, cleanups };
 }
@@ -148,7 +163,7 @@ test("official sidebar entry and main panel register without settings or remote 
   assert.equal(registrations.get("sidebar.panellist:starry").options.id, "starry");
   assert.equal(registrations.get("sidebar.panellist:starry").options.label(), "Starry");
   assert.equal(registrations.get("main:starry").options.key, "starry");
-  assert.ok(pendingSettings.some(entry => entry.services.join() === "slots,sessions,uiWorkspace,layout"));
+  assert.ok(pendingSettings.some(entry => entry.services.join() === "slots,sessions,uiWorkspace,layout,workspaces"));
   assert.equal(registrations.has("plugins.row.config:@starry/dsh-plugin#starry"), false);
   assert.equal(registrations.get("sidebar.panellist:starry-skills").options.label(), "Skill");
 });
@@ -264,6 +279,65 @@ test("cold role summaries hydrate in bounded batches and retry a rejected host r
   snapshot.byId.late = { id: "late" };
   observer();
   assert.equal(reads.length, 4, "unloading stops further reads");
+});
+
+test("changing role version rereads config immediately and discards the prior response", async () => {
+  const effects = [], states = [], reads = [], held = [], released = [];
+  let stateIndex = 0;
+  const h = (type, props, ...children) => ({ type, props: { ...props, children } });
+  const api = loadClient(null, new Map(), null, {
+    fetch: (_url, options) => new Promise(resolve => reads.push({ options, resolve })),
+    react: {
+      createElement: h,
+      useCallback: callback => callback,
+      useState: initial => {
+        const index = stateIndex++;
+        states[index] = initial;
+        return [initial, next => { states[index] = next; }];
+      },
+      useEffect: effect => effects.push(effect),
+    },
+  });
+  const { registrations, pendingSettings, ctx } = registerClient(api);
+  const sessions = {
+    list: { getSnapshot: () => ({ byId: { one: { projectionValues: {} } } }) },
+    using: async (id, _options, read) => {
+      held.push(id);
+      try { return await read({ ready: Promise.resolve() }); }
+      finally { released.push(id); }
+    },
+  };
+  pendingSettings.find(entry => entry.services.join() === "slots,sessions,uiWorkspace,layout,workspaces").apply({
+    ...ctx, sessions, workspaces: { list: {} }, uiWorkspace: { selection: { getSnapshot: () => ({ sessionId: "one" }) } },
+  });
+  const entry = registrations.get("conversation.view:starry-conversation-config");
+  const seat = entry.renderer(entry.options.inject("one"));
+  const panel = seat;
+  stateIndex = 0;
+  panel.type(panel.props);
+  const cleanup = effects.at(-1)();
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(reads.length, 1);
+  api.listeners.get("starry:role-changed")({ detail: "another" });
+  assert.equal(reads.length, 1, "other sessions do not invalidate this config");
+  api.listeners.get("starry:role-changed")({ detail: "one" });
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(reads.length, 2);
+  assert.equal(reads[0].options.signal.aborted, true);
+  const response = version => ({ ok: true, json: async () => ({
+    scope: "role", selection: version, sessionRevision: 1, applied: {},
+  }) });
+  reads[1].resolve(response("new"));
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(states[0].selection, "new");
+  reads[0].resolve(response("old"));
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(states[0].selection, "new", "late old config cannot overwrite the selected version");
+  assert.deepEqual(held, ["one", "one"]);
+  assert.deepEqual(released, ["one", "one"], "all host references are released");
+  cleanup();
+  assert.equal(reads[1].options.signal.aborted, true);
+  assert.equal(api.listeners.has("starry:role-changed"), false);
 });
 
 test("Skill reads do not restart when retaining a session replaces its summary object", async () => {
@@ -465,6 +539,651 @@ test("global Skill button and overflow menu activation reset explicit targets fo
   assert.equal(handlers.size, 0, "unmount removes the parent listener");
 });
 
+function findElement(node, predicate) {
+  if (!node || typeof node !== "object") return null;
+  if (Array.isArray(node)) {
+    for (const child of node) { const found = findElement(child, predicate); if (found) return found; }
+    return null;
+  }
+  return predicate(node) ? node : findElement(node.props?.children, predicate);
+}
+
+test("config version navigation stays in place and works before local config loads", () => {
+  const states = [];
+  let index = 0;
+  const api = loadClient(null, new Map(), null, { react: {
+    createElement: (type, props, ...children) => ({ type, props: { ...props, children } }),
+    useCallback: fn => fn, useEffect: () => {},
+    useState: initial => {
+      const key = index++;
+      if (!(key in states)) states[key] = initial;
+      return [states[key], next => { states[key] = typeof next === "function" ? next(states[key]) : next; }];
+    },
+  } });
+  const { registrations, pendingSettings, ctx } = registerClient(api);
+  const role = { id: "character", library: "account:0123456789abcdef0123456789abcdef" };
+  pendingSettings.find(entry => entry.services.join() === "slots,sessions,uiWorkspace,layout,workspaces").apply({
+    ...ctx, sessions: { list: { getSnapshot: () => ({ byId: { one: { projectionValues: {
+      "starry.role": "Ada", "starry.role-appearance": role,
+    } } } }) } }, workspaces: { list: {} }, uiWorkspace: { selection: {} },
+  });
+  const entry = registrations.get("conversation.view:starry-conversation-config");
+  const panel = entry.renderer(entry.options.inject("one"));
+  assert.equal(panel.type.name, "StarryConfigPanel", "there is no separate version toolbar");
+  const render = () => { index = 0; return panel.type(panel.props); };
+  const initial = render();
+  const button = findElement(initial, node => node.type === "button" && node.props.children.includes("角色版本"));
+  assert.ok(button, "version management is reachable even before config reads succeed");
+  states[1] = { preset: { name: "unsaved", blocks: [] } };
+  button.props.onClick();
+  const current = render();
+  const versions = findElement(current, node => node.type?.name === "StarryRoleManagement");
+  assert.equal(versions.props.newOnly, undefined);
+  assert.equal(versions.props.sessionId, "one");
+  assert.equal(ctx.selected, undefined, "navigation does not select another host panel");
+  assert.equal(states[1].preset.name, "unsaved", "local navigation preserves the draft");
+  findElement(current, node => node.type === "button" && node.props.children.includes("提示词预设")).props.onClick();
+  assert.equal(findElement(render(), node => node.type?.name === "StarryRoleManagement"), null);
+  assert.equal(states[1].preset.name, "unsaved");
+});
+
+test("role version entries select the native config tab once and retain mounted drafts", () => {
+  const states = [], effects = [], opened = [];
+  let index = 0;
+  const api = loadClient(null, new Map(), null, { react: {
+    createElement: (type, props, ...children) => ({ type, props: { ...props, children } }),
+    useCallback: fn => fn,
+    useLayoutEffect: effect => effect(),
+    useEffect: effect => effects.push(effect),
+    useState: initial => {
+      const key = index++;
+      if (!(key in states)) states[key] = typeof initial === "function" ? initial() : initial;
+      return [states[key], next => { states[key] = typeof next === "function" ? next(states[key]) : next; }];
+    },
+  } });
+  const { registrations, pendingSettings, ctx } = registerClient(api);
+  const identity = { backendId: "https://api.starry.example", accountId: "1001", id: "ada",
+    library: "account:0123456789abcdef0123456789abcdef" };
+  const snapshot = { ids: ["one", "blank"], byId: Object.fromEntries(["one", "blank"].map(id => [id, {
+    id, blank: id === "blank", workspaceId: "workspace",
+    projectionValues: { "starry.role": "Ada", "starry.role-appearance": identity },
+  }])) };
+  const source = value => ({ getSnapshot: () => value, subscribe: () => () => {} });
+  const sessions = { list: source(snapshot) };
+  const workspaces = { list: source({ items: [{ id: "workspace", sessionIds: snapshot.ids }],
+    archivedSessionIds: [] }) };
+  const uiWorkspace = { selection: source({ sessionId: "one" }), openSession: id => opened.push(id) };
+  const menus = new Map();
+  pendingSettings.find(entry => entry.services.join() === "slots,sessions,uiWorkspace,layout,workspaces").apply({
+    ...ctx, sessions, workspaces, uiWorkspace,
+  });
+  pendingSettings.find(entry => entry.services.join() === "sessions,workspaces,uiWorkspace").apply({
+    sessions, workspaces, uiWorkspace,
+  });
+  pendingSettings.find(entry => entry.services.join() === "contextMenus").apply({
+    contextMenus: { register: entry => { menus.set(entry.id, entry); return () => menus.delete(entry.id); } },
+  });
+  const config = registrations.get("conversation.view:starry-conversation-config");
+  const panel = config.renderer(config.options.inject("one"));
+  const render = () => { index = 0; effects.length = 0; return panel.type(panel.props); };
+  render();
+  states[1] = { preset: { name: "unsaved", blocks: [] } };
+  const target = { key: JSON.stringify([identity.backendId, identity.accountId, identity.id]), sessionId: "one" };
+  menus.get("starry.role.actions").resolve(target)[1].run();
+  assert.equal(ctx.selected, null);
+  const navigation = registrations.get("conversation.session.header.utilities:starry-config-navigation");
+  const header = ctx.slots.entriesOfSlot("conversation.session.header")[0];
+  assert.equal(navigation.options.store, header.store, "navigation shares the native per-session store");
+  const navProps = id => navigation.options.inject(id, { setView: () => {} });
+  navigation.renderer(navProps("blank"));
+  assert.equal(ctx.selectedViews.length, 0, "another session cannot consume the request");
+  navigation.renderer(navProps("one"));
+  assert.deepEqual(ctx.selectedViews, [{ sessionId: "one", view: "starry-conversation-config" }]);
+  navigation.renderer(navProps("one"));
+  assert.equal(ctx.selectedViews.length, 1, "returning to chat does not reopen the config tab");
+  render();
+  effects[0]();
+  const versions = findElement(render(), node => node.type?.name === "StarryRoleManagement");
+  assert.equal(versions.props.sessionId, "one");
+  assert.equal(states[1].preset.name, "unsaved", "menu navigation leaves edits intact");
+  menus.get("starry.role.actions").resolve({ ...target, sessionId: "blank" })[1].run();
+  assert.equal(ctx.selected, "starry-conversation-config", "blank sessions reuse the same configuration component");
+  const blankPanel = config.renderer(config.options.inject("blank"));
+  states.length = 0; index = 0;
+  assert.ok(findElement(blankPanel.type(blankPanel.props), node => node.type?.name === "StarryRoleManagement"));
+  navigation.renderer(navProps("blank"));
+  assert.equal(ctx.selectedViews.length, 1, "blank sessions do not leave a deferred navigation request");
+  assert.deepEqual(opened, ["one", "blank"]);
+});
+
+test("config row icons reorder and delete drafts without applying changes", () => {
+  const states = [];
+  let index = 0;
+  const api = loadClient(null, new Map(), null, { fetch: () => {
+    assert.fail("row actions must not write to the host");
+  }, react: {
+    createElement: (type, props, ...children) => ({ type, props: { ...props, children } }),
+    useCallback: fn => fn, useEffect: () => {},
+    useState: initial => {
+      const key = index++;
+      if (!(key in states)) states[key] = initial;
+      return [states[key], next => { states[key] = typeof next === "function" ? next(states[key]) : next; }];
+    },
+  } });
+  const { registrations, pendingSettings, ctx } = registerClient(api);
+  pendingSettings.find(entry => entry.services.join() === "slots,sessions,uiWorkspace,layout,workspaces").apply({
+    ...ctx, sessions: { list: { getSnapshot: () => ({ byId: { one: { projectionValues: {} } } }) } },
+    workspaces: { list: {} }, uiWorkspace: { selection: {} },
+  });
+  const entry = registrations.get("conversation.view:starry-conversation-config");
+  const panel = entry.renderer(entry.options.inject("one"));
+  const render = () => { index = 0; return panel.type(panel.props); };
+  render();
+  const rows = ["A", "B", "C"].map(name => ({ name, enabled: true, text: name,
+    group: "", pattern: name, flags: "", replacement: name, value: name }));
+  const applied = { preset: { name: "preset", blocks: rows }, rules: rows, replies: rows, variables: rows };
+  states[0] = { applied, scope: "role", selection: "one", sessionRevision: 1,
+    defaultPreset: defaultRolePreset(), library: { presets: [], personas: [], defaults: [] } };
+  const listRows = tree => findElement(tree, node => node.props?.className === "starry-config-list")
+    .props.children[0].filter(node => node.props.className === "starry-config-row");
+  const action = (row, label) => findElement(row, node => node.type === "button" && node.props["aria-label"] === label);
+  for (const pane of ["preset", "rules"]) {
+    states[1] = null; states[2] = pane; states[3] = 0;
+    let rendered = listRows(render());
+    assert.equal(findElement(rendered, node => node.type === "details"), null);
+    assert.equal(action(rendered[0], "上移").props.disabled, true);
+    assert.equal(action(rendered[2], "下移").props.disabled, true);
+    action(rendered[0], "上移").props.onClick();
+    assert.equal(states[1], null, "an out-of-bounds move leaves the draft untouched");
+    action(rendered[0], "下移").props.onClick();
+    const currentRows = () => pane === "preset" ? states[1].preset.blocks : states[1].rules;
+    assert.equal(currentRows().map(row => row.name).join(), "B,A,C");
+    assert.equal(states[3], 1, "the editor follows the moved row");
+    rendered = listRows(render());
+    action(rendered[1], "上移").props.onClick();
+    assert.equal(currentRows().map(row => row.name).join(), "A,B,C");
+    action(listRows(render())[1], "删除").props.onClick();
+    assert.equal(currentRows().map(row => row.name).join(), "A,C");
+    assert.equal(states[3], 0);
+  }
+  for (const pane of ["replies", "variables"]) {
+    states[1] = null; states[2] = pane;
+    const rendered = listRows(render());
+    assert.equal(action(rendered[0], "上移"), null);
+    assert.equal(action(rendered[0], "下移"), null);
+    action(rendered[0], pane === "variables" ? "移除覆盖" : "删除").props.onClick();
+    assert.equal(states[1][pane].map(row => row.name).join(), "B,C");
+  }
+  assert.equal(applied.preset.blocks.map(row => row.name).join(), "A,B,C");
+  assert.equal(applied.rules.length, 3);
+  assert.equal(applied.replies.length, 3);
+  assert.equal(applied.variables.length, 3);
+});
+
+function configHarness(runtime = {}) {
+  const states = [], effects = [], requests = [], refs = [];
+  let index = 0, refIndex = 0, panelStateCount = 0;
+  const api = loadClient(null, new Map(), null, { ...runtime,
+    fetch: async (url, options) => {
+      requests.push(options);
+      if (runtime.fetch) return runtime.fetch(url, options);
+      return { ok: true, json: async () => states[0] };
+    },
+    react: {
+      createElement: (type, props, ...children) => ({ type, props: { ...props, children } }),
+      useCallback: fn => fn, useEffect: effect => effects.push(effect),
+      useRef: initial => {
+        const key = refIndex++;
+        return refs[key] ||= { current: initial };
+      },
+      useState: initial => {
+        const key = index++;
+        if (!(key in states)) states[key] = initial;
+        return [states[key], next => { states[key] = typeof next === "function" ? next(states[key]) : next; }];
+      },
+    },
+  });
+  const { registrations, pendingSettings, ctx } = registerClient(api);
+  pendingSettings.find(entry => entry.services.join() === "slots,sessions,uiWorkspace,layout,workspaces").apply({
+    ...ctx, sessions: { list: { getSnapshot: () => ({ byId: { one: { projectionValues: {} } } }) },
+      using: async (_id, _options, callback) => callback({ ready: Promise.resolve() }) },
+    workspaces: { list: {} }, uiWorkspace: { selection: {} },
+  });
+  const entry = registrations.get("conversation.view:starry-conversation-config");
+  const panel = entry.renderer(entry.options.inject("one"));
+  const render = () => {
+    index = 0; refIndex = 0;
+    const tree = panel.type(panel.props);
+    panelStateCount = index;
+    return tree;
+  };
+  render();
+  const preset = { name: "saved preset", blocks: [{ name: "block", text: "ABCD", enabled: true }] };
+  const persona = { name: "saved persona", description: "ABCD" };
+  states[0] = { applied: { preset, persona, rules: [], replies: [], variables: [{ name: "city", value: "local" }] },
+    defaultPreset: defaultRolePreset(),
+    scope: "role", selection: "one", sessionRevision: 1, libraryRevision: 1,
+    library: { presets: [{ id: "p1", value: preset }, { id: "p2", value: { name: "other", blocks: [] } }],
+      personas: [{ id: "u1", value: persona }], defaults: [{ name: "city", value: "shared" }] } };
+  return { api, states, effects, requests, refs, render, panel,
+    renderChild: (node, stateBase = panelStateCount, refBase = 3) => {
+      index = stateBase; refIndex = refBase;
+      return node.type(node.props);
+    } };
+}
+
+test("a cutover cancels a pending config action and re-enables the mounted panel", async () => {
+  const pending = [];
+  const { api, states, effects, render } = configHarness({
+    fetch: (_url, options) => new Promise(resolve => pending.push({ options, resolve })),
+  });
+  const original = states[0];
+  const flush = () => new Promise(resolve => setImmediate(resolve));
+  const answer = (index, data) => pending[index].resolve({ ok: true, json: async () => data });
+  const preview = () => findElement(render(), item => item.type === "button" && item.props.children.includes("当前配置预览"));
+  const cleanup = effects.at(-1)();
+  await flush();
+  answer(0, original);
+  await flush();
+  preview().props.onClick();
+  await flush();
+  assert.equal(preview().props.disabled, true);
+  api.listeners.get("starry:role-changed")({ detail: "one" });
+  await flush();
+  assert.equal(pending[1].options.signal.aborted, true);
+  assert.equal(preview(), null, "no actions can use the old selection during reload");
+  answer(2, { ...original, selection: "updated" });
+  await flush();
+  assert.equal(preview().props.disabled, false);
+  preview().props.onClick();
+  await flush();
+  assert.equal(JSON.parse(pending[3].options.body).selection, "updated");
+  answer(1, { preset: "stale", blocks: [], warnings: [] });
+  await flush();
+  assert.equal(preview().props.disabled, true, "the cancelled action cannot unlock the newer action");
+  answer(3, { preset: "updated", blocks: [], warnings: [] });
+  await flush();
+  assert.equal(preview().props.disabled, false);
+  assert.equal(states[6].preset, "updated");
+  cleanup();
+});
+
+test("an incomplete current preview keeps the editor visible and can be retried", async () => {
+  let attempt = 0;
+  const { states, effects, render } = configHarness({
+    fetch: async (_url, options) => ({ ok: true, json: async () => {
+      if (!options.body) return view;
+      const block = { name: "角色核心", text: "预览正文" };
+      if (++attempt === 2) block.messages = [{ role: "system", position: "beforeHistory", text: block.text }];
+      return { preset: "已应用预设", warnings: [], blocks: [block] };
+    } }),
+  });
+  const view = states[0];
+  const flush = () => new Promise(resolve => setImmediate(resolve));
+  const preview = tree => findElement(tree, node => node.type === "button" && node.props.children.includes("当前配置预览"));
+  const cleanup = effects.at(-1)();
+  await flush();
+  preview(render()).props.onClick();
+  await flush();
+  const failed = render();
+  assert.ok(findElement(failed, node => node.type === "nav" && node.props["aria-label"] === "配置分类"));
+  assert.ok(findElement(failed, node => node.props?.role === "status" && node.props.children.some(text => /预览结果格式不正确/.test(text))));
+  assert.equal(preview(failed).props.disabled, false);
+  preview(failed).props.onClick();
+  await flush();
+  const success = render();
+  assert.ok(findElement(success, node => node.type === "pre" && node.props.children.includes("预览正文")));
+  findElement(success, node => node.type === "button" && node.props.children.includes("关闭预览")).props.onClick();
+  assert.equal(findElement(render(), node => node.props?.className === "starry-config-preview"), null);
+  cleanup();
+});
+
+test("config pickers show selection and keep library deletion separate from drafts", () => {
+  const { states, render, requests } = configHarness();
+  for (const [pane, label] of [["preset", "选择提示词预设"], ["persona", "选择用户人设"]]) {
+    states[1] = null; states[2] = pane;
+    const node = render();
+    const picker = findElement(node, child => child.type?.name === "StarryMenu" && child.props.label === label);
+    assert.ok(picker);
+    assert.equal(picker.props.wide, true);
+    assert.equal(picker.props.items[1].checked, true);
+    assert.equal(typeof picker.props.items[1].remove, "function");
+    assert.equal(findElement(picker, child => child.type === "details"), null, "the picker is not a disclosure");
+    picker.props.items[0].run();
+    assert.equal(states[1][pane]?.name ?? null, pane === "preset" ? "默认角色预设" : null);
+    picker.props.items[1].run();
+    assert.equal(states[1][pane].name, states[0].applied[pane].name);
+    assert.notEqual(states[1], states[0].applied, "selection changes a draft only");
+  }
+  states[2] = "preset";
+  const more = findElement(render(), child => child.type?.name === "StarryMenu" && child.props.label === "更多预设操作");
+  assert.equal(Array.from(more.props.items, item => item?.label).filter(Boolean).join(),
+    "导入,导出,另存为本地预设,将已应用预设设为新会话默认");
+  assert.equal(requests.length, 0);
+});
+
+test("system prompt list keeps host sections in order and separate from preset edits", () => {
+  const { states, render } = configHarness();
+  states[0].applied.preset = defaultRolePreset();
+  states[15] = defaultRolePreset().blocks.map(block => ({ ...block, status: block.kind === "persona" ? "empty" : "enabled" }));
+  states[0].native = { sections: [{ name: "host:base", text: "BASE_TEXT" }, { name: "host:policy", text: "POLICY_TEXT" }] };
+  const listRows = () => findElement(render(), node => node.props?.["aria-label"] === "系统提示组装顺序").props.children[0]
+    .filter(node => node.props.className === "starry-config-row");
+  const toggle = label => findElement(render(), node => node.props?.["aria-label"] === label);
+  assert.equal(toggle("展开DSH 原生系统提示").props["aria-expanded"], false);
+  assert.equal(toggle("收起Starry 预设").props["aria-expanded"], true);
+  assert.equal(listRows().length, defaultRolePreset().blocks.length);
+  toggle("展开DSH 原生系统提示").props.onClick();
+  const rows = listRows();
+  const rowButton = row => row.props.children[0];
+  assert.equal(Array.from(rows.slice(0, 3), row => rowButton(row).props.children[0]).join(), "host:base,host:policy,角色卡系统提示");
+  for (const row of rows.slice(0, 2)) {
+    assert.equal(row.props.children[1].props.children[0], "DSH · 只读");
+    assert.equal(row.props.children.length, 2, "native rows have no edit or ordering controls");
+  }
+  rowButton(rows[1]).props.onClick();
+  const native = findElement(render(), node => node.props?.["aria-label"] === "DSH 原生段正文");
+  assert.equal(findElement(native, node => node.type === "pre").props.children[0], "POLICY_TEXT");
+  assert.ok(findElement(native, node => node.type === "button" && node.props.children.includes("复制正文")));
+  assert.equal(findElement(native, node => ["textarea", "input"].includes(node.type)), null);
+  assert.equal(states[1], null, "selecting a native segment never changes the draft");
+  const core = rows[3], persona = rows[4];
+  assert.equal(findElement(rows[2], node => node.props?.["aria-label"] === "上移").props.disabled, true,
+    "the first preset row cannot be moved into the native group");
+  assert.equal(findElement(core, node => node.type === "input").props.disabled, true);
+  assert.equal(findElement(core, node => node.props?.["aria-label"] === "删除").props.disabled, true);
+  assert.equal(persona.props.style.opacity, 0.55);
+  toggle("收起Starry 预设").props.onClick();
+  assert.deepEqual(Array.from(listRows(), row => rowButton(row).props.children[0]), ["host:base", "host:policy"]);
+  assert.equal(findElement(render(), node => node.type === "button" && node.props.children.includes("添加分段")), null);
+  toggle("收起DSH 原生系统提示").props.onClick();
+  assert.equal(listRows().length, 0);
+  assert.equal(findElement(render(), node => node.props?.["aria-label"] === "DSH 原生段正文"), null);
+  toggle("展开Starry 预设").props.onClick();
+  assert.equal(listRows().length, defaultRolePreset().blocks.length);
+  assert.equal(states[1], null, "disclosure does not change the draft");
+  const picker = findElement(render(), node => node.type?.name === "StarryMenu" && node.props.label === "选择提示词预设");
+  assert.equal(picker.props.items[0].checked, true);
+  assert.equal(picker.props.items.some(item => item.label === "本会话不使用"), false);
+});
+
+test("preset shows four independent read-only request sections with one shared replay", async () => {
+  const actual = { system: "MERGED_HISTORY", model: "model", messageCount: 3,
+    runtime: ["RUNTIME_HISTORY"], injections: ["INJECTION_HISTORY"], tools: [{ name: "tool_history" }] };
+  let finishReplay;
+  const { states, refs, render, requests } = configHarness({ fetch: async () => new Promise(resolve => {
+    finishReplay = () => resolve({ ok: true, json: async () => ({ actual }) });
+  }) });
+  refs[0].current = new AbortController();
+  const history = () => findElement(render(), node => node.props?.["aria-label"] === "上次发送");
+  const section = label => findElement(history(), node => node.type === "details" && node.props.children[0].props.children[0].startsWith(label));
+  const toggle = (label, open) => section(label).props.onToggle({ currentTarget: { open } });
+  const labels = ["合并后的系统提示", "运行上下文", "世界书与 Skill", "工具定义"];
+  for (const label of labels) assert.equal(section(label).props.open, false);
+  assert.equal(requests.length, 0);
+
+  toggle("运行上下文", true);
+  toggle("工具定义", true);
+  assert.ok(findElement(section("运行上下文"), node => node.props?.role === "status"));
+  await new Promise(resolve => setImmediate(resolve));
+  finishReplay();
+  await new Promise(resolve => setImmediate(resolve));
+  assert.deepEqual(requests.map(request => JSON.parse(request.body).action), ["inspect-request"]);
+  assert.equal(section("合并后的系统提示").props.open, false);
+  toggle("运行上下文", false);
+  assert.equal(section("工具定义").props.open, true, "closing one section keeps another open");
+  toggle("合并后的系统提示", true);
+  toggle("运行上下文", true);
+  toggle("世界书与 Skill", true);
+  for (const [label, text] of labels.map((label, index) => [label,
+    ["MERGED_HISTORY", "RUNTIME_HISTORY", "INJECTION_HISTORY", "tool_history"][index]])) {
+    assert.match(findElement(section(label), node => node.type === "pre").props.children[0], new RegExp(text));
+    assert.equal(findElement(section(label), node => ["button", "textarea", "input"].includes(node.type)), null);
+  }
+  assert.equal(requests.length, 1, "opening the remaining sections reuses the same replay");
+  assert.equal(states[1], null);
+  assert.equal(states[0].native, undefined, "merged historical text does not masquerade as current host sections");
+});
+
+test("request disclosures distinguish a failed replay from an empty history and can retry", async () => {
+  let result = { actual: null, actualError: "回放失败" };
+  const { refs, render } = configHarness({ fetch: async () => ({ ok: true, json: async () => result }) });
+  refs[0].current = new AbortController();
+  const locate = text => findElement(render(), node => node.props?.children?.includes(text));
+  findElement(render(), node => node.type === "details").props.onToggle({ currentTarget: { open: true } });
+  await new Promise(resolve => setImmediate(resolve));
+  assert.ok(locate("回放失败"));
+  assert.equal(locate("尚无可回放的模型请求记录。"), null);
+  result = { actual: null, actualError: null };
+  locate("重试读取").props.onClick();
+  await new Promise(resolve => setImmediate(resolve));
+  assert.ok(locate("尚无可回放的模型请求记录。"));
+  assert.equal(locate("回放失败"), null);
+});
+
+test("local defaults stay visible and save independently of session overrides", async () => {
+  const { refs, states, render, requests } = configHarness();
+  states[2] = "variables";
+  let node = render();
+  const defaults = findElement(node, child => child.props?.["aria-label"] === "本地默认值");
+  assert.equal(defaults.type, "section");
+  assert.ok(findElement(node, child => child.type === "h3" && child.props.children.includes("本会话覆盖")));
+  const fields = defaults.props.children[2][0].props.children;
+  fields[1].props.children[1].props.onChange({ target: { value: "changed shared" } });
+  assert.equal(states[12][0].value, "changed shared");
+  assert.equal(states[1], null, "default editing does not create a session draft");
+  assert.equal(states[0].applied.variables[0].value, "local");
+  node = render();
+  findElement(node, child => child.type === "button" && child.props.children.includes("放弃默认值修改")).props.onClick();
+  assert.equal(states[12], null);
+  refs[0].current = new AbortController();
+  states[1] = { ...states[0].applied, variables: [{ name: "city", value: "changed local" }] };
+  states[12] = [{ name: "city", value: "changed shared" }];
+  findElement(render(), child => child.type === "button" && child.props.children.includes("保存本地默认值")).props.onClick();
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(JSON.parse(requests[0].body).action, "defaults");
+  assert.equal(states[12], null);
+  assert.equal(states[1].variables[0].value, "changed local", "saving defaults preserves the session draft");
+});
+
+test("variable catalogue shows field explanations values states and aliases without editing builtins", () => {
+  const { states, render, renderChild } = configHarness();
+  states[2] = "variables";
+  states[13] = [
+    { name: "char.personality", macro: "{{char.personality}}", label: "角色性格", group: "角色字段",
+      description: "角色性格与行为习惯。", value: "冷静", status: "available", aliases: ["{{personality}}"] },
+    { name: "input", macro: "{{input}}", label: "本轮输入", group: "会话",
+      description: "当前上下文未提供", value: "", status: "unavailable", aliases: [] },
+  ];
+  const component = findElement(render(), node => node.type?.name === "StarryVariableCatalogue");
+  const tree = renderChild(component);
+  assert.ok(findElement(tree, node => node.type === "code" && node.props.children.includes("{{char.personality}}")));
+  assert.ok(findElement(tree, node => node.props?.["data-status"] === "available"));
+  assert.ok(findElement(tree, node => node.props?.["data-status"] === "unavailable"));
+  assert.ok(findElement(tree, node => node.type === "pre" && node.props.children.includes("冷静")));
+  assert.equal(findElement(tree, node => node.type === "textarea"), null);
+  assert.equal(states[1], null, "reading builtin values leaves the session draft untouched");
+});
+
+test("macro insertion replaces the textarea selection and restores the caret", () => {
+  const timers = [], { render } = configHarness({ setTimeout: callback => timers.push(callback) });
+  const node = findElement(render(), child => child.type?.name === "StarryMacroField");
+  let changed, focused = 0, range;
+  const field = node.type({ ...node.props, value: "前AB后", change: value => { changed = value; },
+    variables: [
+      { label: "角色名称", macro: "{{char.name}}", status: "available", aliases: ["{{char}}"] },
+      { label: "用户名称", macro: "{{user}}", status: "available", aliases: [] },
+    ] });
+  const textarea = findElement(field, child => child.type === "textarea");
+  textarea.props.ref.current = { selectionStart: 1, selectionEnd: 3, isConnected: true,
+    focus: () => focused++, setSelectionRange: (start, end) => { range = [start, end]; } };
+  const menu = findElement(field, child => child.type?.name === "StarryMenu");
+  menu.props.items[0].run();
+  assert.equal(changed, "前{{char.name}}后");
+  timers.pop()();
+  assert.equal(focused, 1);
+  assert.deepEqual(range, [14, 14]);
+  textarea.props.ref.current.selectionStart = textarea.props.ref.current.selectionEnd = 0;
+  menu.props.items[1].run();
+  assert.equal(changed, "{{user}}前AB后", "insertion uses the cursor rather than appending");
+});
+
+test("config menus delegate popup, keyboard and focus behavior to native DSH primitives", () => {
+  const { render } = configHarness();
+  const menuNode = findElement(render(), child => child.type?.name === "StarryMenu");
+  const node = menuNode.type(menuNode.props);
+  assert.equal(node.type, "native-menu");
+  assert.equal(node.props.portal, true);
+  assert.equal(node.props.autoFocus, true);
+  assert.equal(node.props.contextual, true);
+  assert.equal(node.props.minWidthFromAnchor, true);
+  node.props.anchor.props.ref.current = { name: "original trigger" };
+  assert.equal(node.props.returnFocus(), node.props.anchor.props.ref.current);
+  assert.equal(findElement(node, child => child.props?.popover), null);
+  let selected = 0, removed = 0;
+  menuNode.props.items[1].run = () => selected++;
+  menuNode.props.items[1].remove = () => removed++;
+  const choice = node.props.children[1][1];
+  assert.equal(choice.props.children[0].type, "native-menu-item");
+  assert.equal(choice.props.children[0].props.selected, true);
+  choice.props.children[0].props.onSelect();
+  assert.equal(selected, 1);
+  choice.props.children[1].props.onClick();
+  assert.equal(removed, 1, "inline deletion does not activate the selection");
+  assert.equal(selected, 1);
+});
+
+test("version rows keep secondary actions in a menu and require preview before applying", async () => {
+  const preview = { status: "prepared", characterVersion: 12, currentVersion: 11, priorAvailable: true,
+    books: [], skills: [], localConfig: [] };
+  const harness = configHarness({ crypto: webcrypto, fetch: async () => ({ ok: true, json: async () => preview }) });
+  const { states, render, renderChild, panel, requests } = harness;
+  panel.props.role = { id: "character" };
+  states[2] = "role";
+  const management = findElement(render(), node => node.type?.name === "StarryRoleManagement");
+  const versions = findElement(management.type({ ...management.props,
+    sessions: { getSnapshot: () => ({ ids: [], byId: {} }) },
+    workspaces: { getSnapshot: () => ({ items: [], archivedSessionIds: [] }) },
+  }), node => node.type?.name === "StarryRoleVersions");
+  const versionState = states.length;
+  renderChild(versions);
+  states[versionState] = [{ id: "snapshot-one", characterVersion: 12 }];
+  states[versionState + 2] = { activeId: "snapshot-one" };
+  let node = renderChild(versions);
+  const row = findElement(node, child => child.props?.className === "starry-config-version-row");
+  const more = findElement(row, child => child.type?.name === "StarryMenu");
+  assert.equal(Array.from(more.props.items, item => item?.label).filter(Boolean).join(), "复制快照 ID,用此版新建");
+  assert.equal(findElement(row, child => child.type === "button" && child.props.children.includes("复制快照 ID")), null);
+  findElement(row, child => child.type === "button" && child.props.children.includes("预览并应用")).props.onClick();
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(requests.length, 1);
+  assert.equal(JSON.parse(requests[0].body).action, "start", "the primary button only prepares a preview");
+  assert.equal(states[versionState + 4].preview.characterVersion, 12);
+  node = renderChild(versions);
+  assert.ok(findElement(node, child => child.type === "button" && child.props.children.includes("应用到下个回合")));
+  assert.equal(requests.length, 1, "showing the preview does not commit it");
+});
+
+test("batch recovery refreshes only stale previews and waits for renewed confirmation", async () => {
+  const snapshotId = "chosen-snapshot";
+  const rows = ["done", "stale", "retry"].map(id => ({ id, label: id }));
+  const started = new Map(), applied = new Map();
+  const { states, render, renderChild, panel, requests } = configHarness({ crypto: webcrypto,
+    fetch: async (_url, options) => {
+      const { action, requestId, sourceId } = JSON.parse(options.body);
+      if (action === "start") {
+        const fresh = [...started.values()].includes(sourceId);
+        started.set(requestId, sourceId);
+        return { ok: true, json: async () => ({ status: "prepared", snapshotId, characterVersion: 12,
+          books: [], skills: [], unavailable: fresh ? [{ id: "optional", name: "寻路", reason: "缺少工具" }] : [] }) };
+      }
+      assert.equal(action, "apply");
+      const id = started.get(requestId), attempt = (applied.get(id) ?? 0) + 1;
+      applied.set(id, attempt);
+      if (id === "stale" && attempt === 1) return { ok: true, json: async () => ({
+        status: "error", code: "preview_required", message: "可用的 Skill 已变化",
+      }) };
+      if (id === "retry" && attempt === 1) return { ok: false, json: async () => ({ message: "暂时不可用" }) };
+      return { ok: true, json: async () => ({ status: "committed", sessionId: id }) };
+    },
+  });
+  panel.props.role = { id: "character" };
+  states[2] = "role";
+  const management = findElement(render(), node => node.type?.name === "StarryRoleManagement");
+  const versions = findElement(management.type({ ...management.props,
+    sessions: { getSnapshot: () => ({ ids: [], byId: {} }) },
+    workspaces: { getSnapshot: () => ({ items: [], archivedSessionIds: [] }) },
+  }), node => node.type?.name === "StarryRoleVersions");
+  versions.props.recoveryCandidates = rows;
+  const button = label => findElement(renderChild(versions), node => node.type === "button" && node.props.children.includes(label));
+  const click = async label => {
+    const item = button(label);
+    assert.ok(item, label);
+    item.props.onClick();
+    await new Promise(resolve => setImmediate(resolve));
+  };
+  await click("全选");
+  await click("预览用最新版批量恢复");
+  await click("确认恢复 3 个会话");
+  assert.equal(button("重试未完成的会话"), null);
+  await click("重新预览失效的会话");
+  const calls = requests.map(request => JSON.parse(request.body));
+  assert.equal(calls.length, 7, "refresh sends just one preparation, without applying");
+  assert.equal(calls[6].action, "start");
+  assert.equal(calls[6].sourceId, "stale");
+  assert.equal(calls[6].snapshotId, snapshotId);
+  assert.equal(applied.get("stale"), 1);
+  assert.ok(findElement(renderChild(versions), node => node.type === "p" && node.props.children.includes("可选 Skill「寻路」将停用：缺少工具")));
+  await click("确认恢复 2 个会话");
+  const commits = requests.slice(7).map(request => JSON.parse(request.body));
+  assert.deepEqual(commits.map(call => [call.action, call.requestId]),
+    [["apply", calls[6].requestId], ["apply", calls[2].requestId]]);
+  assert.deepEqual([...applied], [["done", 1], ["stale", 2], ["retry", 2]]);
+});
+
+test("role status preserves full reasons in embedded version management", () => {
+  let selection;
+  const api = loadClient(null, new Map(), null, {
+    react: {
+      createElement: (type, props, ...children) => ({ type, props: { ...props, children } }),
+      useCallback: fn => fn,
+      useEffect: () => {},
+      useState: initial => [selection ?? initial, () => {}],
+    },
+  });
+  const { registrations, pendingSettings, ctx } = registerClient(api);
+  pendingSettings.find(entry => entry.services.join() === "slots,sessions,uiWorkspace,layout,workspaces").apply({
+    ...ctx,
+    sessions: { list: { getSnapshot: () => ({ ids: ["one"], byId: { one: { projectionValues: {
+      "starry.role": "Ada", "starry.role-appearance": {
+        id: "character", library: "account:0123456789abcdef0123456789abcdef", pendingRecovery: true,
+      },
+    } } } }) } },
+    workspaces: { list: { getSnapshot: () => ({ items: [], archivedSessionIds: [] }) } },
+    uiWorkspace: { selection: { getSnapshot: () => ({ sessionId: "one" }) } },
+  });
+  const entry = registrations.get("conversation.view:starry-conversation-config");
+  const seat = entry.renderer(entry.options.inject("one"));
+  const panel = seat.type(seat.props);
+  const management = findElement(panel, node => node.type?.name === "StarryRoleManagement");
+  const versions = management.type(management.props).props.children.at(-1);
+  const status = versions.type(versions.props).props.children[0];
+  assert.equal(status.props.detailed, true);
+  const reason = "历史角色快照未认证；本会话保留历史，当前不应用角色";
+  selection = { status: { state: "unavailable", message: reason } };
+  const compact = status.type({ ...status.props, detailed: false });
+  assert.equal(compact.props.children, "角色待恢复");
+  assert.equal(compact.props.role, "status");
+  const full = status.type({ ...status.props, detailed: true });
+  assert.equal(full.props.children, reason);
+  assert.equal(full.props.className, "starry-role-use-status is-detailed");
+  selection = { snapshot: { characterVersion: 3 }, status: { state: "offline", message: "离线使用至明天" } };
+  assert.equal(status.type({ ...status.props, detailed: false }).props.children, "角色保存版 3 · 角色离线可用");
+  assert.equal(status.type({ ...status.props, detailed: true }).props.children, "角色保存版 3 · 离线使用至明天");
+  selection = { snapshot: { characterVersion: 4 }, status: { state: "online", message: "授权有效" } };
+  assert.equal(status.type({ ...status.props, detailed: false }).props.children, "角色保存版 4 · 角色可用");
+});
+
 test("native role tab retains its guest across tabs and follows the native content bounds", () => {
   const target = { id: "real-character", library: "account:0123456789abcdef0123456789abcdef" };
   const role = { projectionValues: {
@@ -487,6 +1206,7 @@ test("native role tab retains its guest across tabs and follows the native conte
       disconnect() {}
     },
     react: {
+    createElement: (type, props, ...children) => ({ type, props: { ...props, children } }),
     useState: value => {
       if (!slotRender) return [typeof value === "function" ? value() : value, () => {}];
       const index = stateIndex++;
@@ -499,9 +1219,10 @@ test("native role tab retains its guest across tabs and follows the native conte
   } });
   const { registrations, pendingSettings, ctx } = registerClient(api);
   let selected = "role";
-  pendingSettings.find(entry => entry.services.join() === "slots,sessions,uiWorkspace,layout").apply({
+  pendingSettings.find(entry => entry.services.join() === "slots,sessions,uiWorkspace,layout,workspaces").apply({
     ...ctx,
     sessions: { list: { getSnapshot: () => list } },
+    workspaces: { list: { getSnapshot: () => ({ items: [], archivedSessionIds: [] }) } },
     uiWorkspace: { selection: { getSnapshot: () => ({ sessionId: selected }) } },
   });
   const entry = registrations.get("conversation.view:starry-character");
@@ -539,7 +1260,7 @@ test("native role tab retains its guest across tabs and follows the native conte
     { position: "absolute", gridArea: "auto", left: 240, top: 76, width: 800, height: 600 });
   assert.deepEqual(Array.from(panel.props.toolbarAction, action =>
     typeof action.type === "function" ? action.type.name : action.props.children),
-  ["StarryRoleUseStatus", "显示会话背景"], "native overlay does not add a standalone back button");
+  ["StarryRoleUseStatus", "版本管理", "显示会话背景"], "native overlay does not add a standalone back button");
   viewCleanups.pop()();
   assert.equal(selected, "role");
   const closed = renderLayer();
@@ -578,6 +1299,20 @@ test("native role tab retains its guest across tabs and follows the native conte
   assert.match(ordinary.props.children.at(-1).props.children, /当前会话未关联角色/);
   ctx.selected = "starry-me";
   assert.equal(renderLayer().child.props.hidden, true);
+  const composer = registrations.get("conversation.composer:undefined");
+  assert.equal(composer.options.select({ sessionId: "ordinary" }), null);
+  selected = "role";
+  role.projectionValues["starry.role-appearance"] = { ...target, pendingRecovery: true };
+  assert.equal(composer.options.select({ sessionId: "role" }).sessionId, "role");
+  assert.equal(composer.options.select({ sessionId: "role", pendingInteraction: {} }), null);
+  composer.options.inject("role").onRestore();
+  assert.equal(ctx.selected, null, "recovery returns to the native conversation shell");
+  assert.notEqual(render(renderLayer()).type.name, "StarryRoleManagement", "the role page has no standalone version branch");
+  const navigation = registrations.get("conversation.session.header.utilities:starry-config-navigation");
+  navigation.renderer(navigation.options.inject("role", { setView: view => assert.equal(view, "starry-conversation-config") }));
+  assert.deepEqual(ctx.selectedViews, [{ sessionId: "role", view: "starry-conversation-config" }]);
+  const configPanel = config.renderer(config.options.inject("role"));
+  assert.equal(configPanel.type.name, "StarryConfigPanel");
 });
 
 test("durable role projections partition sidebar data without changing workspace ownership", () => {
@@ -648,11 +1383,12 @@ test("durable role projections partition sidebar data without changing workspace
   assert.equal(roleButtons[0].props["aria-current"], "page");
   roleButtons[0].props.children[0].props.onClick();
   assert.deepEqual(opened, ["role"]);
-  assert.equal(factories.length, 3);
+  assert.equal(factories.length, 4);
+  assert.equal(factories[0].props.target.kind, "starry-role");
   for (const [index, id] of ["role", "blank", "archived"].entries()) {
-    assert.equal(factories[index].name, "contextMenu.button");
-    assert.equal(factories[index].props.target.kind, "session");
-    assert.equal(factories[index].props.target.value.sessionId, id);
+    assert.equal(factories[index + 1].name, "contextMenu.button");
+    assert.equal(factories[index + 1].props.target.kind, "session");
+    assert.equal(factories[index + 1].props.target.value.sessionId, id);
     let stopped = false;
     roleButtons[index].props.children[1].props.onClick({ stopPropagation: () => { stopped = true; } });
     assert.equal(stopped, true);
@@ -985,7 +1721,7 @@ test("role groups use backend, account and card across workspaces, retaining col
     uiWorkspace: { openSession: () => {} },
   });
   const sidebar = renderSidebar(registrations, {
-    wide: true, renderFactorySlot: () => null,
+    wide: true, renderFactorySlot: (name, props) => ({ type: name, props }),
     useSessionStatus: read => read(new Map()), useWorkspaceAccess: () => true,
     usePanelInfo: read => read({ activePanelId: null }),
   });
@@ -1033,20 +1769,24 @@ test("role groups use backend, account and card across workspaces, retaining col
   assert.ok(groups.every(group => group.props.group.sessions.every(session => session.id !== "other")));
 });
 
-test("role folder expands in batches and creates another conversation from its durable selection", async () => {
+test("role folder expands in batches and opens creation and version management outside the sidebar", () => {
   const ids = Array.from({ length: 12 }, (_, i) => `r${i}`);
   const snapshot = { ids: [...ids, "blank"], byId: Object.fromEntries([...ids, "blank"].map((id, i) =>
     [id, { id, blank: id === "blank", displayTitle: `Conversation ${i}`, updatedAt: 100 - i,
       retainedBy: {}, projectionValues: { "starry.role": "Ada", "starry.role-appearance": {
         library: "account:0123456789abcdef0123456789abcdef", id: "ada", backendId: "https://api.starry.example", accountId: "1001",
       } } }])) };
-  let workspace = { items: [{ workspaceId: "wa", path: "/roles/Ada", title: "Documents",
+  snapshot.byId.r0 = { ...snapshot.byId.r0, cwd: "/Users/test/Documents", displayTitle: "Documents",
+    projectionValues: { ...snapshot.byId.r0.projectionValues, "starry.role-appearance": {
+      ...snapshot.byId.r0.projectionValues["starry.role-appearance"], pendingRecovery: true,
+    } } };
+  snapshot.byId.r1 = { ...snapshot.byId.r1, cwd: "/Users/test/Documents", displayTitle: "Documents", title: "已保存的标题" };
+  const workspace = { items: [{ workspaceId: "wa", path: "/Users/test/Documents", title: "Documents",
     sessionIds: snapshot.ids }], pinnedSessionIds: [], archivedSessionIds: [] };
   const states = [];
-  let inGroup = false, cursor = 0, allowed = true, activePanelId = null, selectionAvailable = true, failSubmit = false;
+  let inGroup = false, cursor = 0, allowed = true, activePanelId = null;
   const statuses = new Map();
   const calls = [];
-  const submitIds = [];
   const api = loadClient(null, new Map(), null, { crypto: webcrypto,
     react: {
       useRef: () => ({ current: null }),
@@ -1059,24 +1799,9 @@ test("role folder expands in batches and creates another conversation from its d
       useEffect: () => {},
       useSyncExternalStore: (_subscribe, read) => read(),
     },
-    fetch: async (url, options) => {
-      assert.equal(url, "api/starry.role-operations");
-      assert.equal(options.credentials, "same-origin");
-      assert.equal(options.cache, "no-store");
-      const input = JSON.parse(options.body);
-      assert.equal(input.sourceId, "r0");
-      assert.equal(input.kind, "new");
-      assert.equal(input.action, "start");
-      assert.equal(input.role, undefined, "the native owner reads the durable selection");
-      calls.push("start");
-      submitIds.push(input.requestId);
-      return !selectionAvailable ? new Response("route missing", { status: 404 })
-        : failSubmit ? Response.json({ status: "error", message: "连接 Starry 服务失败" })
-        : !workspace.items.length ? Response.json({ status: "error", message: "原会话的工作区不可用" })
-        : Response.json({ status: "committed", sessionId: "next" });
-    },
+    fetch: async () => assert.fail("opening management must not prepare a role from the sidebar"),
   });
-  const { registrations, pendingSettings } = registerClient(api);
+  const { registrations, pendingSettings, ctx } = registerClient(api);
   const services = {
     workspaces: { list: { getSnapshot: () => workspace, subscribe: () => () => {} } },
     sessions: {
@@ -1087,7 +1812,7 @@ test("role folder expands in batches and creates another conversation from its d
   pendingSettings.find(entry => entry.services.join() === "uiWorkspace").apply(services);
   pendingSettings.find(entry => entry.services.includes("workspaces") && entry.services.length === 3).apply(services);
   const sidebar = renderSidebar(registrations, {
-    wide: true, renderFactorySlot: () => null,
+    wide: true, renderFactorySlot: (name, props) => ({ type: name, props }),
     useSessionStatus: read => read(statuses), useWorkspaceAccess: () => allowed,
     usePanelInfo: read => read({ activePanelId }),
   });
@@ -1098,10 +1823,16 @@ test("role folder expands in batches and creates another conversation from its d
     inGroup = true; cursor = 0;
     return groups[0].type(groups[0].props);
   };
-  const rows = node => node.props.children[2].props.children;
-  const overflow = node => node.props.children[4];
+  const rows = node => findElement(node, child => child.props?.className === "starry-role-group-sessions").props.children;
+  const overflow = node => node.props.children.find(child => child?.props?.className === "starry-role-overflow"
+    && !String(child.props.children).includes("草稿"));
   let node = render();
   assert.equal(rows(node).length, 6, "five content rows plus the blank row");
+  const untitled = rows(node).find(row => row.props.title === "新对话");
+  assert.equal(untitled.props.children[0].props.children[0], "新对话");
+  assert.match(untitled.props.children[0].props.children[1].props.children, /待恢复/);
+  assert.equal(untitled.props.children[0].props.title, "新对话 · Documents");
+  assert.ok(rows(node).some(row => row.props.title === "已保存的标题"));
   overflow(node).props.onClick();
   assert.equal(rows(render()).length, 11);
   overflow(render()).props.onClick();
@@ -1120,53 +1851,19 @@ test("role folder expands in batches and creates another conversation from its d
   let stopped = false;
   newButton.props.onClick({ preventDefault() {}, stopPropagation: () => { stopped = true; } });
   assert.equal(stopped, true);
-  assert.equal(render().props.open, true, "preparation status is visible after creating from a folded group");
-  assert.equal(render().props.children[0].props.children[3].props.children[0].props.disabled, true);
-  for (let tick = 0; tick < 5; tick++) await new Promise(setImmediate);
-  assert.deepEqual(calls, ["start", "open:next"]);
-  assert.equal(render().props.children[5], null);
-  calls.length = 0;
-  failSubmit = true;
-  render().props.children[0].props.children[3].props.children[0].props.onClick({
-    preventDefault() {}, stopPropagation() {},
-  });
-  for (let tick = 0; tick < 5; tick++) await new Promise(setImmediate);
-  assert.deepEqual(calls, ["start"]);
-  assert.match(render().props.children[5].props.children, /连接 Starry/);
-  const failedRequest = submitIds.at(-1);
-  failSubmit = false;
-  calls.length = 0;
-  render().props.children[0].props.children[3].props.children[0].props.onClick({
-    preventDefault() {}, stopPropagation() {},
-  });
-  for (let tick = 0; tick < 5; tick++) await new Promise(setImmediate);
-  assert.deepEqual(calls, ["start", "open:next"],
-    "retrying from the group continues its original receiving session");
-  assert.equal(submitIds.at(-1), failedRequest);
+  assert.deepEqual(calls, ["open:r0"], "creation opens the source session, without creating a new one");
+  assert.equal(ctx.selected, "starry-character");
+  const more = render().props.children[0].props.children[3].props.children[1];
+  assert.equal(more.type, "contextMenu.button");
+  assert.equal(more.props.target.kind, "starry-role");
+  assert.equal(more.props.target.value.sessionId, "r0");
+  assert.equal(render().props.open, false, "menu availability keeps the folder collapsed");
   snapshot.byId.r0.retainedBy = { mainView: 1 };
   assert.equal(rows(render())[0].props["aria-current"], "page");
   activePanelId = "starry-me";
   assert.equal(rows(render())[0].props["aria-current"], undefined,
     "switching panels clears the conversation highlight like the native workspace");
   activePanelId = null;
-  calls.length = 0;
-  selectionAvailable = false;
-  render().props.children[0].props.children[3].props.children[0].props.onClick({
-    preventDefault() {}, stopPropagation() {},
-  });
-  for (let tick = 0; tick < 5; tick++) await new Promise(setImmediate);
-  assert.deepEqual(calls, ["start"], "unavailable host route never opens another session");
-  assert.match(render().props.children[5].props.children, /角色服务不可用/);
-  calls.length = 0;
-  selectionAvailable = true;
-  const owningWorkspace = workspace;
-  const createFromRemovedWorkspace = render().props.children[0].props.children[3].props.children[0].props.onClick;
-  workspace = { ...workspace, items: [] };
-  createFromRemovedWorkspace({ preventDefault() {}, stopPropagation() {} });
-  for (let tick = 0; tick < 5; tick++) await new Promise(setImmediate);
-  assert.deepEqual(calls, ["start"], "missing source ownership cannot silently register another workspace");
-  assert.match(render().props.children[5].props.children, /原会话的工作区不可用/);
-  workspace = owningWorkspace;
   allowed = false;
   assert.equal(render().props.children[0].props.children[3].props.children[0], false,
     "workspace creation access controls the new conversation action");

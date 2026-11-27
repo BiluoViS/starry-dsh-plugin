@@ -43,6 +43,27 @@ window.__ModuleLoader__.load({
     var PROFILE_CACHE_KEY = "@starry/dsh-plugin/profile";
     var ROLE_PANEL = "starry-character";
     var CONFIG_PANEL = "starry-conversation-config";
+    var rolePageEntry = null;
+    var rolePageListeners = new Set();
+    var configPageEntry = null;
+    var configPageListeners = new Set();
+    var pendingConfigNavigation = null;
+    function selectConfigPage(layout, sessions, sessionId, pane) {
+      var blank = sessions.getSnapshot().byId[sessionId]?.blank;
+      configPageEntry = { sessionId: sessionId, pane: pane };
+      pendingConfigNavigation = blank ? null : configPageEntry;
+      configPageListeners.forEach(function (listener) { listener(); });
+      layout.selectPanel(blank ? CONFIG_PANEL : null);
+    }
+    function selectRolePage(layout, sessions, sessionId, mode) {
+      if (mode === "versions") {
+        selectConfigPage(layout, sessions, sessionId, "role");
+        return;
+      }
+      rolePageEntry = { sessionId: sessionId, mode: mode };
+      rolePageListeners.forEach(function (listener) { listener(); });
+      layout.selectPanel(ROLE_PANEL);
+    }
     var SKILL_PANEL = "starry-skills";
     var SKILLS_CHANGED = "starry-skills-changed";
     var skillTarget = null;
@@ -145,7 +166,11 @@ window.__ModuleLoader__.load({
         headers: { "content-type": "application/json" }, body: JSON.stringify(input),
       });
       var result = await response.json().catch(function () { return null; });
-      if (!response.ok || !result) throw new Error(result && result.message || "DSH 角色服务不可用，请重试");
+      if (!response.ok || !result) {
+        var error = new Error(result?.message || "DSH 角色服务不可用，请重试");
+        error.code = result?.code;
+        throw error;
+      }
       return result;
     }
 
@@ -161,12 +186,14 @@ window.__ModuleLoader__.load({
       if (result.status === "error" || result.status === "cancelled") {
         var error = new Error(result.message || "角色准备失败");
         error.retryable = result.status !== "cancelled";
+        error.code = result.code;
         throw error;
       }
       return result;
     }
 
     function roleChanged(sessionId) {
+      window.dispatchEvent(new CustomEvent("starry:role-changed", { detail: String(sessionId) }));
       window.dispatchEvent(new CustomEvent(SKILLS_CHANGED, { detail: String(sessionId) }));
       signalBackgroundChange(sessionId);
     }
@@ -991,7 +1018,7 @@ window.__ModuleLoader__.load({
       ".starry-role-group>summary:hover{background:var(--dsw-alias-interactive-bg-hover)}",
       ".starry-role-slot{flex:none;width:16px;height:20px;display:inline-flex;align-items:center;justify-content:center;color:var(--dsw-alias-label-tertiary)}",
       ".starry-role-person{color:var(--dsw-alias-state-business-primary)}",
-      ".starry-role-cover{width:16px;height:16px;object-fit:cover;border-radius:4px}",
+      ".starry-role-cover{width:16px;height:16px;object-fit:cover;corner-shape:round;border-radius:50%;clip-path:circle(50%)}",
       ".starry-role-expand{display:none}",
       ".starry-role-expand svg{transition:transform 150ms var(--ds-ease-in-out)}",
       ".starry-role-group[open]>summary .starry-role-expand svg{transform:rotate(90deg)}",
@@ -1015,7 +1042,6 @@ window.__ModuleLoader__.load({
       "@media(hover:none){.starry-role-actions{display:inline-flex}.starry-role-resting{display:none}}",
       ".starry-role-overflow{display:block;width:100%;height:28px;padding:0 8px 0 calc(var(--dsh-sidebar-row-padding) + 16px + var(--dsh-sidebar-label-gap));border:0;background:transparent;color:var(--dsw-alias-label-tertiary);font:inherit;font-size:12px;text-align:left;cursor:pointer}",
       ".starry-role-overflow:hover{color:var(--dsw-alias-label-primary)}",
-      ".starry-role-progress{margin:4px var(--dsh-sidebar-row-padding);font-size:12px;color:var(--dsw-alias-label-secondary)}",
       ".starry-skills{box-sizing:border-box;width:100%;height:100%;overflow:auto;padding:20px 24px;color:var(--dsw-alias-label-primary);font:inherit}",
       ".starry-skills-toolbar{display:flex;align-items:center;gap:12px;flex-wrap:wrap}",
       ".starry-skills-toolbar>span,.starry-skills-toolbar>select{flex:1;min-width:120px}",
@@ -1050,6 +1076,10 @@ window.__ModuleLoader__.load({
       "html[data-windows-titlebar] .PIRFFq_frame:has(>.starry-role-backdrop):before{background:transparent}",
       ".starry-role-page-seat{grid-area:1/2;position:relative;z-index:1;min-width:0;min-height:0;overflow:hidden}",
       ".starry-role-page-seat[hidden]{display:none}",
+      ".starry-role-manager{height:100%;overflow:auto;box-sizing:border-box;padding:20px 28px;background:var(--dsw-alias-bg-base);color:var(--dsw-alias-label-primary);font-size:13px}",
+      ".starry-role-manager>header,.starry-recovery-composer{display:flex;align-items:center;gap:8px;flex-wrap:wrap}.starry-role-manager>header h2{margin:0 auto 0 0}.starry-role-manager fieldset{margin:12px 0;border:1px solid var(--dsw-alias-border-l2);border-radius:8px}.starry-role-manager fieldset label{display:block;padding:3px}.starry-role-manager button,.starry-role-manager select{margin:3px;color:inherit}",
+      ".starry-recovery-composer{justify-content:space-between;margin:8px auto 16px;max-width:var(--dsh-composer-card-max-width);padding:12px 16px;border:1px solid var(--dsw-alias-border-l2);border-radius:12px;background:var(--dsw-alias-bg-base);font-size:13px}",
+      ".starry-role-recovery-label{color:var(--dsw-alias-label-secondary);font-size:11px}",
       ".starry-role-view-anchor{flex:1;min-height:0;min-width:0}",
       "[data-conversation-scroll]:has(.starry-role-view-anchor){overflow:hidden}",
       "[data-slot='conversation.session']:has(.starry-role-view-anchor){display:flex;flex:1;min-height:0}",
@@ -1057,6 +1087,8 @@ window.__ModuleLoader__.load({
       "[data-conversation-scroll]:has(.starry-role-view-anchor) [data-composer-seat]{display:none}",
       ".starry-web-toolbar{display:flex;align-items:center;flex-wrap:wrap;gap:12px;padding:10px 16px;border-bottom:1px solid var(--dsw-alias-border-l2)}",
       ".starry-web-toolbar strong{flex:1;font-size:14px}",
+      ".starry-role-use-status{display:block;min-width:0;max-width:100%;font-size:12px;font-weight:400;line-height:1.5;color:var(--dsw-alias-label-secondary);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}",
+      ".starry-role-use-status.is-detailed{white-space:normal;overflow-wrap:anywhere;margin:8px 0}",
       ".starry-web-toolbar button,.starry-web-toolbar a,.starry-web-address button{font:inherit;font-size:12px;color:var(--dsw-alias-label-secondary);background:transparent;border:0;border-radius:6px;padding:6px;cursor:pointer;text-decoration:none}",
       ".starry-web-toolbar button:hover,.starry-web-toolbar a:hover{background:var(--dsw-alias-bg-layer-3)}",
       ".starry-web-toolbar button[aria-pressed=true]{color:var(--dsw-alias-label-primary);background:var(--dsw-alias-bg-layer-3)}",
@@ -1085,12 +1117,22 @@ window.__ModuleLoader__.load({
       ".starry-config{box-sizing:border-box;color:var(--dsw-alias-label-primary);max-width:1140px;margin:0 auto;align-self:flex-start;padding:20px;display:grid;gap:12px;font-size:13px;width:100%}",
       "[data-conversation-scroll]:has(.starry-config) [data-composer-seat]{display:none}",
       ".kiGsTW_root:has(.starry-config) .kiGsTW_widthHandle{display:none}",
+      "html .PIRFFq_frame:has(>.starry-role-backdrop) .kiGsTW_root:has(.starry-config){background:var(--dsw-alias-bg-base)}",
       ".starry-config h2,.starry-config h3,.starry-config p{margin:0}.starry-config h2{font-size:20px}.starry-config h3{font-size:14px}.starry-config small,.starry-config p{color:var(--dsw-alias-label-secondary)}",
       ".starry-config-bar,.starry-config-row{display:flex;align-items:center;gap:8px;min-width:0;flex-wrap:wrap}.starry-config-bar{justify-content:space-between}.starry-config-summary,.starry-config-work{border:1px solid var(--dsw-alias-border-l2);border-radius:10px;background:var(--dsw-alias-bg-layer-3);overflow:hidden}",
       ".starry-config-summary{display:grid;grid-template-columns:repeat(4,minmax(0,1fr))}.starry-config-summary>div{padding:9px 12px;min-width:0}.starry-config-summary>div+div{border-inline-start:1px solid var(--dsw-alias-border-l2)}.starry-config-summary strong,.starry-config-summary small{display:block;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}",
       ".starry-config-work{display:grid;grid-template-columns:132px minmax(0,1fr)}.starry-config-nav{padding:8px;display:grid;align-content:start;gap:4px;border-inline-end:1px solid var(--dsw-alias-border-l2)}.starry-config-nav small{padding:8px 4px 0}.starry-config-nav [aria-current=true]{color:var(--dsw-alias-brand-primary);font-weight:600}",
       ".starry-config-main{display:grid;align-content:start;gap:10px;min-width:0;padding:13px}.starry-config-split{display:grid;grid-template-columns:minmax(0,1fr) minmax(0,1.15fr);gap:12px}.starry-config-list,.starry-config-editor,.starry-config-preview{min-width:0;display:grid;align-content:start;gap:8px}.starry-config-list>div{padding:6px 0;border-bottom:1px solid var(--dsw-alias-border-l2)}.starry-config-list [aria-pressed=true]{color:var(--dsw-alias-brand-primary)}.starry-config-list .starry-config-row>button:first-child{max-width:100%;overflow:hidden;text-overflow:ellipsis}",
+      ".starry-config-versions>section{display:flex;align-items:flex-start;flex-wrap:wrap;gap:8px}.starry-config-versions>section>div,.starry-config-versions>section>fieldset,.starry-config-versions>section>p,.starry-config-versions>section>[role=status]{flex-basis:100%;min-width:0}.starry-config-versions button{font:inherit;color:var(--dsw-alias-label-secondary);background:transparent;border:1px solid var(--dsw-alias-border-l2);border-radius:8px;padding:5px 14px;cursor:pointer}.starry-config-versions button:disabled{opacity:.4;cursor:default}.starry-config-versions fieldset{border:1px solid var(--dsw-alias-border-l2);border-radius:8px}.starry-config-versions fieldset label{display:flex;align-items:center;gap:6px;padding:3px}.starry-config-versions>section>div{display:flex;flex-wrap:wrap;align-items:center;gap:8px}.starry-config-versions>section>div>span,.starry-config-versions>section>div>p,.starry-config-versions>section>div>details{flex-basis:100%;overflow-wrap:anywhere}",
       ".starry-config label{display:grid;gap:4px;min-width:0}.starry-config label.starry-config-toggle{display:inline-flex;align-items:center;gap:4px;font-size:12px}.starry-config textarea,.starry-config input:not([type=checkbox]),.starry-config select{box-sizing:border-box;width:100%;padding:6px 8px;min-width:0;color:inherit;background:var(--dsw-alias-bg-layer-3);border:1px solid var(--dsw-alias-border-l2);border-radius:6px;font:inherit}.starry-config textarea{resize:vertical}.starry-config pre{white-space:pre-wrap;overflow-wrap:anywhere;margin:0;padding:8px;background:var(--dsw-alias-bg-layer-2);border-radius:6px}.starry-config details>summary{cursor:pointer}.starry-config-footer{border-top:1px solid var(--dsw-alias-border-l2);padding-top:10px}",
+      ".starry-config-list>.starry-config-row{flex-wrap:nowrap;gap:6px}.starry-config-list>.starry-config-row>button:first-child{flex:1;min-width:0;text-align:start;white-space:nowrap}.starry-config-row-actions{display:flex;align-items:center;gap:4px;flex-shrink:0}.starry-config-reorder{display:grid;grid-template-rows:repeat(2,16px)}.starry-config-row-actions button{display:flex;align-items:center;justify-content:center;width:28px;height:32px;padding:0;border:0;border-radius:5px;background:transparent;color:var(--dsw-alias-label-secondary);cursor:pointer}.starry-config-reorder button{height:16px}.starry-config-row-actions button:hover:not(:disabled){background:var(--dsw-alias-bg-layer-2);color:var(--dsw-alias-label-primary)}.starry-config-row-actions button:disabled{opacity:.3;cursor:default}.starry-config-row-actions button:focus-visible{outline:2px solid var(--dsw-alias-brand-primary);outline-offset:1px}",
+      ".starry-config-list>.starry-config-source{display:grid;grid-template-columns:minmax(0,1fr) auto;align-items:center;gap:8px;padding:8px 0 5px;color:var(--dsw-alias-label-secondary);font-size:12px}.starry-config-source-label{display:grid;gap:5px}.starry-config-native-badge{white-space:nowrap;flex:none}.starry-config-editor pre.starry-config-native-text{max-height:320px;overflow:auto}.starry-config-editor .starry-config-native-title{overflow-wrap:anywhere}",
+      ".starry-config-request{display:grid;gap:8px;min-width:0}.starry-config-history{min-width:0;border:1px solid var(--dsw-alias-border-l2);border-radius:8px}.starry-config-history>details+details{border-top:1px solid var(--dsw-alias-border-l2)}.starry-config-history>summary,.starry-config-history>details>summary{padding:9px 10px}.starry-config-history summary>small{margin-inline-start:8px}.starry-config-history-body{display:grid;gap:6px;padding:0 10px 10px;max-height:300px;overflow:auto}",
+      ".starry-menu-choice{display:flex;align-items:center;gap:2px}.starry-menu-note{margin:4px 10px;font-size:12px;color:var(--dsw-alias-label-secondary)}",
+      ".starry-variable-group{border:1px solid var(--dsw-alias-border-l2);border-radius:8px;overflow:hidden}.starry-variable-group h4{margin:0;padding:8px 10px;font-size:12px;background:var(--dsw-alias-bg-layer-2)}.starry-variable+.starry-variable{border-top:1px solid var(--dsw-alias-border-l2)}.starry-variable>summary{display:grid;grid-template-columns:minmax(0,1.2fr) auto minmax(0,1fr);align-items:center;gap:10px;padding:8px 10px}.starry-variable>summary>span:first-child{display:grid;gap:3px;min-width:0}.starry-variable strong{font-size:12px}.starry-variable code{font-size:11px;overflow-wrap:anywhere;color:var(--dsw-alias-label-secondary)}.starry-variable-value{overflow:hidden;text-overflow:ellipsis;white-space:nowrap;font-size:12px;color:var(--dsw-alias-label-secondary)}.starry-variable>p,.starry-variable>small,.starry-variable>button{margin:6px 10px}.starry-variable>pre{margin:8px 10px;max-height:240px;overflow:auto}.starry-variable [data-status=unavailable]{color:var(--dsw-alias-state-error-primary)}",
+      ".starry-variable[data-status=empty]>summary{color:var(--dsw-alias-label-secondary);opacity:.55}.starry-menu-choice[data-empty=true]{opacity:.55}",
+      ".starry-config-picker{display:flex;align-items:center;justify-content:space-between;gap:8px;flex:1;min-width:0;text-align:start}.starry-config-picker>span{overflow:hidden;text-overflow:ellipsis;white-space:nowrap}.starry-config-icon{display:inline-flex;align-items:center;justify-content:center;flex:none;width:32px;height:32px;padding:0}.starry-config-toolbar{display:flex;align-items:center;gap:6px}.starry-config-toolbar>.starry-config-picker{max-width:none}.starry-config-variable-section{display:grid;gap:8px;border-top:1px solid var(--dsw-alias-border-l2);padding-top:12px}.starry-config-default-row{display:grid;grid-template-columns:minmax(0,1fr) minmax(0,1.4fr) auto;align-items:end;gap:8px}.starry-config-default-row>small{grid-column:1/-1}.starry-config-macro-field{display:grid;gap:4px;min-width:0}.starry-config-macro-field>div{display:flex;align-items:center;justify-content:space-between;gap:8px}.starry-config-macro-field .starry-discard{font-size:12px;padding:3px 8px}.starry-config-version-row{display:flex;align-items:center;flex-wrap:nowrap;gap:8px;width:100%}.starry-config-version-row>span{flex:1;min-width:0;overflow-wrap:anywhere}",
+      ".starry-config-versions>section>.starry-config-version-row{flex-wrap:nowrap}.starry-config-versions>section>.starry-config-version-row>span{flex-basis:auto}.starry-config-version-row>button{flex:none;white-space:nowrap}",
       "@media(max-width:760px){.starry-config{padding:12px}.starry-config-work,.starry-config-split{grid-template-columns:1fr}.starry-config-nav{display:flex;flex-wrap:wrap;border-inline-end:0;border-bottom:1px solid var(--dsw-alias-border-l2)}.starry-config-nav small{display:none}.starry-config-summary{grid-template-columns:repeat(2,minmax(0,1fr))}.starry-config-summary>div:nth-child(n+3){border-top:1px solid var(--dsw-alias-border-l2)}}"
     ].join("");
 
@@ -1348,6 +1390,12 @@ window.__ModuleLoader__.load({
       return isRoleSession(session) ? session.projectionValues["starry.role-appearance"] : null;
     }
 
+    function roleSessionTitle(session) {
+      var directory = session.cwd?.split(/[\\/]/).filter(Boolean).at(-1);
+      return session.title || session.projectionValues?.title
+        || (session.displayTitle !== directory ? session.displayTitle : null) || "新对话";
+    }
+
     function backgroundEnabled(sessionId) {
       try { return window.localStorage.getItem(BACKGROUND_PREF + sessionId) !== "off"; }
       catch (_) { return true; }
@@ -1563,7 +1611,32 @@ window.__ModuleLoader__.load({
 
     var configDrafts = new Map();
     var configLabels = { preset: "提示词预设", persona: "用户人设", rules: "正则规则", replies: "快捷回复", variables: "变量" };
-    var configMacros = ["{{char}}", "{{user}}", "{{persona_description}}", "{{getvar::变量名}}"];
+    var variableStatusLabels = { available: "可用", empty: "空值", unavailable: "不可用", dynamic: "动态生成" };
+
+    function StarryVariableCatalogue(props) {
+      var h = react.createElement;
+      var [query, search] = react.useState("");
+      var entries = props.entries.filter(entry => [entry.label, entry.macro, entry.description, ...(entry.aliases || [])]
+        .join(" ").toLowerCase().includes(query.trim().toLowerCase()));
+      var groups = Array.from(new Set(entries.map(entry => entry.group)));
+      return h("section", { className: "starry-config-variable-section", "aria-label": "内置变量目录" },
+        h("h3", null, "内置变量与当前值"),
+        h("p", null, "角色字段读取当前选定版本。当前值按编辑中的配置预览；修改需应用后才用于发送。时间在每轮开始时确定，动态工具在展开时生成。"),
+        configField("搜索变量", query, search),
+        props.error && h("small", { role: "status" }, props.error),
+        groups.map(group => h("div", { key: group, className: "starry-variable-group" },
+          h("h4", null, group),
+          entries.filter(entry => entry.group === group).map(entry => h("details", { key: entry.macro, className: "starry-variable", "data-status": entry.status },
+            h("summary", null, h("span", null, h("strong", null, entry.label), h("code", null, entry.macro)),
+              h("small", { "data-status": entry.status }, variableStatusLabels[entry.status]),
+              h("span", { className: "starry-variable-value" }, entry.status === "unavailable" ? "—"
+                : entry.value === "" ? "（空文本）" : entry.value === "\n" ? "（换行）" : entry.value)),
+            h("p", null, entry.description),
+            entry.aliases.length > 0 && h("small", null, "可用别名：" + entry.aliases.join(" ")),
+            h("pre", null, entry.status === "unavailable" ? entry.description : entry.value || "（空文本）"),
+            configButton("复制变量", () => { void navigator.clipboard.writeText(entry.macro).catch(() => props.copy(entry.macro)); }))))),
+        entries.length === 0 && h("p", null, "没有匹配的变量。"));
+    }
 
     function configButton(label, run, options) {
       return react.createElement("button", Object.assign({ type: "button", className: "starry-discard", onClick: run }, options), label);
@@ -1575,13 +1648,92 @@ window.__ModuleLoader__.load({
       }));
     }
 
+    function configIcon(path) {
+      return react.createElement("svg", { width: 16, height: 16, viewBox: "0 0 24 24", fill: "none",
+        stroke: "currentColor", strokeWidth: 1.7, strokeLinecap: "round", strokeLinejoin: "round",
+        "aria-hidden": true }, react.createElement("path", { d: path }));
+    }
+
+    var trashIcon = "M3 6h18M9 6V3h6v3M5 6l1 15h12l1-15M10 10v7M14 10v7";
+    function StarryMenu(props) {
+      var h = react.createElement, trigger = react.useRef(null);
+      var [open, setOpen] = react.useState(false);
+      var items = props.items.filter(Boolean);
+      function run(item, callback) {
+        if (props.disabled || item.disabled) return;
+        setOpen(false);
+        callback();
+      }
+      react.useEffect(function () { setOpen(false); }, [props.disabled, props.label]);
+      var anchor = configButton(props.children || h(primitives.IconEllipsisOutlineRegular), function (event) {
+        event.preventDefault(); event.stopPropagation(); setOpen(!open);
+      }, { className: props.className || "starry-discard starry-config-icon", ref: trigger,
+        title: props.label, "aria-label": props.label, "aria-haspopup": "menu",
+        "aria-expanded": open, "data-context-menu-trigger": "", disabled: props.disabled,
+        onKeyDown: function (event) {
+          if (event.key === "ArrowDown" || event.key === "ArrowUp") {
+            event.preventDefault(); event.stopPropagation(); setOpen(true);
+          }
+        } });
+      var picker = items.some(item => Object.hasOwn(item, "checked") || item.remove);
+      return h(primitives.Menu, {
+        open: open && !props.disabled, anchor: anchor, anchorRef: trigger, portal: true, autoFocus: true,
+        align: "end", contextual: true, minWidthFromAnchor: Boolean(props.wide),
+        returnFocus: () => trigger.current, onClose: () => setOpen(false),
+        items: picker ? [] : items.map((item, index) => ({
+          id: String(index), label: item.label, disabled: item.disabled, danger: item.danger,
+          icon: item.icon, separatorBefore: item.separatorBefore,
+        })),
+        onSelect: id => { var item = items[Number(id)]; if (item) run(item, item.run); },
+      }, props.note && h("p", { className: "starry-menu-note" }, props.note),
+      picker && items.map(function (item, index) {
+        return h("div", { className: "starry-menu-choice", key: item.key || index, "data-empty": item.empty || undefined },
+          h(primitives.MenuItemButton, { selected: item.checked, disabled: item.disabled,
+            wrapperProps: { style: { flex: 1, minWidth: 0 } }, onSelect: () => run(item, item.run) }, item.label),
+          item.remove && h(Button, { size: "sm", role: "menuitem",
+            style: { color: "var(--dsw-alias-state-error-primary)" },
+            icon: h(primitives.IconTrashOutlineRegular), "aria-label": "删除 " + item.label,
+            disabled: item.removeDisabled, onClick: () => {
+              if (props.disabled || item.removeDisabled) return;
+              setOpen(false); item.remove();
+            } }));
+      }));
+    }
+
+    function StarryMacroField(props) {
+      var h = react.createElement, field = react.useRef(null);
+      var [query, search] = react.useState("");
+      function insert(macro) {
+        var target = field.current;
+        var start = target.selectionStart, end = target.selectionEnd;
+        props.change(props.value.slice(0, start) + macro + props.value.slice(end));
+        window.setTimeout(function () {
+          if (field.current !== target || !target.isConnected) return;
+          target.focus(); target.setSelectionRange(start + macro.length, start + macro.length);
+        }, 0);
+      }
+      return h("div", { className: "starry-config-macro-field" },
+        h("div", null, h("span", null, props.label), h(StarryMenu, { label: "插入变量",
+          className: "starry-discard", children: "插入变量",
+          note: h("input", { value: query, placeholder: "搜索变量", "aria-label": "搜索可插入变量",
+            onChange: event => search(event.target.value) }),
+          items: (props.variables || []).filter(entry => [entry.macro, entry.label, ...(entry.aliases || [])]
+            .join(" ").toLowerCase().includes(query.toLowerCase())).map(entry => ({
+            key: entry.macro, checked: false, empty: entry.status === "empty",
+            label: entry.label + " " + entry.macro + " · " + variableStatusLabels[entry.status],
+            disabled: entry.status === "unavailable", run: () => { insert(entry.macro); search(""); },
+          })) })),
+        h("textarea", { ref: field, value: props.value, rows: props.rows, "aria-label": props.label,
+          onChange: event => props.change(event.target.value) }),
+        h("details", null, h("summary", null, "变量说明"),
+          h("small", null, "角色字段使用 {{char.字段名}}；自定义变量使用 {{getvar::变量名}}。完整说明、当前值与可用状态见「变量」分类。")));
+    }
+
     function StarryConfigSeat(props) {
       var summary = useRoleSummary(props.sessions.list, props.sessionId);
       var role = appearance(summary);
       var identity = [props.sessionId, summary?.projectionValues?.["starry.role"], role?.library, role?.id].join(":");
-      return react.createElement(react.Fragment, null,
-        role && react.createElement(StarryRoleVersions, { key: props.sessionId, sessionId: props.sessionId }),
-        react.createElement(StarryConfigPanel, Object.assign({ key: identity }, props)));
+      return react.createElement(StarryConfigPanel, Object.assign({}, props, { key: identity, role: role }));
     }
 
     function StarryBlankConfigSeat(props) {
@@ -1589,28 +1741,63 @@ window.__ModuleLoader__.load({
       return sessionId ? react.createElement(StarryConfigSeat, Object.assign({}, props, { sessionId: sessionId })) : null;
     }
 
+    function useConfigPageEntry() {
+      return react.useSyncExternalStore(function (listener) {
+        configPageListeners.add(listener);
+        return function () { configPageListeners.delete(listener); };
+      }, function () { return configPageEntry; });
+    }
+
+    function StarryConfigNavigation(props) {
+      var entry = useConfigPageEntry();
+      react.useLayoutEffect(function () {
+        if (!entry || pendingConfigNavigation !== entry || entry.sessionId !== props.sessionId) return;
+        props.selectView(CONFIG_PANEL);
+        pendingConfigNavigation = null;
+      }, [entry, props.sessionId, props.selectView]);
+      return null;
+    }
+
     function StarryConfigPanel(props) {
       var h = react.createElement;
+      var entry = useConfigPageEntry();
       var [view, setView] = react.useState(null);
       var [dirty, setDirty] = react.useState(null);
-      var [pane, setPane] = react.useState("preset");
+      var [pane, setPane] = react.useState(entry?.sessionId === props.sessionId && entry.pane
+        || (props.role?.pendingRecovery ? "role" : "preset"));
+      var labels = Object.assign({}, configLabels, props.role ? { role: "角色版本" } : {});
       var [selected, select] = react.useState(0);
       var [status, setStatus] = react.useState("");
       var [work, setWork] = react.useState(false);
       var [preview, setPreview] = react.useState(null);
       var [sample, setSample] = react.useState("");
       var [sampleResult, setSampleResult] = react.useState(null);
-      var [cardId, setCardId] = react.useState("");
+      var [cardId, setCardId] = react.useState(null);
       var [copyText, setCopyText] = react.useState(null);
       var [imported, setImported] = react.useState(null);
       var [draftDefaults, setDraftDefaults] = react.useState(null);
+      var [builtins, setBuiltins] = react.useState([]);
+      var [variableError, setVariableError] = react.useState("");
+      var [blockStates, setBlockStates] = react.useState([]);
+      var [lastRequest, setLastRequest] = react.useState(null);
+      var [openHistory, setOpenHistory] = react.useState({});
+      var [openGroups, setOpenGroups] = react.useState({ native: false, preset: true });
       var active = react.useRef(null);
       var file = react.useRef(null);
+      var historyRead = react.useRef(null);
       var draft = dirty || view && view.applied;
       var cacheKey = view && [props.sessionId, view.scope, view.selection].join(":");
       var section = draft && draft[pane];
       var rows = !draft ? [] : pane === "preset" ? section && section.blocks || [] : Array.isArray(section) ? section : [];
-      var item = rows[selected];
+      var nativeSections = pane === "preset" ? view?.native?.sections : undefined;
+      var nativeItem = nativeSections?.[selected?.nativeIndex];
+      var item = typeof selected === "number" ? rows[selected] : undefined;
+      var variableEntries = builtins.map(entry => entry.group === "自定义变量" && draft
+        ? Object.assign({}, entry, { description: (draft.variables.some(value => value.name === entry.name)
+          ? "本会话覆盖。" : "本地默认值。") + entry.description }) : entry);
+      react.useEffect(function () {
+        if (entry?.sessionId === props.sessionId && entry.pane) setPane(entry.pane);
+      }, [entry, props.sessionId]);
 
       var call = react.useCallback(async function (signal, data) {
         return await props.sessions.using(props.sessionId, { source: "controllerOperation" }, async function (reference) {
@@ -1633,6 +1820,9 @@ window.__ModuleLoader__.load({
           var key = [props.sessionId, data.scope, data.selection].join(":");
           var saved = configDrafts.get(key);
           setView(data);
+          select(current => typeof current === "number" ? current : 0);
+          setBuiltins(data.variables || []);
+          setBlockStates(data.blockStates || []);
           setDirty(saved ? saved.value : null);
           setDraftDefaults(saved ? saved.defaults : null);
           setStatus(saved && saved.revision !== data.sessionRevision ? "已应用版本有更新；请比对保留的草稿后再应用。" : "");
@@ -1646,10 +1836,44 @@ window.__ModuleLoader__.load({
       }, [call, props.sessionId]);
 
       react.useEffect(function () {
+        if (!view || !draft) return;
+        var controller = new AbortController();
+        var timer = setTimeout(async function () {
+          try {
+            var data = await call(controller.signal, { action: "variables", selection: view.selection,
+              value: draft, defaults: draftDefaults || view.library.defaults });
+            if (!controller.signal.aborted) {
+              setBuiltins(data.variables || []); setBlockStates(data.blockStates || []); setVariableError("");
+            }
+          } catch (error) {
+            if (!controller.signal.aborted) setVariableError("当前值预览未更新：" + error.message);
+          }
+        }, 250);
+        return function () { clearTimeout(timer); controller.abort(); };
+      }, [call, view, draft, draftDefaults]);
+
+      react.useEffect(function () {
         var controller = new AbortController();
         active.current = controller;
         void read(controller);
-        return function () { controller.abort(); active.current = null; };
+        function changed(event) {
+          if (event.detail !== props.sessionId) return;
+          controller.abort();
+          controller = new AbortController();
+          active.current = controller;
+          setWork(false);
+          setView(null);
+          setVariableError("");
+          setPreview(null);
+          setLastRequest(null);
+          setOpenHistory({});
+          void read(controller);
+        }
+        window.addEventListener("starry:role-changed", changed);
+        return function () {
+          controller.abort(); active.current = null;
+          window.removeEventListener("starry:role-changed", changed);
+        };
       }, [read]);
 
       function cache(value, defaults) {
@@ -1660,7 +1884,11 @@ window.__ModuleLoader__.load({
       }
       function edit(value) { setDirty(value); cache(value, draftDefaults); }
       function editDefaults(value) { setDraftDefaults(value); cache(dirty, value); }
-      function setSection(value) { edit(Object.assign({}, draft, { [pane]: value })); }
+      function setSection(value) {
+        if (pane === "preset" && value && value.name === view.defaultPreset.name &&
+          JSON.stringify(value) !== JSON.stringify(view.defaultPreset)) value = Object.assign({}, value, { name: "自定义角色预设" });
+        edit(Object.assign({}, draft, { [pane]: value }));
+      }
       function setRows(value) { setSection(pane === "preset" ? Object.assign({}, section, { blocks: value }) : value); }
       function update(index, values) { setRows(rows.map(function (entry, at) { return at === index ? Object.assign({}, entry, values) : entry; })); }
       function navigate(next) { setPane(next); select(0); setSampleResult(null); setCopyText(null); }
@@ -1674,7 +1902,7 @@ window.__ModuleLoader__.load({
           if (controller.signal.aborted) return;
           if (receive) receive(data);
           else {
-            setView(data);
+            setView(current => Object.assign({}, current, data));
             if (name === "apply") edit(null);
             if (name === "defaults") editDefaults(null);
             setStatus(name === "apply" ? "已应用，下次发送时使用。" : "已保存。");
@@ -1687,21 +1915,80 @@ window.__ModuleLoader__.load({
       }
       function libraryPicker(kind, label) {
         var entries = view.library[kind + "s"];
-        return h("details", null, h("summary", null, label),
-          entries.length ? entries.map(function (entry) {
-            return h("div", { className: "starry-config-row", key: entry.id },
-              configButton(entry.value.name, function () { setSection(entry.value); select(0); }),
-              configButton("删除", function () { void action("delete-" + kind, entry.id); }, { disabled: work, "aria-label": "删除 " + entry.value.name }));
-          }) : h("p", null, "还没有保存的条目。"));
-      }
-      function macroHelp(value, change) {
-        return h("details", null, h("summary", null, "宏帮助"),
-          h("div", { className: "starry-config-row" }, configMacros.map(function (macro) {
-            return configButton(macro, function () { change(value + macro); }, { key: macro, title: "追加到正文" });
-          })), h("small", null, "依次对应角色名、用户人设名、人设描述、指定变量。将「变量名」换成实际键，再用生效预览试展开。"));
+        var chosen = entries.findIndex(entry => JSON.stringify(entry.value) === JSON.stringify(section));
+        return h(StarryMenu, { label: label, wide: true, disabled: work,
+          className: "starry-discard starry-config-picker",
+          children: [h("span", null, section?.name || "未选用"), configIcon("m6 9 6 6 6-6")],
+          note: kind === "preset" ? "预设统一组装角色与人设。修改默认预设会生成本会话副本。" : entries.length ? null : "本地库为空，可新建或导入。",
+          items: [{ label: kind === "preset" ? "默认角色预设" : "本会话不使用",
+            checked: kind === "preset" ? JSON.stringify(section) === JSON.stringify(view.defaultPreset) : !section,
+            run: () => { setSection(kind === "preset" ? structuredClone(view.defaultPreset) : null); select(0); } },
+            ...entries.map((entry, index) => ({ key: entry.id, label: entry.value.name, checked: index === chosen,
+              run: () => { setSection(entry.value); select(0); },
+              remove: () => { void action("delete-" + kind, entry.id); }, removeDisabled: work }))] });
       }
       function showPreview(useDraft) {
-        void action("preview", useDraft ? draft : undefined, {}, function (data) { setPreview(Object.assign({ draft: useDraft }, data)); });
+        void action("preview", useDraft ? draft : undefined, useDraft ? { defaults: draftDefaults || view.library.defaults } : {}, function (data) {
+          if (typeof data?.preset !== "string" || !Array.isArray(data.warnings) ||
+            !data.warnings.every(warning => typeof warning === "string") || !Array.isArray(data.blocks) ||
+            !data.blocks.every(block => typeof block?.name === "string" && typeof block.text === "string" &&
+              Array.isArray(block.messages) && block.messages.every(part => typeof part?.text === "string" &&
+                ["system", "user", "assistant"].includes(part.role) &&
+                ["beforeHistory", "atDepth", "afterHistory"].includes(part.position) &&
+                (part.position !== "atDepth" || Number.isInteger(part.depth))))) {
+            throw new Error("预览结果格式不正确。请重新打开对话配置后重试。");
+          }
+          setPreview({ ...data, draft: useDraft });
+        });
+      }
+      async function readLastRequest() {
+        var controller = active.current;
+        if (!view || !controller || controller.signal.aborted || historyRead.current === controller) return;
+        historyRead.current = controller;
+        setLastRequest({ loading: true });
+        try {
+          var result = await call(controller.signal, { action: "inspect-request", selection: view.selection });
+          if (!controller.signal.aborted) setLastRequest(result);
+        } catch (error) {
+          if (!controller.signal.aborted) setLastRequest({ actualError: error.message });
+        } finally {
+          if (historyRead.current === controller) historyRead.current = null;
+        }
+      }
+      function requestSection(key, label, contents, className) {
+        var actual = lastRequest?.actual;
+        return h("details", { key: key, className: className, open: !!openHistory[key],
+          onToggle: event => {
+            var open = event.currentTarget.open;
+            setOpenHistory(current => !!current[key] === open ? current : Object.assign({}, current, { [key]: open }));
+            if (open && !lastRequest) void readLastRequest();
+          } },
+          h("summary", null, label, h("small", null, " 上次发送 · 只读")),
+          openHistory[key] && h("div", { className: "starry-config-history-body" },
+            !lastRequest || lastRequest.loading ? h("p", { role: "status" }, "正在读取上次发送…")
+              : lastRequest.actualError ? h("p", { role: "status" }, lastRequest.actualError)
+              : !actual ? h("p", null, "尚无可回放的模型请求记录。")
+              : contents(actual)));
+      }
+      function requestHistory() {
+        var actual = lastRequest?.actual;
+        function texts(entries, empty) {
+          return entries.length ? entries.map((entry, index) => h("pre", { key: index }, entry)) : h("p", null, empty);
+        }
+        return h("section", { "aria-label": "上次发送", className: "starry-config-request" },
+          h("div", { className: "starry-config-bar" }, h("h3", null, "上次发送"),
+            lastRequest && configButton(lastRequest.actualError ? "重试读取" : "刷新", () => { void readLastRequest(); },
+              { disabled: lastRequest.loading, "aria-label": lastRequest.actualError ? "重试读取上次发送" : "刷新上次发送" })),
+          actual && h("p", null, [actual.time && new Date(actual.time).toLocaleString(), actual.model,
+            actual.messageCount + " 条消息"].filter(Boolean).join(" · ")),
+          requestSection("system", "合并后的系统提示", sent => h("pre", null, sent.system || "（无系统提示）"), "starry-config-history"),
+          h("section", { className: "starry-config-history", "aria-label": "其他请求内容" },
+            requestSection("runtime", "运行上下文", sent => texts(sent.runtime, "（无运行上下文）")),
+            requestSection("injections", "世界书与 Skill", sent => h(react.Fragment, null,
+              h("small", null, "作为系统提示发送的世界书正文见「合并后的系统提示」。"),
+              texts(sent.injections, "（无独立注入消息）"))),
+            requestSection("tools", "工具定义" + (actual ? " · " + actual.tools.length : ""), sent => sent.tools.length
+              ? h("pre", null, JSON.stringify(sent.tools, null, 2)) : h("p", null, "（无工具定义）"))));
       }
       function download() {
         var url = URL.createObjectURL(new Blob([JSON.stringify({ format: "starry-dsh-preset", preset: section }, null, 2)], { type: "application/json" }));
@@ -1724,19 +2011,36 @@ window.__ModuleLoader__.load({
         }
       }
       async function copy(value) {
-        try { await navigator.clipboard.writeText(value); setStatus("已复制，回到对话即可粘贴。"); }
+        try { await navigator.clipboard.writeText(value); setStatus("已复制。"); }
         catch { setCopyText(value); }
       }
       function addRow() {
-        var values = { preset: { name: "新分段", text: "", enabled: true }, rules: { name: "新规则", pattern: "", flags: "g", replacement: "", enabled: false },
+        var values = { preset: { kind: "custom", name: "新分段", text: "", enabled: true }, rules: { name: "新规则", pattern: "", flags: "g", replacement: "", enabled: false },
           replies: { name: "新快捷回复", group: "", text: "", enabled: false }, variables: { name: "", value: "" } };
         setRows(rows.concat(values[pane])); select(rows.length);
       }
       function rowEditor() {
+        if (nativeItem && nativeItem.name === selected.name) {
+          return h("div", { className: "starry-config-editor", "aria-label": "DSH 原生段正文" },
+            h("div", { className: "starry-config-bar" },
+              h("h3", { className: "starry-config-native-title" }, nativeItem.name),
+              configButton("复制正文", () => { void copy(nativeItem.text); }, { disabled: !nativeItem.text })),
+            h("small", null, "DSH · 只读。显示本次启动中最近观测到的模板，变量由宿主在发送时展开。"),
+            h("pre", { className: "starry-config-native-text", tabIndex: 0 }, nativeItem.text || "（空段）"),
+            copyText !== null && h("textarea", { readOnly: true, value: copyText, "aria-label": "手动复制正文" }));
+        }
         if (!item) return h("p", null, "选择或添加条目。");
         return h("div", { className: "starry-config-editor" },
+          pane === "preset" && h("small", null, item.kind === "role"
+            ? "角色核心必选；模板须保留角色名称、描述与性格变量。"
+            : item.kind === "persona" ? "读取「用户人设」中选用的人设；未配置时不发送。"
+            : item.kind === "custom" ? "自定义模板；可以独立启用、排序或删除。"
+            : item.kind === "examples" ? "按说话者拆成独立消息。当前 DSH 不支持在聊天历史前投递这些消息。"
+            : item.kind === "depth" || item.kind === "history" ? "保留角色卡指定的位置；当前 DSH 不支持在该位置投递此预设分段。"
+            : "读取当前选定角色版本的材料；空值时不发送。"),
           configField(pane === "variables" ? "变量名" : "名称", item.name, value => update(selected, { name: value })),
-          pane === "preset" && [configField("正文", item.text, value => update(selected, { text: value }), 5), macroHelp(item.text, value => update(selected, { text: value }))],
+          pane === "preset" && h(StarryMacroField, { key: selected, label: "正文", value: item.text,
+            change: value => update(selected, { text: value }), rows: 5, variables: variableEntries }),
           pane === "replies" && [configField("分组", item.group, value => update(selected, { group: value })),
             configField("文本", item.text, value => update(selected, { text: value }), 4),
             configButton("复制文本", function () { void copy(item.text); }, { disabled: !item.enabled || !item.text.trim() || item.text.trimStart().startsWith("/") }),
@@ -1744,100 +2048,181 @@ window.__ModuleLoader__.load({
           pane === "variables" && configField("会话覆盖值", item.value, value => update(selected, { value: value })),
           pane === "rules" && [configField("查找表达式", item.pattern, value => update(selected, { pattern: value })), configField("标志", item.flags, value => update(selected, { flags: value })),
             configField("替换为", item.replacement, value => update(selected, { replacement: value })),
-            h("small", null, "范围：预设分段文本；匹配全部命中。"),
+            h("small", null, "范围：角色核心以外的预设分段文本；匹配全部命中。"),
             configField("试跑样例", sample, setSample, 2),
             configButton("试跑规则", function () { void action("test", undefined, { rule: item, sample: sample }, data => setSampleResult(data.text)); }, { disabled: work }),
             sampleResult !== null && h("pre", null, sampleResult || "（空文本）")]);
       }
       function rowList() {
-        return h("div", { className: "starry-config-split" }, h("div", { className: "starry-config-list" },
-          rows.map(function (entry, index) {
+        function groupHeader(key, label, description, collapsible = true) {
+          var open = openGroups[key];
+          var action = (open ? "收起" : "展开") + label;
+          return h("div", { className: "starry-config-source", key: key + "-source" },
+            h("div", { className: "starry-config-source-label" }, h("strong", null, label), h("small", null, description)),
+            collapsible && h("div", { className: "starry-config-row-actions" },
+              configButton(configIcon(open ? "m6 15 6-6 6 6" : "m6 9 6 6 6-6"),
+                () => setOpenGroups(current => Object.assign({}, current, { [key]: !current[key] })),
+                { title: action, "aria-label": action, "aria-expanded": open })));
+        }
+        var editableRows = rows.map(function (entry, index) {
             function swap(delta) {
               var next = rows.slice(), target = index + delta;
+              if (target < 0 || target >= rows.length) return;
               [next[index], next[target]] = [next[target], next[index]];
               setRows(next); select(target);
             }
-            return h("div", { className: "starry-config-row", key: index },
+            function iconButton(label, path, onClick, disabled) {
+              return configButton(configIcon(path), onClick,
+              { title: label, "aria-label": label, disabled: disabled });
+            }
+            var state = blockStates[index], emptyBlock = pane === "preset" && state?.status === "empty";
+            return h("div", { className: "starry-config-row", key: index, style: emptyBlock ? { opacity: 0.55 } : undefined },
               configButton((pane === "replies" && entry.group ? entry.group + " / " : "") + (entry.name || "未命名"),
                 function () { select(index); setSampleResult(null); setCopyText(null); }, { "aria-pressed": index === selected }),
               Object.hasOwn(entry, "enabled") && h("label", { className: "starry-config-toggle" },
-                h("input", { type: "checkbox", checked: entry.enabled, onChange: event => update(index, { enabled: event.target.checked }) }), "启用"),
-              h("details", null, h("summary", { "aria-label": "更多操作" }, "…"), h("div", { className: "starry-config-row" },
-                (pane === "rules" || pane === "preset") && [configButton("上移", () => swap(-1), { disabled: index === 0 }), configButton("下移", () => swap(1), { disabled: index === rows.length - 1 })],
-                configButton(pane === "variables" ? "移除覆盖" : "删除", function () { setRows(rows.filter((_, at) => at !== index)); select(0); }))));
-          }), configButton(pane === "preset" ? "添加分段" : "添加条目", addRow)),
-        rowEditor());
+                h("input", { type: "checkbox", checked: entry.enabled, disabled: pane === "preset" && entry.kind === "role",
+                  onChange: event => update(index, { enabled: event.target.checked }) }),
+                pane === "preset" && entry.kind === "role" ? "必选" : emptyBlock ? "无材料" : "启用"),
+              pane === "preset" && state?.unavailable && h("small", null, "当前宿主无法投递"),
+              h("div", { className: "starry-config-row-actions" },
+                (pane === "rules" || pane === "preset") && h("div", { className: "starry-config-reorder" },
+                  iconButton("上移", "m6 15 6-6 6 6", () => swap(-1), index === 0),
+                  iconButton("下移", "m6 9 6 6 6-6", () => swap(1), index === rows.length - 1)),
+                iconButton(pane === "variables" ? "移除覆盖" : "删除", trashIcon,
+                  function () { setRows(rows.filter((_, at) => at !== index)); select(0); }, pane === "preset" && entry.kind === "role")));
+          });
+        var list = pane === "preset" ? [
+          groupHeader("native", "DSH 原生系统提示",
+            !nativeSections ? "当前原生分段尚未取得，可在下方查看上次发送的合并正文。"
+              : (nativeSections.length ? nativeSections.length + " 段 · 只读 · 按宿主顺序" : "最近一次观测中没有原生系统段。"),
+            !!nativeSections?.length),
+          ...(openGroups.native ? nativeSections || [] : []).map((block, index) => h("div", { className: "starry-config-row", key: "native-" + index },
+            configButton(block.name, () => { select({ nativeIndex: index, name: block.name }); setCopyText(null); },
+              { title: block.name, "aria-pressed": selected?.nativeIndex === index && selected.name === block.name }),
+            h("small", { className: "starry-config-native-badge" }, "DSH · 只读"))),
+          groupHeader("preset", "Starry 预设", "可投递的系统分段接在 DSH 系统段之后。排序仅在本组内生效。"),
+          ...(openGroups.preset ? editableRows : []),
+        ] : editableRows;
+        var selectedGroupOpen = pane !== "preset" || openGroups[typeof selected === "number" ? "preset" : "native"];
+        return h("div", { className: "starry-config-split" },
+          h("div", { className: "starry-config-list", "aria-label": pane === "preset" ? "系统提示组装顺序" : undefined },
+            list, (pane !== "preset" || openGroups.preset) && configButton(pane === "preset" ? "添加分段" : "添加条目", addRow)),
+          selectedGroupOpen && rowEditor());
       }
       function variableDefaults() {
         var entries = draftDefaults || view.library.defaults;
-        return h("details", null, h("summary", null, "本地默认值"),
-          h("p", null, "单独保存；同账号下未覆盖同名变量的会话会在下次发送时读到新值。"),
+        return h("section", { className: "starry-config-variable-section", "aria-label": "本地默认值" },
+          h("h3", null, "本地默认值"),
+          h("p", null, "同账号的会话共用，单独保存。未设置同名覆盖值的会话会在下次发送时使用。"),
           entries.map(function (entry, index) {
             function change(key, value) { editDefaults(entries.map((other, at) => at === index ? Object.assign({}, other, { [key]: value }) : other)); }
-            return h("div", { className: "starry-config-row", key: index },
+            return h("div", { className: "starry-config-default-row", key: index },
               configField("名称", entry.name, value => change("name", value)),
               configField("默认值", entry.value, value => change("value", value)),
+              configButton(configIcon(trashIcon), () => editDefaults(entries.filter((_, at) => at !== index)),
+                { className: "starry-discard starry-config-icon", title: "删除默认值", "aria-label": "删除默认值 " + entry.name }),
               h("small", null, draft.variables.some(other => other.name === entry.name) ? "本会话已覆盖" : "本会话读取默认值"),
-              configButton("删除默认值", () => editDefaults(entries.filter((_, at) => at !== index))));
+            );
           }), h("div", { className: "starry-config-row" },
             configButton("添加默认值", () => editDefaults(entries.concat({ name: "", value: "" }))),
-            configButton("保存本地默认值", () => { void action("defaults", entries); }, { disabled: work || !draftDefaults })));
+            configButton("放弃默认值修改", () => editDefaults(null), { disabled: work || !draftDefaults }),
+            configButton("保存本地默认值", () => { void action("defaults", entries); },
+              { className: "starry-save", disabled: work || !draftDefaults }),
+            h("small", null, draftDefaults ? "有未保存的默认值修改" : "本地默认值已保存")));
       }
 
       return h("section", { className: "starry-config" },
         h("header", { className: "starry-config-bar" }, h("div", null, h("h2", null, "对话配置"), h("p", null, "配置保存在 DSH 宿主，仅用于你的角色会话。")),
           h("div", { className: "starry-config-row" },
-            view && configButton("生效预览", () => showPreview(false), { disabled: work }),
+            view && configButton("当前配置预览", () => showPreview(false), { disabled: work }),
             props.back && configButton("返回对话", props.back))),
         status && h("p", { role: "status" }, status),
-        !view ? (status ? configButton("重新读取", () => { if (active.current) void read(active.current); }) : h("p", null, "正在读取本地配置…")) : h(react.Fragment, null,
-          h("div", { className: "starry-config-summary", "aria-label": "已经应用的配置" },
-            [["提示词预设", view.applied.preset?.name || "未选用"], ["我扮演", view.applied.persona?.name || "引航者"],
+        h(react.Fragment, null,
+          view && h("div", { className: "starry-config-summary", "aria-label": "已经应用的配置" },
+            [["提示词预设", view.applied.preset?.name || "默认角色预设"], ["我扮演", view.applied.persona?.name || "引航者"],
               ["正则规则", view.applied.rules.filter(entry => entry.enabled).length + " 条启用"],
               ["会话变量", view.applied.variables.length + " 个覆盖值"]].map(([label, value]) => h("div", { key: label }, h("small", null, label), h("strong", null, value)))),
-          preview && h("div", { className: "starry-config-preview" }, h("div", { className: "starry-config-bar" }, h("h3", null, preview.draft ? "草稿预览" : "已应用配置预览"), configButton("关闭预览", () => setPreview(null))),
-            h("p", null, "我扮演：" + preview.user + "。这里只显示 Starry 配置片段。"), preview.description && h("pre", null, preview.description),
-            preview.blocks.map((block, index) => h("pre", { key: index }, "【" + block.name + "】\n" + block.text)),
+          preview && h("div", { className: "starry-config-preview" },
+            h("div", { className: "starry-config-bar" },
+              h("h3", null, preview.draft ? "当前草稿组装" : "当前配置组装"),
+              configButton("关闭预览", () => setPreview(null))),
+            h("p", null, "预设：" + preview.preset + "。按当前角色版本与配置展开；下次发送时重新确定时间、输入与原生上下文。上次发送记录见「提示词预设」。"),
+            preview.blocks.map((block, index) => h("section", { key: index },
+              h("h4", null, block.name),
+              block.unparsed && h("small", null, "无法识别说话者或深度设置，保留正文供查看，本段不发送。"),
+              block.messages.length ? block.messages.map((part, partIndex) => h("div", { key: partIndex },
+                h("small", null, part.role + " · " + ({ beforeHistory: "聊天历史前", afterHistory: "聊天历史后",
+                  atDepth: "聊天深度 " + part.depth }[part.position])
+                  + (part.delivery === "unsupported" ? " · 当前 DSH 不投递" : "")),
+                h("pre", null, part.text))) : h("pre", null, block.text))),
             preview.warnings.length > 0 && h("pre", null, preview.warnings.join("\n"))),
           h("div", { className: "starry-config-work" },
-            h("nav", { className: "starry-config-nav", "aria-label": "配置分类" }, Object.keys(configLabels).map(key => h(react.Fragment, { key: key },
-              key === "variables" && h("small", null, "会话工具"), configButton(configLabels[key], () => navigate(key), { "aria-current": pane === key, disabled: work })))),
+            h("nav", { className: "starry-config-nav", "aria-label": "配置分类" }, Object.keys(labels).map(key => h(react.Fragment, { key: key },
+              key === "variables" && h("small", null, "会话工具"), configButton(labels[key], () => navigate(key), { "aria-current": pane === key, disabled: work })))),
             h("div", { className: "starry-config-main" },
-              h("h3", null, configLabels[pane]),
+              h("h3", null, labels[pane]),
+              pane === "role" ? h(StarryRoleManagement, {
+                sessionId: props.sessionId, sessions: props.sessions.list, workspaces: props.workspaces.list,
+                target: props.role,
+              }) : !view ? (status ? configButton("重新读取", () => { if (active.current) void read(active.current); })
+                : h("p", null, "正在读取本地配置…")) : h(react.Fragment, null,
               h("fieldset", { disabled: work, style: { display: "grid", gap: 8, minWidth: 0, margin: 0, padding: 0, border: 0 } },
-                pane === "preset" && h(react.Fragment, null, libraryPicker("preset", "从本地预设库选用"),
-                  h("div", { className: "starry-config-row" },
-                    configButton("新建预设", () => { setSection({ name: "新预设", blocks: [] }); select(0); }),
-                    h("details", null, h("summary", null, "更多预设操作"), h("div", { className: "starry-config-row" },
-                      configButton("导入", () => file.current.click()), configButton("导出", download, { disabled: !section }),
-                      configButton("另存为本地预设", () => { void action("save-preset", section); }, { disabled: !section }),
-                      configButton("将已应用预设设为新会话默认", () => { void action("starter"); }, { disabled: !view.applied.preset }),
-                      view.library.starter && configButton("清除默认预设", () => { void action("starter", undefined, { clear: true }); }))),
+                pane === "preset" && h(react.Fragment, null,
+                  h("div", { className: "starry-config-toolbar" }, libraryPicker("preset", "选择提示词预设"),
+                    configButton(configIcon("M12 5v14M5 12h14"), () => {
+                      setSection(Object.assign(structuredClone(view.defaultPreset), { name: "新预设" })); select(0);
+                    },
+                      { className: "starry-discard starry-config-icon", title: "新建预设", "aria-label": "新建预设" }),
+                    h(StarryMenu, { label: "更多预设操作", disabled: work, items: [
+                      { label: "导入", run: () => file.current.click() }, { label: "导出", run: download, disabled: !section },
+                      { label: "另存为本地预设", run: () => { void action("save-preset", section); }, disabled: !section },
+                      { label: "将已应用预设设为新会话默认", run: () => { void action("starter"); }, disabled: !view.applied.preset },
+                      view.library.starter && { label: "新会话恢复默认角色预设", run: () => { void action("starter", undefined, { clear: true }); } },
+                    ] }),
                     h("input", { hidden: true, type: "file", accept: ".json,application/json", onChange: importFile, ref: file })),
                   view.library.starter && h("small", null, "新会话默认：" + view.library.starter.name),
                   imported && h("div", { className: "starry-config-row" }, h("span", null, imported.name + " · " + imported.blocks.length + " 个分段"),
-                    configButton("存入本地预设库", () => { void action("save-preset", imported, {}, data => { setImported(null); setView(data); setStatus("已导入，可从本地预设库选择。"); }); }), configButton("取消导入", () => setImported(null))),
-                  section && [configField("预设名称", section.name, name => setSection(Object.assign({}, section, { name: name }))), rowList(), configButton("本会话不使用预设", () => setSection(null))]),
-                pane === "persona" && h(react.Fragment, null, libraryPicker("persona", "从本地人设库选用"),
-                  h("div", { className: "starry-config-row" }, configButton("新建人设", () => setSection({ name: "新人设", description: "" })),
-                    h("details", null, h("summary", null, "从角色卡生成"),
+                    configButton("存入本地预设库", () => { void action("save-preset", imported, {}, data => { setImported(null); setView(current => Object.assign({}, current, data)); setStatus("已导入，可从本地预设库选择。"); }); }), configButton("取消导入", () => setImported(null))),
+                  section && [configField("预设名称", section.name, name => setSection(Object.assign({}, section, { name: name }))),
+                    h("h3", { key: "assembly-title" }, "系统提示组装"), rowList()]),
+                pane === "persona" && h(react.Fragment, null,
+                  h("div", { className: "starry-config-toolbar" }, libraryPicker("persona", "选择用户人设"),
+                    configButton(configIcon("M12 5v14M5 12h14"), () => setSection({ name: "新人设", description: "" }),
+                      { className: "starry-discard starry-config-icon", title: "新建人设", "aria-label": "新建人设" }),
+                    h(StarryMenu, { label: "更多人设操作", disabled: work, items: [
+                      { label: "另存为本地人设", run: () => { void action("save-persona", section); }, disabled: !section },
+                      { label: "从角色卡生成", run: () => setCardId("") },
+                    ] })),
+                  cardId !== null && h("div", { className: "starry-config-variable-section" },
                       configField("角色卡 ID（留空使用当前角色）", cardId, setCardId),
                       configButton("复制名称与描述", () => { void action("convert", undefined, { cardId: cardId }, data => {
                         setSection(data.persona);
                         setStatus(/\{\{\s*(?:char|user)\s*\}\}/i.test(data.persona.description) ? "人设含身份宏，请核对角色与用户的指代，再应用到会话。" : "已复制到草稿，可以先修改再应用。");
-                      }); }))),
+                         setCardId(null);
+                       }); }),
+                       configButton("取消生成", () => setCardId(null))),
                   section && [configField("用户人设名称", section.name, name => setSection(Object.assign({}, section, { name: name }))),
-                    configField("用户人设描述", section.description, value => setSection(Object.assign({}, section, { description: value })), 4),
-                    macroHelp(section.description, value => setSection(Object.assign({}, section, { description: value }))),
-                    h("div", { className: "starry-config-row" }, configButton("另存为本地人设", () => { void action("save-persona", section); }),
-                      configButton("本会话不使用人设", () => setSection(null)))]),
+                    h(StarryMacroField, { label: "用户人设描述", value: section.description,
+                      change: value => setSection(Object.assign({}, section, { description: value })), rows: 4, variables: variableEntries })]),
+                pane === "variables" && [h(StarryVariableCatalogue, { entries: variableEntries, error: variableError, copy: copy }),
+                  copyText !== null && h("textarea", { readOnly: true, value: copyText, "aria-label": "手动复制变量" }),
+                  h("h3", null, "本会话覆盖"), h("p", null, "只影响当前会话，点击底部「应用到本会话」生效。")],
                 ["rules", "replies", "variables"].includes(pane) && rowList(), pane === "variables" && variableDefaults(),
                 pane === "replies" && h("small", null, "在这里复制纯文本，切回对话后粘贴。快捷回复不会自动发送。")),
+              pane === "preset" && view?.unplacedLore?.length > 0 && h("details", null,
+                h("summary", null, "最近匹配但未投递的世界书 · " + view.unplacedLore.length),
+                h("p", null, "条目需要当前 DSH 无法提供的消息角色或插入位置。"),
+                h("ul", null, view.unplacedLore.map(entry => h("li", { key: JSON.stringify([entry.book, entry.uid]) },
+                  entry.book + " / " + entry.uid + " · " + entry.placement.role + " · " +
+                  ({ before: "角色预设前", after: "角色预设后", atDepth: "聊天深度 " + entry.placement.depth,
+                    anTop: "作者注释前", anBottom: "作者注释后", emTop: "示例前", emBottom: "示例后",
+                    outlet: "出入口 " + (entry.placement.outlet || "") }[entry.placement.position]))))),
+              pane === "preset" && requestHistory(),
               h("footer", { className: "starry-config-bar starry-config-footer" }, h("small", null, dirty ? "有未应用的会话修改" : "当前配置已应用"),
                 h("div", { className: "starry-config-row" }, configButton("预览草稿", () => showPreview(true), { disabled: !dirty || work }),
                   configButton("放弃修改", () => edit(null), { disabled: !dirty || work }),
                   configButton("应用到本会话", () => { void action("apply", draft); }, { className: "starry-save", disabled: !dirty || work }),
-                  configButton("重新读取", () => { if (active.current) void read(active.current); }, { disabled: work })))))));
+                  configButton("重新读取", () => { if (active.current) void read(active.current); }, { disabled: work }))))))));
     }
 
     function useSelectedSession(selection) {
@@ -1851,30 +2236,37 @@ window.__ModuleLoader__.load({
       react.useEffect(function () {
         if (!props.sessionId || !props.active) return;
         var controller = new AbortController();
+        var revision = 0;
         async function refresh() {
           if (document.hidden || controller.signal.aborted) return;
+          var ticket = ++revision;
           try {
             var response = await fetch("api/starry.role-selection?session=" + encodeURIComponent(props.sessionId),
               { signal: controller.signal, cache: "no-store" });
             var data = response.ok ? await response.json() : null;
-            if (!controller.signal.aborted) status[1](data);
+            if (!controller.signal.aborted && ticket === revision) status[1](data);
           } catch (_) { /* Keep the latest known status during a host reconnect. */ }
         }
         void refresh();
         var timer = setInterval(refresh, 5000);
+        function changed(event) { if (event.detail === props.sessionId) void refresh(); }
+        window.addEventListener("starry:role-changed", changed);
         document.addEventListener("visibilitychange", refresh);
         return function () {
           controller.abort();
           clearInterval(timer);
+          window.removeEventListener("starry:role-changed", changed);
           document.removeEventListener("visibilitychange", refresh);
         };
       }, [props.sessionId, props.active]);
       var data = status[0];
+      var version = data && data.snapshot && "角色保存版 " + data.snapshot.characterVersion;
+      var message = data && data.status && (props.detailed ? data.status.message : {
+        online: "角色可用", offline: "角色离线可用", unavailable: "角色待恢复",
+      }[data.status.state]);
       return data && reactJsxRuntime.jsx("span", {
-        role: "status", className: "starry-role-use-status", children: [
-          data.snapshot && "角色保存版 " + data.snapshot.characterVersion,
-          data.status && (data.snapshot ? " · " : "") + data.status.message,
-        ],
+        role: "status", className: "starry-role-use-status" + (props.detailed ? " is-detailed" : ""),
+        children: [version, message].filter(Boolean).join(" · "),
       });
     }
 
@@ -1885,8 +2277,10 @@ window.__ModuleLoader__.load({
       var [page, setPage] = react.useState(null);
       var [workspace, setWorkspace] = react.useState("");
       var [task, setTask] = react.useState(null);
+      var [targets, setTargets] = react.useState([]);
       var running = react.useRef(false);
       var request = react.useRef(null);
+      var batchActive = react.useRef(null);
       async function run(action) {
         if (running.current) return;
         running.current = true;
@@ -1926,8 +2320,57 @@ window.__ModuleLoader__.load({
           ? Array.from(new Map(previous.concat(result.items).map(item => [item.id, item])).values()) : result.items);
         setCursor(result.nextCursor);
         setPage(result);
-        if (result.mode === "online" && result.sourceTitle) props.onSourceTitle?.(result.sourceTitle);
         setTask(null);
+      }
+      async function prepareBatch(snapshotId, previous) {
+        var selected = previous ? previous.filter(entry => entry.previewRequired).map(entry => entry.row)
+          : props.recoveryCandidates.filter(row => targets.includes(row.id));
+        if (!selected.length) return;
+        var batch = { cancelled: false, current: null };
+        batchActive.current = batch;
+        var entries = previous ? [...previous] : [];
+        try {
+          for (var [index, row] of selected.entries()) {
+            var id = window.crypto.randomUUID();
+            batch.current = id;
+            progress({ message: "正在检查 " + row.label + "（" + (index + 1) + "/" + selected.length + "）…" });
+            var result = await awaitRoleOperation({ action: "start", kind: "update", requestId: id,
+              sourceId: row.id, snapshotId: snapshotId, recoveryOnly: true }, progress);
+            if (batch.cancelled || result.status !== "prepared" || !result.snapshotId
+              || (snapshotId && result.snapshotId !== snapshotId)) {
+              throw new Error("批量恢复未准备完成");
+            }
+            snapshotId = result.snapshotId;
+            var entry = { row: row, id: id, preview: result };
+            if (previous) entries[entries.findIndex(item => item.row.id === row.id)] = entry;
+            else entries.push(entry);
+          }
+          setTask({ batch: entries, message: previous ? "预览已更新，请核对后再次确认恢复。" : null });
+        } catch (error) {
+          if (!previous) throw error;
+          setTask({ batch: entries, message: error.message, error: true });
+        } finally { batchActive.current = null; }
+      }
+      async function applyBatch(entries) {
+        var failed = [], completed = 0;
+        for (var entry of entries) {
+          try {
+            progress({ message: "正在恢复 " + entry.row.label + "…" });
+            var result = await awaitRoleOperation({ action: "apply", requestId: entry.id }, progress);
+            if (result.status === "prepared") {
+              failed.push({ ...entry, error: "角色版本需要重新预览并确认", previewRequired: true });
+              continue;
+            }
+            if (result.status !== "committed") throw new Error("恢复未确认");
+            completed += 1;
+            roleChanged(entry.row.id);
+            setTargets(previous => previous.filter(id => id !== entry.row.id));
+          } catch (error) {
+            failed.push({ ...entry, error: error.message, previewRequired: error.code === "preview_required" });
+          }
+        }
+        setTask({ batch: failed, message: "已恢复 " + completed + " 个会话"
+          + (failed.length ? "；" + failed.length + " 个未完成" : "，下个新回合生效。"), error: failed.length > 0 });
       }
       function bookLabel(state) {
         if (!state) return "无";
@@ -1950,9 +2393,8 @@ window.__ModuleLoader__.load({
             : before === after ? after + "；内容或其他配置有变化" : before + " → " + after));
         }));
       }
-      return h("details", { className: "starry-role-progress" },
-        h("summary", null, "角色版本"),
-        h(StarryRoleUseStatus, { sessionId: props.sessionId, active: true }),
+      return h("section", { "aria-label": props.newOnly ? "新建角色会话" : "角色版本" },
+        h(StarryRoleUseStatus, { sessionId: props.sessionId, active: true, detailed: true }),
         !props.newOnly && h("button", { disabled: task?.busy || page?.mode === "offline", onClick: function () { void run(function () { return prepare(undefined, false); }); } }, "准备最新版本"),
         h("button", { disabled: task?.busy, onClick: function () { void run(function () { return list(""); }); } },
           page ? "刷新版本" : "查看已有版本"),
@@ -1969,20 +2411,56 @@ window.__ModuleLoader__.load({
           return h("option", { key: item.workspaceId, value: item.workspaceId }, item.title || item.path);
         }))),
         props.newOnly && h("button", { disabled: task?.busy || page?.mode === "offline", onClick: function () { void run(function () { return prepare(undefined, true); }); } }, "用最新版新建"),
+        !props.newOnly && props.recoveryCandidates?.length > 0 && h("fieldset", {
+          disabled: task?.busy || Boolean(task?.batch?.length),
+        }, h("legend", null, "批量恢复此角色的旧会话"),
+        h("p", null, "原快照无法核实的会话可选择一个可用版本。已有可用版本的会话不会被替换。"),
+        h("button", { type: "button", onClick: function () {
+          setTargets(targets.length === props.recoveryCandidates.length ? [] : props.recoveryCandidates.map(row => row.id));
+        } }, targets.length === props.recoveryCandidates.length ? "取消全选" : "全选"),
+        props.recoveryCandidates.map(row => h("label", { key: row.id }, h("input", {
+          type: "checkbox", checked: targets.includes(row.id), onChange: function (event) {
+            setTargets(event.target.checked ? targets.concat(row.id) : targets.filter(id => id !== row.id));
+          },
+        }), row.label)),
+        h("button", { type: "button", disabled: !targets.length || page?.mode === "offline",
+          onClick: function () { void run(function () { return prepareBatch(undefined); }); },
+        }, "预览用最新版批量恢复")),
         versions.map(function (version) {
-          return h("div", { key: version.id },
+          return h("div", { key: version.id, className: "starry-config-version-row" },
             h("span", { title: version.id }, ["角色卡保存版 " + version.characterVersion,
               "快照 " + version.id.slice(0, 10), version.id === page?.activeId ? "此会话正在使用" : null,
               version.createdAt ? new Date(version.createdAt).toLocaleString() : null,
               version.offlineUntil ? "可离线至 " + new Date(version.offlineUntil).toLocaleString()
                 : version.cached ? "本机有缓存" : null].filter(Boolean).join(" · ")),
-            h("button", { disabled: task?.busy, onClick: function () { void run(async function () {
-              await navigator.clipboard.writeText(version.id);
-              setTask({ message: "已复制快照 ID" });
-            }); } }, "复制快照 ID"),
-            h("button", { disabled: task?.busy, onClick: function () { void run(function () { return prepare(version.id, true); }); } }, "用此版新建"),
-            !props.newOnly && h("button", { disabled: task?.busy, onClick: function () { void run(function () { return prepare(version.id, false); }); } }, "准备应用"));
+            h("button", { disabled: task?.busy, onClick: function () {
+              void run(function () { return prepare(version.id, Boolean(props.newOnly)); });
+            } }, props.newOnly ? "用此版新建" : "预览并应用"),
+            h(StarryMenu, { label: "保存版 " + version.characterVersion + "：更多操作", disabled: task?.busy, items: [
+              { label: "复制快照 ID", run: () => { void run(async function () {
+                await navigator.clipboard.writeText(version.id);
+                setTask({ message: "已复制快照 ID" });
+              }); } },
+              !props.newOnly && { label: "用此版新建", run: () => { void run(function () { return prepare(version.id, true); }); } },
+              !props.newOnly && targets.length > 0 && { label: "预览批量恢复", disabled: Boolean(task?.batch?.length),
+                run: () => { void run(function () { return prepareBatch(version.id); }); } },
+            ] }));
         }),
+        task?.batch?.length > 0 && h("div", null,
+          h("h3", null, "恢复为角色卡保存版 " + task.batch[0].preview.characterVersion),
+          h("p", null, "旧快照未认证。确认后将保留每条会话的聊天记录、工作区和本地配置。"),
+          task.batch.map(entry => h("details", { key: entry.id }, h("summary", null, entry.row.label,
+            entry.error && "：" + entry.error),
+          h("strong", null, "世界书及绑定"), changes(entry.preview.books, bookLabel, false),
+          h("strong", null, "角色 Skill"), changes(entry.preview.skills, skillLabel, false),
+          entry.preview.unavailable?.map(item => h("p", { key: item.id }, "可选 Skill「" + item.name + "」将停用：" + item.reason)))),
+          task.batch.some(entry => entry.previewRequired)
+            ? h("button", { onClick: function () {
+              void run(function () { return prepareBatch(task.batch[0].preview.snapshotId, task.batch); });
+            } }, "重新预览失效的会话")
+            : h("button", { onClick: function () { void run(function () { return applyBatch(task.batch); }); } },
+              task.error ? "重试未完成的会话" : "确认恢复 " + task.batch.length + " 个会话"),
+          h("button", { onClick: function () { setTask(null); } }, "返回版本列表")),
         task?.preview && h("div", null,
           h("p", null, (task.preview.currentVersion ? "角色卡保存版 " + task.preview.currentVersion : "历史版本未认证")
             + " → 保存版 " + task.preview.characterVersion),
@@ -2006,9 +2484,11 @@ window.__ModuleLoader__.load({
         task?.message && h("p", { role: task.error ? "alert" : "status" }, task.message),
         task?.authorizationUrl && h(StarryConsent, { url: task.authorizationUrl, origin: new URL(readWebUrl()).origin,
           onClose: function () {
-            var current = request.current;
+            var batch = batchActive.current;
+            if (batch) batch.cancelled = true;
+            var id = batch ? batch.current : request.current?.id;
             request.current = null;
-            if (current && cancelRoleConversation) void cancelRoleConversation(current.id).catch(function (error) {
+            if (id && cancelRoleConversation) void cancelRoleConversation(id).catch(function (error) {
               setTask({ message: error.message, error: true });
             });
           }, onError: function (error) { setTask({ message: error.message, error: true }); } }));
@@ -2019,6 +2499,11 @@ window.__ModuleLoader__.load({
       var summary = useRoleSummary(props.sessions, sessionId);
       var target = appearance(summary);
       var enabled = useBackgroundPreference(sessionId);
+      var entry = react.useSyncExternalStore(function (listener) {
+        rolePageListeners.add(listener);
+        return function () { rolePageListeners.delete(listener); };
+      }, function () { return rolePageEntry; });
+      var mode = props.back && entry?.sessionId === sessionId ? entry.mode : "detail";
       react.useEffect(function () {
         if (props.active) return function () { signalBackgroundChange(sessionId); };
       }, [sessionId, props.active]);
@@ -2033,16 +2518,45 @@ window.__ModuleLoader__.load({
             : "当前会话未关联角色。请从 Starry 角色详情页开始角色对话。",
         })],
       });
+      if (mode === "new") return react.createElement("div", { className: "starry-role-manager" },
+        react.createElement("header", null, react.createElement("h2", null, "新建角色会话"),
+          configButton("返回角色详情", function () { selectRolePage(props.layout, props.sessions, sessionId, "detail"); })),
+        react.createElement(StarryRoleManagement, {
+          sessionId: sessionId, sessions: props.sessions, workspaces: props.workspaces,
+          target: target, newOnly: true,
+        }));
       return reactJsxRuntime.jsx(StarryWebPage, {
         path: characterPath(target), focused: true, label: "Starry", active: props.active,
         toolbarAction: [back, reactJsxRuntime.jsx(StarryRoleUseStatus, {
           sessionId: props.sessionId, active: props.active,
+        }), reactJsxRuntime.jsx("button", {
+          type: "button", onClick: function () { selectConfigPage(props.layout, props.sessions, sessionId, "role"); },
+          children: target.pendingRecovery ? "恢复角色版本" : "版本管理",
         }), reactJsxRuntime.jsx("button", {
           type: "button", "aria-pressed": enabled[0],
           onClick: function () { enabled[1](!enabled[0]); },
           children: "显示会话背景",
         })].filter(Boolean),
       });
+    }
+
+    function StarryRoleManagement(props) {
+      var h = react.createElement;
+      var list = react.useSyncExternalStore(
+        listener => props.sessions.subscribe(listener), () => props.sessions.getSnapshot());
+      var workspaces = react.useSyncExternalStore(
+        listener => props.workspaces.subscribe(listener), () => props.workspaces.getSnapshot());
+      var target = props.target;
+      var candidates = list.ids.flatMap(function (id) {
+        var row = list.byId[id], role = appearance(row);
+        return role?.pendingRecovery && role.id === target.id && role.backendId === target.backendId
+          && role.accountId === target.accountId && !workspaces.archivedSessionIds.includes(id)
+          ? [{ id: id, label: roleSessionTitle(row) + (row.updatedAt ? " · " + new Date(row.updatedAt).toLocaleString() : "") }]
+          : [];
+      });
+      return h("div", { className: "starry-config-versions" },
+        h(StarryRoleVersions, { sessionId: props.sessionId, newOnly: props.newOnly,
+          workspaces: workspaces.items, recoveryCandidates: candidates }));
     }
 
     function StarryWindowLayer(props) {
@@ -2101,7 +2615,8 @@ window.__ModuleLoader__.load({
           // React 18 forwards this boolean HTML attribute as an unknown string.
           inert: open ? undefined : "",
           children: reactJsxRuntime.jsx(StarryRolePageContent, {
-            key: retained[0], sessionId: retained[0], sessions: props.sessions,
+            key: retained[0], sessionId: retained[0], sessions: props.sessions, workspaces: props.workspaces,
+            layout: props.layout,
             back: fallback ? props.back : null, active: Boolean(open),
           }),
         }), frame[0]) : null,
@@ -2342,8 +2857,6 @@ window.__ModuleLoader__.load({
       });
       var watermark = react.useState(5);
       var showDrafts = react.useState(false);
-      var pending = react.useState(null);
-      var showOptions = react.useState(false);
       var searching = Boolean(props.query && props.query.trim());
       var recentId;
       try { recentId = window.localStorage.getItem(ROLE_LAST_OPEN + group.key); } catch (_) { /* storage unavailable */ }
@@ -2421,24 +2934,8 @@ window.__ModuleLoader__.load({
           : ++count <= limit;
       });
       var hidden = Math.max(0, count - limit);
-      var task = pending[0];
-      async function create() {
-        if (task && !task.error) return;
-        var requestId = task && task.error && !cancelledConversations.has(task.requestId)
-          ? task.requestId : window.crypto.randomUUID();
-        expanded[1](true);
-        pending[1]({ requestId: requestId, message: "正在准备角色…" });
-        try {
-          if (!createRoleConversationFromSession) throw new Error("DSH 会话服务尚未准备好");
-          await createRoleConversationFromSession(sourceSession.id, requestId, async function (progress) {
-            pending[1]({ requestId: requestId, message: progress.message,
-              authorizationUrl: progress.authorizationUrl });
-          });
-          expanded[1](true);
-          pending[1](null);
-        } catch (error) {
-          pending[1]({ requestId: requestId, message: error.message || "角色准备失败", error: true });
-        }
+      function openRole(id, mode) {
+        props.onOpenRole(id, mode);
       }
       return reactJsxRuntime.jsxs("details", {
         className: "starry-role-group", open: searching || expanded[0],
@@ -2465,60 +2962,52 @@ window.__ModuleLoader__.load({
               reactJsxRuntime.jsxs("span", { className: "starry-role-actions",
                 onClick: function (event) { event.stopPropagation(); event.preventDefault(); },
                 children: [
-                  group.identity && canCreate && reactJsxRuntime.jsx("button", { type: "button", className: "starry-role-menu",
+                  group.identity && sourceSession && canCreate && !props.archived.has(sourceSession.id)
+                    && reactJsxRuntime.jsx("button", { type: "button", className: "starry-role-menu",
                     title: "新建会话", "aria-label": group.title + "：新建会话",
-                    disabled: Boolean(task && !task.error),
-                    onClick: function (event) { event.preventDefault(); event.stopPropagation(); void create(); },
+                    onClick: function (event) { event.preventDefault(); event.stopPropagation(); openRole(sourceSession.id, "new"); },
                     children: reactJsxRuntime.jsx(primitives.IconNewChatOutlineRegular, { size: 14 }),
                   }),
-                  group.identity && reactJsxRuntime.jsx("button", { type: "button", className: "starry-role-menu",
-                    title: "更多角色操作", "aria-label": group.title + "：更多角色操作", "aria-expanded": showOptions[0],
-                    onClick: function (event) { event.preventDefault(); event.stopPropagation(); expanded[1](true); showOptions[1](!showOptions[0]); },
-                    children: "…",
+                  group.identity && sourceSession && props.renderFactorySlot("contextMenu.button", {
+                    target: { kind: "starry-role", value: { key: group.key, sessionId: sourceSession.id } },
+                    className: "starry-role-menu", label: group.title + "：更多角色操作",
                   }),
                 ],
               }),
             ],
           }),
-          showOptions[0] && sourceSession && reactJsxRuntime.jsxs("div", { className: "starry-role-progress", children: [
-            props.onOpenRole && reactJsxRuntime.jsx("button", { type: "button",
-              disabled: props.archived.has(sourceSession.id), onClick: function () { props.onOpenRole(sourceSession.id); },
-              children: "查看角色" }),
-            reactJsxRuntime.jsx(StarryRoleVersions, { sessionId: sourceSession.id, newOnly: true,
-              workspaces: props.workspaceOptions, onSourceTitle: function (title) { props.onSourceTitle(group.key, title); },
-            }, sourceSession.id),
-          ] }),
           reactJsxRuntime.jsx("div", { className: "starry-role-group-sessions",
             children: visible.map(function (session) {
-              var owner = { sessionId: session.id, displayTitle: session.displayTitle };
+              var title = roleSessionTitle(session);
+              var owner = { sessionId: session.id, displayTitle: title };
               var workspace = group.workspaces.get(session.id);
               var workspaceTitle = workspace
                 ? workspace.displayTitle || workspace.title || workspace.path
                 : "工作区待修复";
               return reactJsxRuntime.jsxs("div", {
-                className: "starry-role-row", title: session.displayTitle,
+                className: "starry-role-row", title: title,
                 "data-pinned": props.pinned.has(session.id),
                 "data-archived": props.archived.has(session.id),
                 "aria-current": session.id === (active && active.id) ? "page" : undefined,
                 children: [
                   reactJsxRuntime.jsx("button", {
-                    type: "button", className: "starry-role-title",
+                    type: "button", className: "starry-role-title", title: title + " · " + workspaceTitle,
                     disabled: props.archived.has(session.id),
                     onClick: function () {
                       if (props.archived.has(session.id)) return;
                       try { window.localStorage.setItem(ROLE_LAST_OPEN + group.key, session.id); } catch (_) { /* still open */ }
                       props.onOpen(session.id);
                     },
-                    children: [session.displayTitle, workspaceTitle && reactJsxRuntime.jsx("small", {
-                      className: "starry-role-time", title: workspace?.path || session.cwd, children: " · " + workspaceTitle,
-                    }, "workspace")],
+                    children: [title, appearance(session)?.pendingRecovery && reactJsxRuntime.jsx("small", {
+                      className: "starry-role-recovery-label", children: " · 待恢复",
+                    }, "recovery")],
                   }),
                   reactJsxRuntime.jsxs("span", {
                     className: "starry-role-actions",
                     onClick: function (event) { event.stopPropagation(); },
                     children: props.renderFactorySlot("contextMenu.button", {
                       target: { kind: "session", value: owner },
-                      label: session.displayTitle + "：更多操作", className: "starry-role-menu",
+                      label: title + "：更多操作", className: "starry-role-menu",
                     }),
                   }),
                   reactJsxRuntime.jsx("span", { className: "starry-role-slot", style: { order: -1 },
@@ -2543,19 +3032,6 @@ window.__ModuleLoader__.load({
             className: "starry-role-overflow", "aria-expanded": hidden === 0,
             onClick: function () { watermark[1](hidden === 0 ? required : hidden <= 5 ? Infinity : limit + 5); },
             children: hidden === 0 ? "收起会话" : "展开剩余 " + hidden + " 个会话",
-          }) : null,
-          task ? reactJsxRuntime.jsx("p", { className: "starry-role-progress",
-            role: task.error ? "alert" : "status", children: task.message }) : null,
-          task && task.authorizationUrl ? reactJsxRuntime.jsx(StarryConsent, {
-            url: task.authorizationUrl, origin: new URL(readWebUrl()).origin,
-            key: task.authorizationUrl,
-            onClose: function () {
-              pending[1]({ requestId: task.requestId, message: "角色准备已取消", error: true });
-              if (cancelRoleConversation) void cancelRoleConversation(task.requestId).catch(function (error) {
-                pending[1]({ requestId: task.requestId, message: error.message, error: true });
-              });
-            },
-            onError: function (error) { pending[1]({ requestId: task.requestId, message: error.message, error: true }); },
           }) : null,
         ],
       });
@@ -2621,7 +3097,7 @@ window.__ModuleLoader__.load({
             if (props.archivedFilter === "only" && !isArchived
               || props.archivedFilter === "default" && isArchived) return false;
             return !query || !session.blank && (
-              [session.id, session.displayTitle, group.title, group.source, session.cwd]
+              [session.id, roleSessionTitle(session), group.title, group.source, session.cwd]
                 .some(function (text) { return typeof text === "string" && text.toLowerCase().includes(query); })
               || props.contentMatches && props.contentMatches.has(session.id));
           }) });
@@ -2643,7 +3119,7 @@ window.__ModuleLoader__.load({
           reactJsxRuntime.jsx("div", { className: "starry-role-rows",
             children: groups.map(function (group) {
               return reactJsxRuntime.jsx(StarryRoleGroup,
-                Object.assign({}, props, { group: group, pinned: pinned, archived: archived, workspaceOptions: workspaceSnapshot.items,
+                Object.assign({}, props, { group: group, pinned: pinned, archived: archived,
                   activity: activity, panelActive: panelActive, onSourceTitle: rememberTitle }), group.key);
             }),
           }),
@@ -2934,7 +3410,7 @@ window.__ModuleLoader__.load({
           };
         });
       });
-      ctx.inject(["slots", "sessions", "uiWorkspace", "layout"], function (roleCtx) {
+      ctx.inject(["slots", "sessions", "uiWorkspace", "layout", "workspaces"], function (roleCtx) {
         var sessions = roleCtx.sessions.list;
         var selection = roleCtx.uiWorkspace.selection;
         var view = createRoleViewSeat();
@@ -2949,27 +3425,92 @@ window.__ModuleLoader__.load({
             inject: function (sessionId) { return { sessionId: sessionId, view: view }; },
           }, StarryRoleView);
         });
+        roleCtx.slots.inject("conversation.composer", function () {
+          return roleCtx.slots.register({ name: "conversation.composer", priority: -5,
+            select: function (owner) {
+              return !owner.pendingInteraction && appearance(sessions.getSnapshot().byId[owner.sessionId])?.pendingRecovery
+                ? { sessionId: owner.sessionId } : null;
+            },
+            inject: function (sessionId) {
+              return { onRestore: function () { selectConfigPage(roleCtx.layout, sessions, sessionId, "role"); } };
+            },
+          }, function (props) {
+            return react.createElement("div", { className: "starry-recovery-composer" },
+              react.createElement("span", { role: "status" }, "聊天记录仍可查看。恢复角色版本后即可继续对话。"),
+              configButton("恢复角色版本", props.onRestore));
+          });
+        });
         roleCtx.slots.inject("conversation.view", function () {
           return roleCtx.slots.register({ name: "conversation.view", id: CONFIG_PANEL,
             label: function () { return "对话配置"; }, order: 21,
-            inject: function (sessionId) { return { sessionId: sessionId, sessions: roleCtx.sessions }; },
+            inject: function (sessionId) { return { sessionId: sessionId, sessions: roleCtx.sessions,
+              workspaces: roleCtx.workspaces }; },
           }, StarryConfigSeat);
+        });
+        roleCtx.slots.inject("conversation.session.header", function () {
+          var native = roleCtx.slots.entriesOfSlot("conversation.session.header")[0];
+          if (!native) return;
+          // Reuse the header's session store and injected selectView callback.
+          // This invisible contribution adds no button or replacement header.
+          return roleCtx.slots.register({ name: "conversation.session.header.utilities", id: "starry-config-navigation",
+            store: native.store,
+            inject: function (sessionId, actions) {
+              return { sessionId: sessionId, selectView: native.inject(sessionId, actions).selectView };
+            },
+          }, StarryConfigNavigation);
         });
         roleCtx.slots.inject("main", function () {
           return roleCtx.slots.register({ name: "main", key: CONFIG_PANEL,
             inject: function () { return { selection: selection, sessions: roleCtx.sessions,
+              workspaces: roleCtx.workspaces,
               back: function () { roleCtx.layout.selectPanel(null); } }; },
           }, StarryBlankConfigSeat);
         });
         roleCtx.slots.inject("shell.overlay", function () {
           return roleCtx.slots.register({ name: "shell.overlay", id: "starry-role-backdrop",
-            inject: function () { return { selection: selection, sessions: sessions, view: view,
+            inject: function () { return { selection: selection, sessions: sessions, view: view, workspaces: roleCtx.workspaces.list,
+              layout: roleCtx.layout,
               back: function () { roleCtx.layout.selectPanel(null); } }; },
           }, StarryWindowLayer);
         });
       });
       ctx.inject(["sessions", "workspaces", "uiWorkspace"], function (sidebarCtx) {
         sidebarCtx.inject(["contextMenus"], function (menuCtx) {
+          function roleGroup(target) {
+            return roleIdentityGroups(sidebarCtx.sessions.list.getSnapshot(),
+              sidebarCtx.workspaces.list.getSnapshot(), new Set(), new Map())
+              .find(group => group.identity && group.key === target.key);
+          }
+          function roleSource(target) {
+            var group = roleGroup(target);
+            return group?.sessions.find(session => session.id === target.sessionId);
+          }
+          menuCtx.slots.inject("contextMenu.icon", function* () {
+            for (var entry of [
+              ["starry.role.detail", primitives.IconEyeOutlineRegular],
+              ["starry.role.versions", primitives.IconLayersOutlineRegular],
+            ]) yield menuCtx.slots.register({ name: "contextMenu.icon", key: entry[0] }, entry[1]);
+          });
+          menuCtx.effect(function () {
+            return menuCtx.contextMenus.register({
+              id: "starry.role.actions", target: "starry-role", order: 50,
+              observe: () => [sidebarCtx.sessions.list, sidebarCtx.workspaces.list],
+              resolve: function (target) {
+                if (!roleSource(target)) return [];
+                var unavailable = sidebarCtx.workspaces.list.getSnapshot().archivedSessionIds.includes(target.sessionId);
+                return [["detail", "查看角色"], ["versions", "版本管理"]].map(function (entry) {
+                  return { id: entry[0], label: entry[1], disabled: unavailable,
+                    icon: { key: "starry.role." + entry[0] },
+                    run: function () {
+                      if (!roleSource(target)
+                        || sidebarCtx.workspaces.list.getSnapshot().archivedSessionIds.includes(target.sessionId)) return;
+                      sidebarCtx.uiWorkspace.openSession(target.sessionId);
+                      selectRolePage(ctx.layout, sidebarCtx.sessions.list, target.sessionId, entry[0]);
+                    } };
+                });
+              },
+            });
+          });
           ["session", "workspace"].forEach(function (kind) {
             menuCtx.effect(function () {
               return menuCtx.contextMenus.register({
@@ -3008,7 +3549,7 @@ window.__ModuleLoader__.load({
                     if (!isRoleSession(current) || !current.blank
                       || sidebarCtx.workspaces.list.getSnapshot().archivedSessionIds.includes(target.sessionId)) return;
                     sidebarCtx.uiWorkspace.openSession(target.sessionId);
-                    ctx.layout.selectPanel(ROLE_PANEL);
+                    selectRolePage(ctx.layout, sidebarCtx.sessions.list, target.sessionId, "detail");
                   },
                 }, {
                   id: "open-conversation-config", label: "对话配置", disabled: unavailable,
@@ -3017,7 +3558,7 @@ window.__ModuleLoader__.load({
                     if (!isRoleSession(current) || !current.blank
                       || sidebarCtx.workspaces.list.getSnapshot().archivedSessionIds.includes(target.sessionId)) return;
                     sidebarCtx.uiWorkspace.openSession(target.sessionId);
-                    ctx.layout.selectPanel(CONFIG_PANEL);
+                    selectConfigPage(ctx.layout, sidebarCtx.sessions.list, target.sessionId);
                   },
                 }];
               },
@@ -3029,7 +3570,7 @@ window.__ModuleLoader__.load({
             sessions: sidebarCtx.sessions.list, workspaces: sidebarCtx.workspaces.list,
             onSelect: function () { ctx.layout.selectPanel("starry-me"); },
             onOpen: function (id) { sidebarCtx.uiWorkspace.openSession(id); },
-            onOpenRole: function (id) { sidebarCtx.uiWorkspace.openSession(id); ctx.layout.selectPanel(ROLE_PANEL); },
+            onOpenRole: function (id, mode) { sidebarCtx.uiWorkspace.openSession(id); selectRolePage(ctx.layout, sidebarCtx.sessions.list, id, mode); },
           });
         });
       });
