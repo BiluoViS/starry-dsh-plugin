@@ -520,7 +520,7 @@ fail-open 的代价是**用户看不到任何反馈** —— 这正是 `GET /v1/
 - CLI 复用前核对发行清单、四个 SKILL.md、其直接引用的 references 和声明的格式宿主；自动发现不完整目录时安装完整发行，显式覆盖路径不完整时报错。原安装与独立用户配置保留。
 - 全局 Skill 入口的整个按钮和溢出菜单项激活均恢复当前会话选择，包含文字点击与键盘激活；显式菜单及斜杠查看目标保持独立。
 - 通用 client 的 explicit-ID form 继续作为独立协议能力存在，但 DSH 适配器不得调用它。
-- 插件配置包含预算、普通工作区 endpoint discovery/override、timeout 与已注册的 `oauthClientId`（默认 `starry-dsh`）；浏览器设置卡展示普通工作区预算、endpoint override 和健康状态。角色 API origin 来自网页准备意图，并经独立 OAuth 发现及账号身份验证。
+- 插件配置包含预算、普通工作区 endpoint discovery/override、timeout 与已注册的 `oauthClientId`（默认 `starry-dsh`）。DSH 0.2.2-rc.5 原生 `plugins.row.config` 展示普通工作区预算、手动连接和健康状态；宿主只输出 API Key 配置状态，保存仅原子提交编辑的字段。角色 API origin 来自网页准备意图，并经独立 OAuth 发现及账号身份验证。
 - 预算分工：核心守单次注入预算，DSH 管会话压缩，插件不触发跨系统自适应联动。
 - 故障注入只存在于独立服务的开发入口；生产业务 handler 不含测试后门。
 - DSH 的可信 `model` producer 是本步 prompt assembly 的 `variables.model` 快照；插件只透传该值，缺失时 fail-open，绝不猜默认值或读取上一轮 request context。

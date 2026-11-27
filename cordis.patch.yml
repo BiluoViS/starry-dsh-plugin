@@ -2,7 +2,7 @@
 #
 # Binding is intentionally absent. DSH submits workspace context and Starry
 # Gateway is the sole authority that selects the character card and worldbooks.
-# The browser settings card may tune injectRatio and, when discovery is not
+# The native Starry component settings may tune injectRatio and, when discovery is not
 # usable, a baseUrl/apiKey pair. Endpoint overrides stay absent here so secrets
 # are not committed and normal installations use Starry's endpoint.json.
 

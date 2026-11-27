@@ -799,6 +799,7 @@ test("installed desktop runs the owner route with native session services and lo
   state.desktopOffline = true;
   const { code, output, verified } = await runDesktopRoleFixture(t, state);
   assert.equal(code, 0, output);
+  assert.ok(verified.includes("native settings redact, retain and reset the saved Key"));
   assert.ok(verified.includes("source cover is authorized and separate from session selection"));
   assert.ok(verified.includes("native fork preserves the history, workspace and snapshot at its cut"));
   assert.ok(verified.includes("native preview, durable cutover, preserved config and updated Skill"));

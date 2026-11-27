@@ -64,6 +64,7 @@ function loadClient(savedUrl, stored = new Map(), desktop = null, runtime = {}) 
           if (name === "react-dom") return { createPortal: (child, container) => ({ child, container }) };
           if (name === "react/jsx-runtime") return { jsx, jsxs: jsx, Fragment: "Fragment" };
           if (name === "@deepseek-ai/dsh-client-ui-primitives") return {
+            SettingsForm: "native-settings-form", SettingsSecretField: "native-secret-field", SettingsValueField: "native-value-field",
             relativeTime: () => ({ unit: "now", n: 0 }),
             IconTriangleRightFillRegular: "triangle", IconNewChatOutlineRegular: "new-chat",
             IconPinFillRegular: "pin", StateDot: "state-dot",
@@ -144,8 +145,67 @@ test("official sidebar entry and main panel register without settings or remote 
   assert.equal(registrations.get("sidebar.panellist:starry").options.label(), "Starry");
   assert.equal(registrations.get("main:starry").options.key, "starry");
   assert.ok(pendingSettings.some(entry => entry.services.join() === "slots,sessions,uiWorkspace,layout"));
-  assert.equal(registrations.has("settings.plugin.item"), false);
+  assert.equal(registrations.has("plugins.row.config:@starry/dsh-plugin#starry"), false);
   assert.equal(registrations.get("sidebar.panellist:starry-skills").options.label(), "Skill");
+});
+
+test("native Starry row settings keep redacted credentials when saving the budget", async () => {
+  const hooks = [];
+  let cursor = 0;
+  const api = loadClient(null, new Map(), null, { react: {
+    useState: initial => {
+      const index = cursor++;
+      if (!(index in hooks)) hooks[index] = initial;
+      return [hooks[index], next => { hooks[index] = typeof next === "function" ? next(hooks[index]) : next; }];
+    },
+  } });
+  const { registrations, pendingSettings } = registerClient(api);
+  const descriptor = { ns: "starry", revision: 7, secrets: [{ path: ["apiKey"], set: true }] };
+  const mirror = {
+    getSnapshot: () => ({ view: { namespaces: [descriptor] } }),
+    subscribe: () => () => {},
+  };
+  pendingSettings.find(entry => entry.services.join() === "slots,configForms").apply({
+    configForms: { describe: () => mirror },
+  });
+  const entry = registrations.get("plugins.row.config:@starry/dsh-plugin#starry");
+  const writes = [];
+  let accepted = true;
+  const form = {
+    state: { status: "ready", writable: true, revision: 7, value: { injectRatio: 0.7, baseUrl: "https://starry.example" } },
+    async mutate(ops, revision) { writes.push([structuredClone(ops), revision]); return accepted; },
+  };
+  const render = () => {
+    cursor = 0;
+    const page = entry.renderer({ view: "page", form, ...entry.options.inject() });
+    return page.type(page.props);
+  };
+  const field = (tree, id) => tree.props.children.find(child => child?.props.id === id).props;
+  let tree = render();
+  assert.equal(tree.type, "native-settings-form");
+  assert.equal(field(tree, "starry-api-key").configured, true);
+  assert.equal(field(tree, "starry-api-key").text, "");
+  field(tree, "starry-inject-ratio").onEdit("0.5");
+  tree = render();
+  assert.equal(tree.props.state.invalid, false);
+  await tree.props.onSave();
+  assert.deepEqual(writes[0], [[{ op: "set", path: ["injectRatio"], value: 0.5 }], 7]);
+
+  field(render(), "starry-api-key").onEdit("updated-placeholder");
+  field(render(), "starry-base-url").onEdit("https://manual.example");
+  accepted = false;
+  await render().props.onSave();
+  assert.deepEqual(writes[1], [[
+    { op: "set", path: ["baseUrl"], value: "https://manual.example" },
+    { op: "set", path: ["apiKey"], value: "updated-placeholder" },
+  ], 7]);
+  assert.equal(render().props.state.failed, true);
+  assert.equal(field(render(), "starry-api-key").text, "updated-placeholder");
+
+  render().props.children.find(child => child?.props.children === "恢复默认连接").props.onClick();
+  accepted = true;
+  await render().props.onSave();
+  assert.deepEqual(writes[2], [[{ op: "unset", path: ["baseUrl"] }, { op: "unset", path: ["apiKey"] }], 7]);
 });
 
 test("unified Skill view reads a retained session, refreshes and discards late replies after selection changes", async () => {

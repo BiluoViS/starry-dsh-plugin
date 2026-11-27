@@ -29,7 +29,6 @@ import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import z from "@deepseek-ai/schemastery";
 import type { Context } from "@deepseek-ai/cordis";
-import { installSettingsSection, settingsNamespace } from "@deepseek-ai/dsh-settings";
 import {
   DEFAULT_INJECT_RATIO,
   DEFAULT_TIMEOUT_MS,
@@ -86,15 +85,13 @@ export const name = "starry";
  *
  * Optional services are captured in their own injected sub-scopes. Reading a
  * service directly from the outer context is forbidden by current Cordis.
- * `settings` is absent from the top-level declaration for the same reason:
- * `installSettingsSection` opens its own `ctx.inject(["settings"], ...)`
- * sub-scope. Budget measurement reads its inputs defensively and degrades when
- * they are missing.
+ * Settings presentation is mounted in an optional injected scope. Budget
+ * measurement reads its inputs defensively when services are missing.
  */
 export const inject: string[] = [];
 
 /** Settings namespace carrying endpoint, budget, and health configuration. */
-const STARRY_SETTINGS_NAMESPACE = settingsNamespace("starry");
+const STARRY_SETTINGS_NAMESPACE = "starry";
 /**
  * Schema of the Starry settings section (schema defaults → cordis base → user).
  *
@@ -120,7 +117,8 @@ const STARRY_SETTINGS_SCHEMA = z.object({
    * logs that case instead of silently degrading.
    */
   baseUrl: z.string().default(""),
-  apiKey: z.string().default(""),
+  // DSH redacts by field presence. An absent Key must stay absent in the form.
+  apiKey: z.string().role("secret"),
   /**
    * Lexical-recall reach, forwarded to the service per request.
    *
@@ -246,44 +244,49 @@ interface StarrySettings {
   apiKey: string;
 }
 
+type LiveValue<T> = T | { get(): T };
+
 interface StoredStarrySettings {
-  injectRatio?: number;
-  recallMinScore?: number;
-  recallMaxCandidates?: number;
-  baseUrl?: string;
-  apiKey?: string;
+  injectRatio?: LiveValue<number>;
+  recallMinScore?: LiveValue<number>;
+  recallMaxCandidates?: LiveValue<number>;
+  baseUrl?: LiveValue<string>;
+  apiKey?: LiveValue<string>;
+}
+
+function liveValue<T extends string | number>(value: LiveValue<T> | undefined): T | undefined {
+  return value !== null && typeof value === "object" ? value.get() : value;
 }
 
 function resolveSettings(stored: StoredStarrySettings): StarrySettings {
   return {
-    injectRatio: stored.injectRatio ?? DEFAULT_INJECT_RATIO,
-    recallMinScore: stored.recallMinScore ?? -1,
-    recallMaxCandidates: stored.recallMaxCandidates ?? -1,
-    baseUrl: stored.baseUrl ?? "",
-    apiKey: stored.apiKey ?? "",
+    injectRatio: liveValue(stored.injectRatio) ?? DEFAULT_INJECT_RATIO,
+    recallMinScore: liveValue(stored.recallMinScore) ?? -1,
+    recallMaxCandidates: liveValue(stored.recallMaxCandidates) ?? -1,
+    baseUrl: liveValue(stored.baseUrl) ?? "",
+    apiKey: liveValue(stored.apiKey) ?? "",
   };
 }
 
 /** Plugin config schema shown by Cordis tooling / validation. */
 export const Config = z.object({
-  injectRatio: z.number().min(0).max(1).default(DEFAULT_INJECT_RATIO),
+  ...Object.fromEntries(Object.entries(STARRY_SETTINGS_SCHEMA.dict!)
+    .map(([key, schema]) => {
+      Object.assign(schema.meta, { volatile: true });
+      return [key, schema];
+    })),
   oauthClientId: z.string().default("starry-dsh"),
   endpointFile: z.string().default(""),
-  baseUrl: z.string().default(""),
-  apiKey: z.string().default(""),
   timeoutMs: z.number().min(50).max(5000).default(DEFAULT_TIMEOUT_MS),
 });
 
-export interface Config {
+export interface Config extends StoredStarrySettings {
   /** Injection budget ratio (CONTRACT.md §3.5, §9). Default 0.7. */
-  injectRatio?: number;
   oauthClientId?: string;
   /** Override discovery-file path (defaults per platform). */
   endpointFile?: string;
   /** Manual base URL fallback when no discovery file exists. */
-  baseUrl?: string;
   /** Manual key fallback (only with baseUrl). */
-  apiKey?: string;
   /**
    * Resolve call timeout, in ms. Default 2000.
    *
@@ -309,10 +312,7 @@ interface AdapterCtx {
   /**
    * Used only to publish the health reading.
    *
-   * Optional because the whole settings service is: `installSettingsSection`
-   * already tolerates its absence and falls back to the composition entry, so a
-   * deployment without settings keeps injecting — it just has no status bar to
-   * render into.
+   * Optional: headless deployments still read the composition config.
    */
   settings?: {
     update: (ns: unknown, patch: object) => Promise<void>;
@@ -406,21 +406,14 @@ export function apply(ctx: Context, config: Config) {
     });
   }
 
-  // Runtime configuration lives in the `starry` settings namespace
-  // (schema defaults → this cordis entry as base → user settings). The
-  // settings section, when mounted, becomes the live source.
-  // The cordis entry is the composition `base` the settings card resets to,
-  // and live settings override it without changing binding authority.
-  const entry: StarrySettings = resolveSettings(config);
-  let readSection: () => StarrySettings = () => entry;
-  installSettingsSection(ctx, STARRY_SETTINGS_NAMESPACE, STARRY_SETTINGS_SCHEMA, entry, {
-    setSource: (current) => {
-      const live = current as () => StoredStarrySettings;
-      readSection = () => resolveSettings(live());
-    },
-    onChange: () => {},
+  // rc.5 keeps volatile Config references live across profile edits.
+  const source = () => resolveSettings(config);
+  void ctx.inject(["settings"], settingsCtx => {
+    const settings = (settingsCtx as unknown as {
+      settings: { configure(policy: { auto: boolean }, owner: unknown): () => void };
+    }).settings;
+    settingsCtx.effect(() => settings.configure({ auto: false }, ctx.fiber));
   });
-  const source = () => readSection();
 
   const discovery = new EndpointDiscovery(
     config.endpointFile ? [config.endpointFile] : undefined,
@@ -513,6 +506,7 @@ export function apply(ctx: Context, config: Config) {
         message: "no endpoint published",
         checkedAt: Date.now(),
       });
+      await publishBindings({ state: "unknown", checkedAt: Date.now() });
       return;
     }
     const health = await checkHealth({
@@ -1181,15 +1175,7 @@ export function apply(ctx: Context, config: Config) {
     effect.call(ctx, () => () => clearInterval(healthTimer));
   }
 
-  // NO RETURN VALUE. Cordis treats whatever `apply` returns as the plugin's
-  // disposer and runs the fiber's teardown path against it, which retracts
-  // every effect installed here — including `settings.register("starry")`,
-  // whose registration IS a `ctx.effect`. Returning even an empty cleanup
-  // function therefore unregisters the namespace moments after `apply`
-  // finishes: `describe()` stops listing `starry`, and the browser's settings
-  // scope reports the namespace as `unavailable` forever. Listeners and
-  // effects are already disposed with the fiber, so there is nothing to
-  // return.
+  // The host owns this fiber's effects and listeners; apply returns no disposer.
 }
 
 /**
@@ -1246,7 +1232,7 @@ let warnedPartialOverride = "";
  *
  * Precedence — settings, then cordis config, then discovery:
  *
- *   1. settings (`~/.dsh/settings.yaml`) — editable in the UI, takes effect on
+ *   1. active profile edits — editable in the UI, take effect on
  *      the next request with no restart, so it wins over the file that needs one.
  *   2. cordis config (`cordis.patch.yml`) — set by whoever provisioned the
  *      profile; still honoured, just overridable without editing YAML.
@@ -1269,7 +1255,7 @@ export function resolveEndpoint(
 ): { baseUrl: string; apiKey: string } | null {
   for (const [source, baseUrl, apiKey] of [
     ["settings", resolved.baseUrl, resolved.apiKey],
-    ["config", config.baseUrl ?? "", config.apiKey ?? ""],
+    ["config", liveValue(config.baseUrl) ?? "", liveValue(config.apiKey) ?? ""],
   ] as const) {
     const hasUrl = baseUrl.trim().length > 0;
     const hasKey = apiKey.trim().length > 0;

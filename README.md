@@ -272,15 +272,12 @@ on restart. Signing out, changing accounts, revoking the Web session under
 the whole guest partition or grant the role reader any Web permissions.
 Availability requires the coordinated Starry Web and Go API release.
 
-The browser settings card exposes `injectRatio`, `baseUrl`, and `apiKey`, plus connection health. It loads in a separate service scope, so an unavailable settings card does not block the webpage panel. DSH keeps third-party settings namespaces behind an allowlist; to expose the card on a local installation:
-
-```bash
-node "$STARRY/scripts/expose-settings-card.mjs"
-# revert
-node "$STARRY/scripts/expose-settings-card.mjs" --revert
-```
-
-A DSH upgrade can replace that allowlist patch; re-run the helper if the card disappears. Binding is never configured in this card—it belongs in Starry Gateway.
+In DSH 0.2.2-rc.5, open **Plugins → Starry → Configure** on the Starry
+component row. The native page shows connection health and edits the injection
+budget and optional manual endpoint. DSH reports only whether an API Key is set.
+Leave the Key field blank to keep it, or use **恢复默认连接** to restore both
+connection fields to their inherited defaults. Manage resource bindings in
+Starry Gateway.
 
 ## Health states
 

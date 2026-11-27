@@ -161,15 +161,9 @@ dsh web --dump-config | grep -A2 "id: starry"
 STARRY="$HOME/.dsh/profiles/web/node_modules/@starry/dsh-plugin"
 ```
 
-若要显示 Starry 的设置/健康卡，可选择性开放 settings namespace：
-
-```bash
-node "$STARRY/scripts/expose-settings-card.mjs"
-# 回滚
-node "$STARRY/scripts/expose-settings-card.mjs" --revert
-```
-
-该补丁只开放设置卡，不增加绑定 UI。DSH 升级可能覆盖补丁。
+DSH 0.2.2-rc.5 中，从「插件 → Starry → Starry 组件的配置」打开预算和连接设置。
+此页由原生 `plugins.row.config` 接入，无需宿主补丁；API Key 只显示配置状态。
+绑定管理在 Starry 网关。
 
 ## 3. 重启
 
@@ -237,7 +231,7 @@ npm test
 `peerDependencies.react: ^18.2.0` 是真实宿主契约，不是历史残留：
 
 - 浏览器半 `client/index.js:32-33` 运行时同步 `require("react/jsx-runtime")` 与 `require("react")`；
-- 设置卡全程使用 `react.useState/useEffect`（`client/index.js:322-355`）与 `jsx/jsxs` 运行时；
+- 设置页和侧栏组件使用 React hooks 与 `jsx/jsxs` 运行时；
 - DSH web 宿主通过 `dsh.client.inject` 注入 `@deepseek-ai/dsh-client-ui-*`，其自身即 React 18 应用。
 
 删除该 peer 会让 npm 不声明宿主必须提供 React，安装期失去版本对齐。
@@ -269,9 +263,9 @@ npm test
 - 当前 Cordis 禁止从未声明依赖的外层 context 读取 service。可选的
   `settings`、`workspaces`、`tokenMeter` 分别用 `ctx.inject` 子作用域捕获，
   不把它们升级为顶层必需依赖阻塞插件。浏览器设置卡同样用独立子作用域。
-- `apply` 不得返回清理函数，否则 Cordis 会立即回收 settings registration。
+- `apply` 不得返回清理函数；注册与清理由 Cordis effect 管理。
 - `module.exports = {...}` 后再写 `exports.x` 会写到另一个对象。
-- 浏览器设置卡通过 `settingsScope` 访问 Host，需要保留 `connection` 与 `remote` 注入。
+- 浏览器设置页用插件管理器传入的 `ConfigPageForm` 原子提交变更。`configForms.describe()` 仅供读取脱敏 Key 的配置状态；未编辑的 Key 不提交。
 - 浏览器角色启动器必须注入 `remote.commands`；`remote` 不包含命名空间的
   依赖声明。用真实 Cordis 验证命令服务的延迟挂载与卸载，普通对象 mock
   不会触发该服务访问门禁。

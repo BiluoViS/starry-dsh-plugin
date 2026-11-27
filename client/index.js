@@ -2,26 +2,9 @@
  * @starry/dsh-plugin — browser half.
  *
  * Registers Starry in the sidebar and renders its webpage in the main panel.
- * Also contributes a card to the settings "Plugin configuration" tab through the
- * official `settings.plugin.item` slot, editing the `starry` settings
- * namespace (`injectRatio`, `baseUrl`, and `apiKey`) that the host side
- * registers and reads. Binding selection belongs exclusively to Starry Gateway.
+ * Contributes the Starry row configuration in the native plugin manager.
+ * Binding selection belongs exclusively to Starry Gateway.
  * Written as a plain CJS module for DSH's `window.__ModuleLoader__`; no build step.
- *
- * CARD CHROME: the slot's container is a `<ul>` of cards, so the entry MUST
- * render an `<li>` wearing the same disclosure chrome as the cards shipped by
- * `@deepseek-ai/dsh-client-ui-settings-plugins` (header naming the plugin,
- * chevron, body, save/discard footer). Those class names are build-time
- * hashes, so this file injects its own equivalent stylesheet rather than
- * borrowing them, and stays visually aligned through the same design tokens.
- *
- * AVAILABILITY: a namespace the deployment does not serve renders NOTHING
- * (official `PluginCard` returns null when `!available`) instead of leaving a
- * bare sentence loose in the tab.
- *
- * Service contracts (from dsh-client-runtime / dsh-client-ui-settings):
- * - ctx.slots.inject(name, () => ctx.slots.register(options, renderer))
- * - ctx.settingsScope.bind({ namespace }) → { getSnapshot, subscribe, set, unset }
  */
 window.__ModuleLoader__.load({
   id: "@starry/dsh-plugin",
@@ -41,26 +24,16 @@ window.__ModuleLoader__.load({
      * materializes a registered-but-cold module recursively, so load order needs
      * no sequencing on our side.
      *
-     * Borrowing `Input` / `Button` (rather than styling our own) is what keeps
-     * this card consistent when the user switches theme or another plugin
+     * Borrowing native form controls is what keeps
+     * the plugin consistent when the user switches theme or another plugin
      * restyles the shell: the controls ARE the host's controls, sharing its
      * token families, focus rings, and disabled treatment, instead of being a
      * lookalike that drifts on the next release.
      */
     var primitives = require("@deepseek-ai/dsh-client-ui-primitives");
-    var Input = primitives.Input;
     var Button = primitives.Button;
 
     var name = "starry-client";
-    /**
-     * `connection` and `remote` are required by the settings sub-scope even
-     * though this file never touches
-     * them: `settingsScope.bind()` resolves the transport through the CALLER's
-     * context (`ctx.get("connection")` for the api, `ctx.get("remote")` for the
-     * forwarded `settings/document-updated` invalidation). Omitting them makes
-     * those lookups fail inside bind, so the scope never reads the Host and the
-     * card stays unavailable forever. The official cards inject the same set.
-     */
     var inject = ["slots", "layout"];
 
     var WEB_URL_KEY = "@starry/dsh-plugin/web-url:v2";
@@ -989,8 +962,7 @@ window.__ModuleLoader__.load({
 
     // #region stylesheet
     /**
-     * Card + field chrome, mirroring the official cards through the same design
-     * tokens. Injected once, tagged so a reload does not stack duplicates.
+     * Starry layout and diagnostic styles. Injected once per document.
      */
     var CSS = [
       ".starry-profile-action{display:flex;align-items:center;gap:10px;width:100%;padding:8px;border:0;border-radius:8px;background:transparent;color:var(--dsw-alias-label-primary);font:inherit;cursor:pointer;text-align:left}",
@@ -1005,6 +977,7 @@ window.__ModuleLoader__.load({
       "@media(hover:hover){.starry-role-add:hover{background:var(--dsw-alias-interactive-bg-hover)}}",
       ".starry-role-section summary::-webkit-details-marker{display:none}",
       ".starry-role-section:not([open])>summary .starry-chevron{transform:rotate(-90deg)}",
+      ".starry-role-section .starry-chevron{color:var(--dsw-alias-label-tertiary);flex:none;transition:transform .16s}",
       ".starry-role-group>summary,.starry-role-row{box-sizing:border-box;display:flex;align-items:center;gap:var(--dsh-sidebar-label-gap);min-width:0;height:32px;padding:0 8px;padding-inline-start:calc(var(--dsh-sidebar-row-padding) - var(--dsh-sidebar-paint-inset));border-inline:var(--dsh-sidebar-paint-inset) solid transparent;background-clip:padding-box;border-radius:var(--dsw-radius-md);color:var(--dsw-alias-label-primary);font:inherit;cursor:pointer;list-style:none;user-select:none}",
       ".starry-role-group>summary:hover{background:var(--dsw-alias-interactive-bg-hover)}",
       ".starry-role-slot{flex:none;width:16px;height:20px;display:inline-flex;align-items:center;justify-content:center;color:var(--dsw-alias-label-tertiary)}",
@@ -1085,22 +1058,6 @@ window.__ModuleLoader__.load({
       ".starry-web-address p{flex-basis:100%;margin:0;color:var(--dsw-alias-label-tertiary)}",
       ".starry-web-address [role=alert]{color:var(--dsw-alias-label-error)}",
       ".starry-web-page button:focus-visible,.starry-web-page a:focus-visible,.starry-web-page input:focus-visible{outline:2px solid var(--dsw-alias-brand-primary);outline-offset:2px}",
-      /* card shell */
-      ".starry-card{border:1px solid var(--dsw-alias-border-l2);background:var(--dsw-alias-bg-layer-3);border-radius:12px;list-style:none;transition:border-color .16s,background .16s}",
-      ".starry-card:hover{border-color:var(--dsw-alias-label-dimmed)}",
-      ".starry-card.is-open{background:var(--dsw-alias-bg-layer-2);border-color:var(--dsw-alias-label-dimmed)}",
-      /* header */
-      ".starry-header{appearance:none;width:100%;font:inherit;color:inherit;text-align:left;cursor:pointer;background:0 0;border:0;border-radius:12px;align-items:center;gap:12px;padding:14px 16px;display:flex}",
-      ".starry-header:focus-visible{outline:2px solid var(--dsw-alias-brand-primary);outline-offset:-2px}",
-      ".starry-headtext{flex-direction:column;flex:1;gap:4px;min-width:0;display:flex}",
-      ".starry-name{color:var(--dsw-alias-label-primary);font-size:15px;font-weight:600;line-height:1.4}",
-      ".starry-desc{color:var(--dsw-alias-label-tertiary);font-size:13px;line-height:1.5}",
-      ".starry-pending{white-space:nowrap;background:var(--dsw-alias-bg-module-platform);color:var(--dsw-alias-label-secondary);border-radius:999px;flex:none;padding:1px 8px;font-size:11px;font-weight:500;line-height:17px}",
-      ".starry-chevron{color:var(--dsw-alias-label-tertiary);flex:none;transition:transform .16s}",
-      ".starry-chevron.is-open{transform:rotate(180deg)}",
-      /* body */
-      ".starry-body{border-top:1px solid var(--dsw-alias-border-l2);margin:0 16px;padding-bottom:8px}",
-      ".starry-readonly{color:var(--dsw-alias-label-tertiary);margin:12px 0 0;font-size:12px;line-height:1.5}",
       /* health status bar: a dot plus one line of plain advice */
       ".starry-health{align-items:center;gap:8px;margin:12px 0 0;padding:8px 10px;border:1px solid var(--dsw-alias-border-l2);border-radius:8px;display:flex}",
       ".starry-health-dot{width:8px;height:8px;border-radius:50%;flex:none;background:var(--dsw-alias-label-tertiary)}",
@@ -1109,34 +1066,7 @@ window.__ModuleLoader__.load({
       ".starry-health.is-down .starry-health-dot{background:var(--dsw-alias-label-error)}",
       ".starry-health-text{min-width:0;flex:1;font-size:12px;line-height:1.5}",
       ".starry-health-note{color:var(--dsw-alias-label-tertiary);margin-left:6px}",
-      /* fields */
-      ".starry-field{flex-direction:column;gap:6px;padding:12px 0;display:flex}",
-      ".starry-field+.starry-field{border-top:1px solid var(--dsw-alias-border-l2)}",
-      ".starry-fhead{align-items:center;gap:8px;display:flex}",
-      ".starry-label{min-width:0;color:var(--dsw-alias-label-primary);flex:1;font-size:13px;font-weight:500;line-height:1.5}",
-      ".starry-badges{align-items:center;gap:8px;display:inline-flex}",
-      ".starry-badge{white-space:nowrap;background:var(--dsw-alias-bg-module-platform);color:var(--dsw-alias-label-secondary);border-radius:999px;padding:1px 8px;font-size:11px;font-weight:500;line-height:17px}",
-      ".starry-reset{font:inherit;color:var(--dsw-alias-label-secondary);cursor:pointer;background:0 0;border:none;padding:0;font-size:12px;line-height:1.5}",
-      ".starry-reset:hover:not(:disabled){color:var(--dsw-alias-label-primary)}",
-      ".starry-reset:disabled{cursor:default}",
-      ".starry-input{border:1px solid var(--dsw-alias-border-l2);background:var(--dsw-alias-bg-layer-3);height:34px;font:inherit;color:var(--dsw-alias-label-primary);border-radius:8px;padding:0 12px;font-size:13px;line-height:1.5}",
-      ".starry-input:focus-visible{border-color:var(--dsw-alias-brand-primary);outline:none}",
-      ".starry-input:disabled{color:var(--dsw-alias-label-tertiary);cursor:default}",
-      ".starry-input.is-invalid{border-color:var(--dsw-alias-label-error)}",
-      ".starry-hint{color:var(--dsw-alias-label-tertiary);margin:0;font-size:12px;line-height:1.5}",
-      // Connection block: separated by a rule and a heading rather than a nested
-      // card, so it reads as a subordinate section of the same panel. Colours all
-      // come from the host's alias variables so a theme switch carries over.
-      ".starry-group{margin-top:4px;padding-top:12px;border-top:1px solid var(--dsw-alias-border-l2)}",
-      ".starry-grouphead{color:var(--dsw-alias-label-secondary);margin:0;font-size:12px;font-weight:600;line-height:1.5}",
-      ".starry-groupnote{color:var(--dsw-alias-label-tertiary);margin:2px 0 0;font-size:12px;line-height:1.5}",
-      // The first field inside the group must not draw its own divider: the group
-      // border already provides the separation.
-      ".starry-group .starry-field:first-of-type{border-top:none}",
-      ".starry-hint.is-invalid{color:var(--dsw-alias-label-error)}",
-      /* footer */
-      ".starry-footer{border-top:1px solid var(--dsw-alias-border-l2);justify-content:flex-end;align-items:center;gap:8px;padding:12px 0 4px;display:flex}",
-      ".starry-failed{min-width:0;color:var(--dsw-alias-label-error);flex:1;margin:0;font-size:12px;line-height:1.5}",
+      ".starry-settings-note{margin:0;color:var(--dsw-alias-label-secondary);font-size:12px;line-height:1.5}",
       ".starry-discard,.starry-save{appearance:none;font:inherit;cursor:pointer;border:1px solid #0000;border-radius:8px;padding:5px 14px;font-size:13px;line-height:1.5}",
       ".starry-discard{border-color:var(--dsw-alias-border-l2);color:var(--dsw-alias-label-secondary);background:0 0}",
       ".starry-discard:hover:not(:disabled){color:var(--dsw-alias-label-primary);border-color:var(--dsw-alias-label-dimmed)}",
@@ -1166,22 +1096,13 @@ window.__ModuleLoader__.load({
     }
     // #endregion
 
-    /** Chevron matching the official card affordance. */
-    function Chevron(props) {
+    function Chevron() {
       return reactJsxRuntime.jsx("svg", {
-        className: "starry-chevron" + (props.open ? " is-open" : ""),
-        width: 14,
-        height: 14,
-        viewBox: "0 0 14 14",
-        fill: "none",
-        "aria-hidden": true,
+        className: "starry-chevron", width: 14, height: 14, viewBox: "0 0 14 14", fill: "none", "aria-hidden": true,
         children: reactJsxRuntime.jsx("path", {
-          d: "M3.5 5.25 7 8.75l3.5-3.5",
-          stroke: "currentColor",
-          strokeWidth: 1.4,
-          strokeLinecap: "round",
-          strokeLinejoin: "round"
-        })
+          d: "M3.5 5.25 7 8.75l3.5-3.5", stroke: "currentColor", strokeWidth: 1.4,
+          strokeLinecap: "round", strokeLinejoin: "round",
+        }),
       });
     }
 
@@ -1247,393 +1168,116 @@ window.__ModuleLoader__.load({
       });
     }
 
-    /**
-     * One labelled control: staged text, an override badge with the reset that
-     * clears back to the composition layer, and a hint that turns into the
-     * validation message while the draft is not a value the field accepts.
-     */
-    function Field(props) {
-      var id = "starry-" + props.field;
-      return reactJsxRuntime.jsxs("div", {
-        className: "starry-field",
-        children: [
-          reactJsxRuntime.jsxs("div", {
-            className: "starry-fhead",
-            children: [
-              reactJsxRuntime.jsx("label", {
-                className: "starry-label",
-                htmlFor: id,
-                children: props.label
-              }),
-              props.overridden ? reactJsxRuntime.jsxs("span", {
-                className: "starry-badges",
-                children: [
-                  reactJsxRuntime.jsx("span", { className: "starry-badge", children: "已覆盖" }),
-                  reactJsxRuntime.jsx("button", {
-                    type: "button",
-                    className: "starry-reset",
-                    disabled: props.disabled,
-                    onClick: props.onReset,
-                    children: "重置"
-                  })
-                ]
-              }) : null,
-              // Reveal toggle for masked fields. Rendered as plain text rather
-              // than an icon because the primitives package ships no eye/hide
-              // glyph, and inventing one would look foreign next to the rest.
-              props.onToggleReveal ? reactJsxRuntime.jsx("button", {
-                type: "button",
-                className: "starry-reset",
-                disabled: props.disabled,
-                "aria-pressed": props.revealed ? true : false,
-                onClick: props.onToggleReveal,
-                children: props.revealed ? "隐藏" : "显示"
-              }) : null
-            ]
-          }),
-          reactJsxRuntime.jsx(Input, {
-            id: id,
-            className: props.invalid ? "starry-input is-invalid" : "starry-input",
-            // `type` is passed through so the API key can render masked. Default
-            // stays "text" for every other field.
-            type: props.type || "text",
-            inputMode: props.numeric ? "decimal" : undefined,
-            autoComplete: props.autoComplete,
-            spellCheck: props.type === "password" ? false : undefined,
-            "aria-invalid": props.invalid ? true : undefined,
-            value: props.value,
-            placeholder: props.placeholder || "",
-            disabled: props.disabled,
-            onChange: function (event) { props.onChange(event.target.value); }
-          }),
-          reactJsxRuntime.jsx("p", {
-            className: "starry-hint" + (props.invalid ? " is-invalid" : ""),
-            children: props.invalid ? props.invalidHint : props.hint
-          })
-        ]
-      });
+    var STARRY_SETTINGS = "starry";
+    var SETTINGS_LABELS = {
+      unavailable: "当前无法读取 Starry 设置。", readOnly: "当前设置为只读。",
+      saveFailed: "未能保存设置，请检查当前配置后重试。", save: "保存", saving: "保存中…", discard: "放弃",
+    };
+
+    function StarrySettings(props) {
+      if (props.view === "summary") return "Starry 注入预算、服务连接与网关状态";
+      return reactJsxRuntime.jsx(StarrySettingsForm, { form: props.form, mirror: props.mirror });
     }
 
-
-    /** Read the effective value of one field out of a scope snapshot. */
-    function effective(snap, field, fallback) {
-      var value = snap.value || {};
-      if (value[field] !== undefined && value[field] !== null) return value[field];
-      var base = snap.base || {};
-      if (base[field] !== undefined && base[field] !== null) return base[field];
-      return fallback;
-    }
-
-    /** Whether the user layer carries this field (presence, not value equality). */
-    function isOverridden(snap, field) {
-      var user = snap.user;
-      if (user === null || typeof user !== "object") return false;
-      return Object.prototype.hasOwnProperty.call(user, field);
-    }
-
-
-
-    function seed(snap) {
-      return {
-        injectRatio: String(effective(snap, "injectRatio", DEFAULT_INJECT_RATIO)),
-        baseUrl: String(effective(snap, "baseUrl", "")),
-        apiKey: String(effective(snap, "apiKey", ""))
-      };
-    }
-
-    /** The Starry plugin card: staged drafts over the `starry` namespace. */
-    function StarryCard(props) {
-      var scope = props.scope;
-
-      var openState = react.useState(false);
-      var open = openState[0];
-      var setOpen = openState[1];
-
-      var snapState = react.useState(function () { return scope.getSnapshot(); });
-      var snap = snapState[0];
-      var setSnap = snapState[1];
-      react.useEffect(function () {
-        return scope.subscribe(function () { setSnap(scope.getSnapshot()); });
-      }, [scope]);
-
-      var draftState = react.useState(function () { return seed(scope.getSnapshot()); });
-      var draft = draftState[0];
-      var setDraft = draftState[1];
-
-      // Track which fields the user staged a clear for, so saving lets them
-      // re-inherit the composition layer.
-      var clearedState = react.useState({});
-      var cleared = clearedState[0];
-      var setCleared = clearedState[1];
-
-      var savingState = react.useState(false);
-      var saving = savingState[0];
-      var setSaving = savingState[1];
-
-      var failedState = react.useState(false);
-      var failed = failedState[0];
-      var setFailed = failedState[1];
-
-      // Whether the API key is shown in clear text. Local, transient UI state:
-      // deliberately NOT persisted, so the key goes back to masked on every
-      // reload instead of staying exposed because it was revealed once.
-      var revealState = react.useState(false);
-      var revealKey = revealState[0];
-      var setRevealKey = revealState[1];
-
-      // Re-seed whenever the Host view settles and nothing is staged locally.
-      var stored = seed(snap);
-      var dirty = draft.injectRatio !== stored.injectRatio
-        || draft.baseUrl !== stored.baseUrl
-        || draft.apiKey !== stored.apiKey
-        || Object.keys(cleared).length > 0;
-
-      // A card renders nothing while its namespace is unavailable: a deployment
-      // that does not compose the plugin should show no trace of it.
-      if (snap.status === "unavailable") return null;
-      if (snap.status === "loading") {
-        return reactJsxRuntime.jsx("li", {
-          className: "starry-card",
-          children: reactJsxRuntime.jsx("div", {
-            className: "starry-header",
-            children: reactJsxRuntime.jsxs("span", {
-              className: "starry-headtext",
-              children: [
-                reactJsxRuntime.jsx("span", { className: "starry-name", children: "Starry" }),
-                reactJsxRuntime.jsx("span", { className: "starry-desc", children: "正在读取设置…" })
-              ]
-            })
-          })
-        });
+    function StarrySettingsForm({ form, mirror }) {
+      var descriptor = react.useSyncExternalStore(
+        listener => mirror.subscribe(listener),
+        () => mirror.getSnapshot().view?.namespaces.find(entry => entry.ns === STARRY_SETTINGS),
+      );
+      var snap = form?.state;
+      var values = snap?.value || {};
+      var ready = snap?.status === "ready" && descriptor?.revision === snap.revision;
+      var keyConfigured = descriptor?.secrets?.some(secret =>
+        secret.set && secret.path.length === 1 && secret.path[0] === "apiKey") === true;
+      var [draft, setDraft] = react.useState({});
+      var [saving, setSaving] = react.useState(false);
+      var [failed, setFailed] = react.useState(false);
+      var disabled = !ready || !snap.writable || saving;
+      var ratioText = String(draft.injectRatio === null ? snap?.base?.injectRatio ?? DEFAULT_INJECT_RATIO
+        : draft.injectRatio ?? values.injectRatio ?? DEFAULT_INJECT_RATIO);
+      var ratio = Number(ratioText.trim());
+      var ratioInvalid = draft.injectRatio != null && (!ratioText.trim() || !Number.isFinite(ratio) || ratio < 0 || ratio > 1);
+      var resetConnection = draft.resetConnection === true;
+      var url = String(draft.baseUrl ?? values.baseUrl ?? "").trim();
+      var key = (draft.apiKey || "").trim();
+      var urlChanged = draft.baseUrl !== undefined && url !== (values.baseUrl || "");
+      var editingEndpoint = !resetConnection && (urlChanged || key !== "");
+      var urlMalformed = editingEndpoint && url !== "" && !/^https?:\/\/[^\s]+$/i.test(url);
+      var incomplete = editingEndpoint && Boolean(url) !== Boolean(key || keyConfigured);
+      var ops = [];
+      if (draft.injectRatio === null) ops.push({ op: "unset", path: ["injectRatio"] });
+      else if (draft.injectRatio !== undefined && ratio !== values.injectRatio) {
+        ops.push({ op: "set", path: ["injectRatio"], value: ratio });
+      }
+      if (resetConnection) ops.push({ op: "unset", path: ["baseUrl"] }, { op: "unset", path: ["apiKey"] });
+      else {
+        if (urlChanged) ops.push({ op: "set", path: ["baseUrl"], value: url });
+        if (key) ops.push({ op: "set", path: ["apiKey"], value: key });
       }
 
-      var ratioNumber = Number(draft.injectRatio);
-      var ratioInvalid = draft.injectRatio.trim() !== ""
-        && (!Number.isFinite(ratioNumber) || ratioNumber < 0 || ratioNumber > 1);
-
-      // The endpoint pair is validated as a PAIR, because the host applies it
-      // as one: a base URL without a key (or the reverse) is ignored there, and
-      // fail-open would turn the resulting 401 into a silent "no injection".
-      // Surfacing it here is the difference between a visible mistake and an
-      // invisible one.
-      var urlText = draft.baseUrl.trim();
-      var keyText = draft.apiKey.trim();
-      var urlMalformed = urlText !== "" && !/^https?:\/\/[^\s]+$/i.test(urlText);
-      var urlHalfPair = urlText !== "" && keyText === "";
-      var keyHalfPair = keyText !== "" && urlText === "";
-      var urlInvalid = urlMalformed || urlHalfPair;
-      var invalid = ratioInvalid || urlInvalid || keyHalfPair;
-      var writable = snap.writable !== false;
-      var disabled = !writable || saving;
-
-      var edit = function (patch) {
+      var invalid = ratioInvalid || urlMalformed || incomplete;
+      var edit = (field, text) => {
         setFailed(false);
-        // Functional updates throughout: several fields can be edited or reset
-        // within one render pass (a "reset all" walks every 重置 button), and a
-        // closure-captured `draft` / `cleared` would make each call overwrite the
-        // previous one instead of accumulating — only the last field would stick.
-        setDraft(function (prev) { return Object.assign({}, prev, patch); });
-        // Typing answers for the field: it is no longer a staged clear.
-        setCleared(function (prev) {
-          var next = Object.assign({}, prev);
-          Object.keys(patch).forEach(function (key) { delete next[key]; });
-          return next;
-        });
+        setDraft(previous => Object.assign({}, previous,
+          field === "injectRatio" ? {} : { resetConnection: false }, { [field]: text }));
       };
-
-      var resetField = function (field) {
-        setFailed(false);
-        setCleared(function (prev) {
-          var next = Object.assign({}, prev);
-          next[field] = true;
-          return next;
-        });
-        var base = snap.base || {};
-        var stale = base[field];
-        var patch = {};
-        // Reset re-seeds from the composition base, so the draft falls back in the
-        // base's own shape: the ratio to its numeric default, everything else to
-        // empty text.
-        var fallback = field === "injectRatio" ? DEFAULT_INJECT_RATIO : "";
-        patch[field] = String(stale !== undefined && stale !== null ? stale : fallback);
-        setDraft(function (prev) { return Object.assign({}, prev, patch); });
-      };
-
-      var save = function () {
-        if (invalid || !dirty) return;
+      var discard = () => { setDraft({}); setFailed(false); };
+      var save = async () => {
+        if (disabled || invalid || ops.length === 0) return;
         setSaving(true);
         setFailed(false);
-
-        var writes = [];
-        // A staged clear wins over the draft text for that field.
-        if (cleared.injectRatio) writes.push(scope.unset("injectRatio"));
-        else if (draft.injectRatio !== stored.injectRatio) {
-          writes.push(draft.injectRatio.trim() === ""
-            ? scope.unset("injectRatio")
-            : scope.set("injectRatio", ratioNumber));
-        }
-
-        // Endpoint override. Written trimmed, and cleared with `unset` rather
-        // than an empty string so the stored shape stays absent-means-discovery
-        // instead of accumulating empty keys in the user's settings file.
-        if (cleared.baseUrl) writes.push(scope.unset("baseUrl"));
-        else if (draft.baseUrl !== stored.baseUrl) {
-          writes.push(urlText === "" ? scope.unset("baseUrl") : scope.set("baseUrl", urlText));
-        }
-
-        if (cleared.apiKey) writes.push(scope.unset("apiKey"));
-        else if (draft.apiKey !== stored.apiKey) {
-          writes.push(keyText === "" ? scope.unset("apiKey") : scope.set("apiKey", keyText));
-        }
-
-        Promise.all(writes).then(function () {
-          setSaving(false);
-          setCleared({});
-          // Re-seed from what the Host accepted; it is the only authority.
-          setDraft(seed(scope.getSnapshot()));
-        }).catch(function () {
-          setSaving(false);
+        try {
+          if (await form.mutate(ops, snap.revision)) discard();
+          else setFailed(true);
+        } catch {
           setFailed(true);
-        });
+        } finally {
+          setSaving(false);
+        }
       };
-
-      var discard = function () {
-        setDraft(seed(snap));
-        setCleared({});
-        setFailed(false);
-      };
-
-      var blocked = !dirty || invalid || saving;
-
-      return reactJsxRuntime.jsxs("li", {
-        className: "starry-card" + (open ? " is-open" : ""),
+      var bindings = values.bindings;
+      var bindingStatus = bindings?.state === "noBinding" ? "网关尚未配置资源绑定。"
+        : bindings?.state === "resolved" && bindings.isDefault
+          ? `默认绑定：${bindings.profileName}（${bindings.cards} 张角色卡 / ${bindings.worldbooks} 本世界书）`
+          : null;
+      var fieldProps = { disabled, overriddenLabel: "已覆盖", resetLabel: "重置" };
+      return reactJsxRuntime.jsxs(primitives.SettingsForm, {
+        labels: SETTINGS_LABELS,
+        state: { available: ready, writable: !!snap?.writable, dirty: ops.length > 0 || invalid, invalid, saving, failed },
+        onSave: save, onDiscard: discard,
         children: [
-          reactJsxRuntime.jsxs("button", {
-            type: "button",
-            className: "starry-header",
-            "aria-expanded": open,
-            "aria-label": (open ? "折叠" : "展开") + ": Starry",
-            onClick: function () { setOpen(!open); },
-            children: [
-              reactJsxRuntime.jsxs("span", {
-                className: "starry-headtext",
-                children: [
-                  reactJsxRuntime.jsx("span", { className: "starry-name", children: "Starry" }),
-                  reactJsxRuntime.jsx("span", {
-                    className: "starry-desc",
-                    children: "角色卡与世界书注入，改写每一次 LLM 请求。"
-                  })
-                ]
-              }),
-              dirty ? reactJsxRuntime.jsx("span", {
-                className: "starry-pending",
-                children: "未保存"
-              }) : null,
-              reactJsxRuntime.jsx(Chevron, { open: open })
-            ]
+          reactJsxRuntime.jsx(HealthBar, { health: values.health }),
+          bindingStatus && reactJsxRuntime.jsx("p", { className: "starry-settings-note", children: bindingStatus }),
+          reactJsxRuntime.jsx(primitives.SettingsValueField, {
+            ...fieldProps, id: "starry-inject-ratio", label: "注入预算比例", numeric: true,
+            text: ratioText, invalid: ratioInvalid, overridden: !!snap?.user && Object.hasOwn(snap.user, "injectRatio"),
+            hint: "调低会为对话留出更多空间。", invalidLabel: "请填 0 到 1 之间的数字。",
+            onEdit: text => edit("injectRatio", text), onReset: () => edit("injectRatio", null),
           }),
-          open ? reactJsxRuntime.jsxs("div", {
-            className: "starry-body",
-            children: [
-              reactJsxRuntime.jsx(HealthBar, { health: snap.value && snap.value.health }),
-              !writable ? reactJsxRuntime.jsx("p", {
-                className: "starry-readonly",
-                role: "status",
-                children: "当前部署不接受写入，以下为只读。"
-              }) : null,
-              reactJsxRuntime.jsx(Field, {
-                field: "injectRatio",
-                label: "注入预算比例",
-                hint: "可用余量 = min(0.8, 比例) × 上下文窗口 − 已用估算 − 5%。调低偏向保留对话，调高偏向注入。",
-                invalidHint: "请填 0 到 1 之间的数字。",
-                placeholder: String(DEFAULT_INJECT_RATIO),
-                numeric: true,
-                value: draft.injectRatio,
-                invalid: ratioInvalid,
-                overridden: isOverridden(snap, "injectRatio") || Boolean(cleared.injectRatio),
-                disabled: disabled,
-                onReset: function () { resetField("injectRatio"); },
-                onChange: function (v) { edit({ injectRatio: v }); }
-              }),
-              // Connection block, kept visually separate from the injection
-              // defaults above: these two are not per-session settings and most
-              // users should never touch them.
-              reactJsxRuntime.jsxs("div", {
-                className: "starry-group",
-                children: [
-                  reactJsxRuntime.jsx("p", {
-                    className: "starry-grouphead",
-                    children: "连接（可选）"
-                  }),
-                  reactJsxRuntime.jsx("p", {
-                    className: "starry-groupnote",
-                    children: "留空即自动连接本机 Starry 应用。只有 Starry 跑在别的地址、或自动发现失效时才需要填。两项要一起填。"
-                  }),
-                  reactJsxRuntime.jsx(Field, {
-                    field: "baseUrl",
-                    label: "Starry 地址",
-                    hint: "例如 http://127.0.0.1:44777 。留空＝自动发现（读 Starry 写的 endpoint.json）。",
-                    invalidHint: urlMalformed
-                      ? "请填完整地址，以 http:// 或 https:// 开头。"
-                      : "填了地址就必须填 API Key，否则这两项会被忽略。",
-                    placeholder: "http://127.0.0.1:44777",
-                    value: draft.baseUrl,
-                    invalid: urlInvalid,
-                    autoComplete: "off",
-                    overridden: isOverridden(snap, "baseUrl") || Boolean(cleared.baseUrl),
-                    disabled: disabled,
-                    onReset: function () { resetField("baseUrl"); },
-                    onChange: function (v) { edit({ baseUrl: v }); }
-                  }),
-                  reactJsxRuntime.jsx(Field, {
-                    field: "apiKey",
-                    label: "API Key",
-                    hint: "Starry 应用里生成的 key。在这里填等于手动覆盖自动发现。",
-                    invalidHint: "填了 API Key 就必须填地址，否则这两项会被忽略。",
-                    placeholder: "留空＝自动发现",
-                    // Masked by default; the 显示 toggle above flips it. Stored in
-                    // plain settings either way, so this guards shoulder-surfing
-                    // and screen shares, not storage.
-                    type: revealKey ? "text" : "password",
-                    autoComplete: "off",
-                    value: draft.apiKey,
-                    invalid: keyHalfPair,
-                    revealed: revealKey,
-                    onToggleReveal: function () { setRevealKey(!revealKey); },
-                    overridden: isOverridden(snap, "apiKey") || Boolean(cleared.apiKey),
-                    disabled: disabled,
-                    onReset: function () { resetField("apiKey"); },
-                    onChange: function (v) { edit({ apiKey: v }); }
-                  })
-                ]
-              }),
-              reactJsxRuntime.jsxs("div", {
-                className: "starry-footer",
-                children: [
-                  failed ? reactJsxRuntime.jsx("p", {
-                    className: "starry-failed",
-                    role: "status",
-                    children: "保存未生效，当前部署未接受这些值。"
-                  }) : null,
-                  reactJsxRuntime.jsx("button", {
-                    type: "button",
-                    className: "starry-discard",
-                    disabled: !dirty || saving,
-                    onClick: discard,
-                    children: "放弃"
-                  }),
-                  reactJsxRuntime.jsx("button", {
-                    type: "button",
-                    className: "starry-save",
-                    disabled: blocked,
-                    onClick: save,
-                    children: saving ? "保存中…" : "保存"
-                  })
-                ]
-              })
-            ]
-          }) : null
-        ]
+          reactJsxRuntime.jsx(primitives.SettingsValueField, {
+            ...fieldProps, id: "starry-base-url", label: "Starry 地址",
+            text: resetConnection ? String(snap?.base?.baseUrl ?? "") : String(draft.baseUrl ?? values.baseUrl ?? ""),
+            hint: "默认自动连接本机 Starry；手动连接需要同时配置地址和 API Key。",
+            invalid: urlMalformed || incomplete,
+            invalidLabel: urlMalformed ? "请填以 http:// 或 https:// 开头的完整地址。" : "请同时配置地址和 API Key。",
+            onEdit: text => edit("baseUrl", text),
+          }),
+          reactJsxRuntime.jsx(primitives.SettingsSecretField, {
+            id: "starry-api-key", label: "API Key", disabled,
+            text: draft.apiKey || "", configured: keyConfigured,
+            hint: "留空保留现有密钥。输入新密钥后保存即可替换。",
+            stateLabel: resetConnection ? "待恢复默认连接" : keyConfigured ? "已配置" : "未配置",
+            onEdit: text => edit("apiKey", text),
+          }),
+          (keyConfigured || values.baseUrl) && reactJsxRuntime.jsx(Button, {
+            type: "button", disabled: disabled || resetConnection,
+            onClick: () => {
+              setFailed(false);
+              setDraft(previous => ({ injectRatio: previous.injectRatio, resetConnection: true }));
+            },
+            children: "恢复默认连接",
+          }),
+        ],
       });
     }
 
@@ -1646,6 +1290,43 @@ window.__ModuleLoader__.load({
       return react.useSyncExternalStore(
         function (listener) { return source.subscribe(listener); },
         function () { return source.getSnapshot().byId[sessionId]; });
+    }
+
+    function hydrateRoleSummaries(sessions) {
+      var source = sessions.list, stopped = false, running = false;
+      var attempted = new Set();
+      async function refresh() {
+        if (stopped || running) return;
+        running = true;
+        try {
+          for (;;) {
+            var snapshot = source.getSnapshot();
+            var ids = snapshot.ids.filter(function (id) {
+              var values = snapshot.byId[id]?.projectionValues;
+              return !attempted.has(id) && (!values
+                || !Object.prototype.hasOwnProperty.call(values, "starry.role")
+                || typeof values["starry.role"] === "string"
+                  && !Object.prototype.hasOwnProperty.call(values, "starry.role-appearance"));
+            }).slice(0, 2);
+            if (stopped || !ids.length) break;
+            ids.forEach(function (id) { attempted.add(id); });
+            await Promise.all(ids.map(async function (id) {
+              try { await sessions.refreshProjections(id); }
+              catch (error) { console.warn("Starry role summary read failed:", id, error.message); }
+            }));
+          }
+        } finally { running = false; }
+      }
+      var release = source.subscribe(function () { void refresh(); });
+      var retry = window.setInterval(function () {
+        var snapshot = source.getSnapshot();
+        attempted.forEach(function (id) {
+          if (!snapshot.byId[id] || snapshot.projectionsBySession?.[id]?.state === "error") attempted.delete(id);
+        });
+        void refresh();
+      }, 5000);
+      void refresh();
+      return function () { stopped = true; release(); window.clearInterval(retry); };
     }
 
     function appearance(session) {
@@ -3405,13 +3086,13 @@ window.__ModuleLoader__.load({
             }));
           });
       });
-      ctx.inject(["settingsScope", "connection", "remote"], function (settingsCtx) {
-        var scope = settingsCtx.settingsScope.bind({ namespace: "starry" });
-        settingsCtx.slots.inject("settings.plugin.item", function () {
-          return settingsCtx.slots.register(
-            { name: "settings.plugin.item", id: "starry", order: 100 },
-            function () { return reactJsxRuntime.jsx(StarryCard, { scope: scope }); }
-          );
+      ctx.inject(["slots", "configForms"], function (settingsCtx) {
+        var mirror = settingsCtx.configForms.describe();
+        settingsCtx.slots.inject("plugins.row.config", function () {
+          return settingsCtx.slots.register({
+            name: "plugins.row.config", key: "@starry/dsh-plugin#" + STARRY_SETTINGS,
+            inject: () => ({ mirror }),
+          }, StarrySettings);
         });
       });
     }

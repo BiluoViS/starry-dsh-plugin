@@ -21,7 +21,8 @@ const persistence = await import(host + "dsh-session-persistence-jsonl/lib/index
 const { createUserMessage } = await import(host + "dsh-llm/lib/index.js");
 const { renderPrompt } = await import(host + "dsh-system-prompt/lib/index.js");
 const { SessionProjectionRegistry } = await import(host + "dsh-session-projection/lib/index.js");
-const { apply } = await import("../lib/dsh/index.js");
+const { SettingsForms } = await import(host + "dsh-settings/lib/index.js");
+const { apply, Config } = await import("../lib/dsh/index.js");
 const { PluginOAuth } = await import("../lib/dsh/oauth.js");
 const { accountLibrary } = await import("../lib/dsh/catalog-reader.js");
 const { ROLE_RECORD, ROLE_PROJECTION, conversationRole, roleProjection, roleAppearanceProjection } =
@@ -39,6 +40,49 @@ const fetchRoutes = new Map();
 let measured = 100;
 let downloadedBackground;
 const additionalEvidence = [];
+{
+  const settingsRoot = new Context();
+  const inherited = {};
+  const entry = { id: "starry", options: { id: "starry", config: {} } };
+  entry.fiber = settingsRoot.plugin({ name: "starry-settings-fixture", Config, apply() {} }, entry.options.config);
+  await entry.fiber;
+  await settingsRoot.plugin(ctx => {
+    ctx.provide("loader", { await: async () => {} });
+    ctx.provide("profileContext", { home: join(scratch, "settings-fixture"), name: "fixture" });
+    ctx.provide("configEditor", {
+      configuration: () => [{ entry, inherited, override: entry.options.config }],
+      entries: () => [entry],
+      async edit(_entry, change) {
+        entry.options.config = change(entry.options.config, inherited);
+        await entry.fiber.update(entry.options.config);
+      },
+    });
+  });
+  try {
+    await settingsRoot.plugin(SettingsForms);
+    const native = settingsRoot.settings;
+    const describe = () => native.describe({ redactSecrets: true }).find(view => view.ns === "starry");
+    assert.deepEqual(describe().secrets, [{ path: ["apiKey"], set: false }]);
+    await native.mutate("starry", [
+      { op: "set", path: ["baseUrl"], value: "https://starry.example" },
+      { op: "set", path: ["apiKey"], value: "fixture-secret" },
+    ], describe().revision);
+    const configured = describe();
+    assert.deepEqual(configured.secrets, [{ path: ["apiKey"], set: true }]);
+    assert.doesNotMatch(JSON.stringify(configured), /fixture-secret/);
+    await native.mutate("starry", [{ op: "set", path: ["injectRatio"], value: 0.5 }], configured.revision);
+    assert.equal(describe().value.injectRatio, 0.5);
+    assert.equal(entry.options.config.apiKey, "fixture-secret");
+    await native.mutate("starry", [
+      { op: "unset", path: ["baseUrl"] }, { op: "unset", path: ["apiKey"] },
+    ], describe().revision);
+    assert.deepEqual(describe().secrets, [{ path: ["apiKey"], set: false }]);
+    assert.equal(describe().value.baseUrl, "");
+    additionalEvidence.push("native settings redact, retain and reset the saved Key");
+  } finally {
+    await settingsRoot.fiber.dispose();
+  }
+}
 const credentials = {
   resolve: async ref => values.has(ref) ? { value: values.get(ref), source: "fixture" } : undefined,
   describe: async () => ({ configured: false, writable: true }),

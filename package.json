@@ -40,7 +40,7 @@
         "@deepseek-ai/dsh-client-ui-layout",
         "@deepseek-ai/dsh-client-ui-sidebar",
         "@deepseek-ai/dsh-client-ui-settings",
-        "@deepseek-ai/dsh-client-ui-settings-plugins",
+        "@deepseek-ai/dsh-client-ui-plugin-manager",
         "@deepseek-ai/dsh-client-ui-primitives",
         "@deepseek-ai/dsh-api-remotes",
         "@deepseek-ai/dsh-api-session-controller",
@@ -59,12 +59,7 @@
     "prepare": "tsc -p tsconfig.json",
     "postinstall": "node scripts/install-cli.mjs",
     "install-cli": "node scripts/install-cli.mjs",
-    "expose-settings-card": "node scripts/expose-settings-card.mjs",
-    "expose-settings-card:revert": "node scripts/expose-settings-card.mjs --revert",
     "restart-dsh": "node scripts/restart-dsh.mjs"
-  },
-  "dependencies": {
-    "@deepseek-ai/dsh-settings": "^0.1.0-rc.6"
   },
   "peerDependencies": {
     "@deepseek-ai/cordis": ">=0.x",
@@ -73,6 +68,8 @@
     "@deepseek-ai/dsh-scope": "*",
     "@deepseek-ai/dsh-skill": "*",
     "@deepseek-ai/dsh-skill-filesystem": "*",
+    "@deepseek-ai/dsh-settings": "^0.2.2-rc.5",
+    "@deepseek-ai/schemastery": "^3.19.0",
     "react": "^18.2.0"
   },
   "peerDependenciesMeta": {
@@ -82,7 +79,9 @@
     "@deepseek-ai/dsh-tools": { "optional": true },
     "@deepseek-ai/dsh-scope": { "optional": true },
     "@deepseek-ai/dsh-skill": { "optional": true },
-    "@deepseek-ai/dsh-skill-filesystem": { "optional": true }
+    "@deepseek-ai/dsh-skill-filesystem": { "optional": true },
+    "@deepseek-ai/dsh-settings": { "optional": true },
+    "@deepseek-ai/schemastery": { "optional": true }
   },
   "devDependencies": {
     "@deepseek-ai/cordis": "4.0.1",
