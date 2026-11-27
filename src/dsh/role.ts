@@ -122,7 +122,7 @@ export function parseRoleIdentity(raw: unknown): RoleIdentity {
   return { backendId: value.backendId, accountId: value.accountId, characterId: value.characterId };
 }
 
-function migratedIdentity(raw: unknown): RoleIdentity | null {
+export function recoveryRoleIdentity(raw: unknown): RoleIdentity | null {
   const data = raw as { schema?: unknown; schemaVersion?: unknown; status?: unknown; identity?: unknown } | undefined;
   if (data?.schema !== ROLE_SCHEMA || data.schemaVersion !== 1 || data.status !== "unverified") return null;
   return parseRoleIdentity(data.identity);
@@ -139,7 +139,7 @@ export function lastRoleRecord(session: BindableSession): unknown {
 
 /** An explicit replacement may use migrated identity, but never a migrated snapshot. */
 export function roleIntent(record: unknown): RoleSelection {
-  const migrated = migratedIdentity(record);
+  const migrated = recoveryRoleIdentity(record);
   const role = migrated ? null : parseConversationRole(record);
   const identity = migrated ?? role!.identity;
   const library = accountLibrary(identity.accountId);
@@ -162,7 +162,7 @@ export function conversationRole(session: BindableSession): ConversationRole | n
 
 function roleTitle(value: unknown): string {
   try {
-    if (migratedIdentity(value)) return title((value as { titleAtSelection: unknown }).titleAtSelection);
+    if (recoveryRoleIdentity(value)) return title((value as { titleAtSelection: unknown }).titleAtSelection);
     return parseConversationRole(value).titleAtSelection;
   }
   catch { return "角色需要重新准备"; }
@@ -189,29 +189,29 @@ export const roleProjection = {
   },
 };
 
-type RoleAppearance = ReturnType<typeof roleCharacter>;
+type RoleAppearance = ReturnType<typeof roleCharacter> & { pendingRecovery?: true };
 
 function parseRoleAppearance(value: unknown): RoleAppearance | null {
   if (value === null) return null;
   if (!value || typeof value !== "object") throw new Error("invalid Starry role appearance");
-  const { id, library, backendId, accountId } = value as RoleAppearance;
+  const { id, library, backendId, accountId, pendingRecovery } = value as RoleAppearance;
   parseRoleIdentity({ backendId, accountId, characterId: id });
   if (library !== accountLibrary(accountId)) throw new Error("invalid Starry role appearance");
-  return { id, library, backendId, accountId };
+  return { id, library, backendId, accountId, ...(pendingRecovery === true ? { pendingRecovery } : {}) };
 }
 
 /** Editor address only. The delivery route independently reads the owning session. */
 export const roleAppearanceProjection = {
   key: "starry.role-appearance",
-  stateVersion: 2,
+  stateVersion: 3,
   stateSchema: { parse: parseRoleAppearance },
   init: () => null as RoleAppearance | null,
   apply(state: RoleAppearance | null, event: { type: string; data?: unknown }) {
     if (event.type !== ROLE_RECORD) return state;
     try {
-      const identity = migratedIdentity(event.data);
+      const identity = recoveryRoleIdentity(event.data);
       if (identity) return { id: identity.characterId, library: accountLibrary(identity.accountId),
-        backendId: identity.backendId, accountId: identity.accountId };
+        backendId: identity.backendId, accountId: identity.accountId, pendingRecovery: true };
       return roleCharacter(parseConversationRole(event.data));
     }
     catch { return null; }

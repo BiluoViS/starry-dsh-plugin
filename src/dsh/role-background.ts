@@ -1,8 +1,8 @@
 import { createHash } from "node:crypto";
 import type { BindableSession } from "./inject.js";
 import { ApiError, AuthorizationRequired, type Authorization } from "./oauth.js";
-import { conversationRole, type ConversationRole } from "./role.js";
-import { BACKGROUND_MAX_BYTES, backgroundType, type RoleBackgroundCache } from "./background-cache.js";
+import { conversationRole, lastRoleRecord, recoveryRoleIdentity, type ConversationRole } from "./role.js";
+import { BACKGROUND_MAX_BYTES, backgroundType, type CachedBackground, type RoleBackgroundCache } from "./background-cache.js";
 
 export const ROLE_BACKGROUND_ROUTE = "/api/starry.role-background";
 
@@ -62,7 +62,25 @@ export async function serveRoleBackground(
   if (!id || !/^[a-zA-Z0-9_-]{1,128}$/.test(id)) return empty(400);
   const session = findSession(id);
   if (!session) return empty(404);
+  const deliver = (cached: CachedBackground) => {
+    const etag = `"${cached.hash}"`;
+    return request.headers.get("if-none-match") === etag
+      ? new Response(null, { status: 304, headers: { ...headers, etag } })
+      : new Response(new Uint8Array(cached.bytes), {
+        headers: { ...headers, etag, "content-type": cached.type },
+      });
+  };
   try {
+    const record = lastRoleRecord(session);
+    const recovery = recoveryRoleIdentity(record);
+    if (recovery) {
+      const cached = await cache.loadRecoveryBackground(recovery);
+      request.signal.throwIfAborted();
+      const current = recoveryRoleIdentity(lastRoleRecord(session));
+      if (findSession(id) !== session || !current || current.backendId !== recovery.backendId ||
+          current.accountId !== recovery.accountId || current.characterId !== recovery.characterId) return empty(404);
+      return cached ? deliver(cached) : empty(204);
+    }
     const role = conversationRole(session);
     if (!role) return empty(404);
     const generation = cache.generation(role);
@@ -78,12 +96,7 @@ export async function serveRoleBackground(
       request.signal.throwIfAborted();
       if (!sameSelection() || generation !== cache.generation(role)) return empty(404);
       if (!cached || expected !== undefined && cached.hash !== expected) return empty(204);
-      const etag = `"${cached.hash}"`;
-      return request.headers.get("if-none-match") === etag
-        ? new Response(null, { status: 304, headers: { ...headers, etag } })
-        : new Response(new Uint8Array(cached.bytes), {
-          headers: { ...headers, etag, "content-type": cached.type },
-        });
+      return deliver(cached);
     };
     if (new URL(request.url).searchParams.get("cache") === "1") return deliverCached();
     const hash = await expectedHash(role);

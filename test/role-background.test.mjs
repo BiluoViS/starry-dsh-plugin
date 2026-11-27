@@ -72,6 +72,31 @@ test("a new cache instance restores a background offline without an OAuth operat
   assert.equal((await serveRoleBackground(conditional, lookup, restarted, noNetwork, pinnedHash, noNetwork)).status, 304);
 });
 
+test("pending recovery displays only the matching pre-snapshot image without granting a snapshot", async t => {
+  const f = await fixture(t);
+  const { profileId, backendId, accountId } = role.snapshot;
+  const sha = value => createHash("sha256").update(value).digest("hex");
+  await f.store();
+  const file = join(f.cache.directory, sha(JSON.stringify([profileId, backendId, accountId])), `${sha(character)}.image`);
+  await writeFile(file, Buffer.concat([Buffer.from(JSON.stringify({
+    version: 1, identity: [profileId, backendId, accountId, character], hash: sha(bytes), size: bytes.length,
+  }) + "\n"), bytes]));
+  let data = { schema: role.schema, schemaVersion: 1, status: "unverified", identity: role.identity,
+    titleAtSelection: role.titleAtSelection };
+  const pending = { snapshotEvents: () => [{ type: ROLE_RECORD, data }] };
+  const find = () => pending;
+  for (const req of [local, request]) {
+    const response = await f.serve(req, noNetwork, noNetwork, find, noNetwork);
+    assert.equal(response.status, 200);
+    assert.ok(bytes.equals(Buffer.from(await response.arrayBuffer())));
+  }
+  data = { ...data, identity: { ...data.identity, accountId: "1002" } };
+  assert.equal((await f.serve(local, noNetwork, noNetwork, find, noNetwork)).status, 204);
+  data = { ...data, identity: role.identity };
+  await f.cache.clearAccount(backendId, accountId);
+  assert.equal((await f.serve(local, noNetwork, noNetwork, find, noNetwork)).status, 204);
+});
+
 test("a local miss makes no network request; ordinary and absent sessions cannot read cache", async t => {
   const f = await fixture(t);
   assert.equal((await f.serve(local, noNetwork, noNetwork)).status, 204);

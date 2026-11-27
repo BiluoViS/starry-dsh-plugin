@@ -1,7 +1,7 @@
 import { createHash } from "node:crypto";
 import { lstat, mkdir, mkdtemp, open, readFile, rename, rm } from "node:fs/promises";
 import { join } from "node:path";
-import type { ConversationRole } from "./role.js";
+import type { ConversationRole, RoleIdentity } from "./role.js";
 import { roleCharacter } from "./role.js";
 
 export const BACKGROUND_MAX_BYTES = 12 << 20;
@@ -68,6 +68,21 @@ export class RoleBackgroundCache {
 
   async load(role: ConversationRole): Promise<CachedBackground | null> {
     const target = this.target(role), generation = this.generation(role);
+    const cached = await this.read(target);
+    return generation === this.generation(role) ? cached : null;
+  }
+
+  /** Read the pre-snapshot format only for a migrated session awaiting recovery. */
+  async loadRecoveryBackground(role: RoleIdentity): Promise<CachedBackground | null> {
+    const scope = this.scope(role.backendId, role.accountId);
+    const generation = this.generations.get(scope);
+    const directory = join(this.directory, scope);
+    const cached = await this.read({ directory, file: join(directory, `${digest(role.characterId)}.image`),
+      identity: [this.profileId, role.backendId, role.accountId, role.characterId] });
+    return generation === this.generations.get(scope) ? cached : null;
+  }
+
+  private async read(target: { directory: string; file: string; identity: string[] }): Promise<CachedBackground | null> {
     try {
       await this.inspectDirectories(target.directory, false);
       const stat = await lstat(target.file);
@@ -82,7 +97,6 @@ export class RoleBackgroundCache {
       if (manifest?.version !== 1 || JSON.stringify(manifest.identity) !== JSON.stringify(target.identity) ||
           !bytes.length || bytes.length > BACKGROUND_MAX_BYTES || manifest.size !== bytes.length ||
           manifest.hash !== digest(bytes)) return null;
-      if (generation !== this.generation(role)) return null;
       return { bytes, hash: manifest.hash, type: backgroundType(bytes) };
     } catch (error) {
       if ((error as NodeJS.ErrnoException).code === "ENOENT" || error instanceof SyntaxError) return null;
