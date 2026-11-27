@@ -212,6 +212,103 @@ test("native Starry row settings keep redacted credentials when saving the budge
   assert.deepEqual(writes[2], [[{ op: "unset", path: ["baseUrl"] }, { op: "unset", path: ["apiKey"] }], 7]);
 });
 
+test("cold role summaries hydrate in bounded batches and retry a rejected host read", async () => {
+  const intervals = [], reads = [], pending = new Map();
+  let observer, released = false, rejectThree = true;
+  const api = loadClient(null, new Map(), null, {
+    setInterval: fn => { intervals.push(fn); return intervals.length; },
+  });
+  const { pendingSettings, cleanups } = registerClient(api);
+  const snapshot = { ids: ["one", "two", "three", "ordinary"], byId: {
+    one: { id: "one" }, two: { id: "two" }, three: { id: "three" },
+    ordinary: { id: "ordinary", projectionValues: { "starry.role": null } },
+  }, projectionsBySession: {} };
+  pendingSettings.find(entry => entry.services.join() === "sessions").apply({
+    sessions: {
+      list: {
+        getSnapshot: () => snapshot,
+        subscribe: fn => { observer = fn; return () => { released = true; }; },
+      },
+      refreshProjections: id => {
+        reads.push(id);
+        if (id === "three" && rejectThree) {
+          rejectThree = false;
+          throw new Error("host projections temporarily unavailable");
+        }
+        return new Promise(resolve => pending.set(id, () => {
+          snapshot.byId[id].projectionValues = { "starry.role": "角色", "starry.role-appearance": {} };
+          observer();
+          resolve();
+        }));
+      },
+      using: () => { throw new Error("cold summaries must not activate a session"); },
+    },
+  });
+  assert.deepEqual(reads, ["one", "two"]);
+  pending.get("one")();
+  pending.get("two")();
+  await new Promise(resolve => setImmediate(resolve));
+  assert.deepEqual(reads, ["one", "two", "three"]);
+  observer();
+  assert.equal(reads.length, 3, "a rejected read waits for the retry interval");
+  intervals[0]();
+  assert.deepEqual(reads, ["one", "two", "three", "three"]);
+  pending.get("three")();
+  await new Promise(resolve => setImmediate(resolve));
+  observer();
+  intervals[0]();
+  assert.equal(reads.length, 4, "settled role summaries and ordinary sessions are not read repeatedly");
+  cleanups.forEach(fn => fn());
+  assert.equal(released, true);
+  snapshot.ids.push("late");
+  snapshot.byId.late = { id: "late" };
+  observer();
+  assert.equal(reads.length, 4, "unloading stops further reads");
+});
+
+test("Skill reads do not restart when retaining a session replaces its summary object", async () => {
+  const effects = [], states = [];
+  let index = 0, reads = 0, callback;
+  let summary = { id: "one", displayTitle: "One" };
+  const api = loadClient(null, new Map(), null, {
+    fetch: async () => {
+      reads++;
+      return { ok: true, json: async () => ({ sessionId: "one", skills: [], warnings: [] }) };
+    },
+    react: {
+      useState: initial => {
+        const position = index++;
+        if (!(position in states)) states[position] = initial;
+        return [states[position], next => { states[position] = typeof next === "function" ? next(states[position]) : next; }];
+      },
+      useEffect: (effect, dependencies) => { effects.push({ effect, dependencies }); },
+    },
+  });
+  const { registrations, pendingSettings } = registerClient(api);
+  const sessions = {
+    list: { getSnapshot: () => ({ ids: ["one"], byId: { one: summary } }) },
+    using: async (_id, _options, read) => {
+      summary = { ...summary, retainedBy: { controllerOperation: 1 } };
+      return await read({ ready: Promise.resolve() });
+    },
+  };
+  pendingSettings.find(entry => entry.services.join() === "sessions,workspaces,uiWorkspace,layout,connection").apply({
+    sessions, workspaces: { list: { getSnapshot: () => ({ items: [] }) } },
+    uiWorkspace: { selection: { getSnapshot: () => ({ sessionId: "one" }) } },
+  });
+  const node = registrations.get("main:starry-skills").renderer();
+  const render = () => { index = 0; node.type(node.props); return effects.at(-1); };
+  const first = render();
+  callback = first.effect();
+  await new Promise(resolve => setImmediate(resolve));
+  const afterRetain = render();
+  assert.equal(afterRetain.dependencies.length, first.dependencies.length);
+  assert.ok(afterRetain.dependencies.every((value, position) => Object.is(value, first.dependencies[position])),
+    "host retain notifications must not restart the fetch effect");
+  assert.equal(reads, 1);
+  callback();
+});
+
 test("unified Skill view reads a retained session, refreshes and discards late replies after selection changes", async () => {
   let active = "one", callbacks = [], intervals = [], states = [], stateIndex = 0;
   const replies = new Map(), reads = [];

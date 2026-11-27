@@ -1302,8 +1302,10 @@ window.__ModuleLoader__.load({
     }
 
     function hydrateRoleSummaries(sessions) {
+      if (typeof sessions.refreshProjections !== "function") return;
       var source = sessions.list, stopped = false, running = false;
       var attempted = new Set();
+      var rejected = new Set();
       async function refresh() {
         if (stopped || running) return;
         running = true;
@@ -1321,7 +1323,10 @@ window.__ModuleLoader__.load({
             ids.forEach(function (id) { attempted.add(id); });
             await Promise.all(ids.map(async function (id) {
               try { await sessions.refreshProjections(id); }
-              catch (error) { console.warn("Starry role summary read failed:", id, error.message); }
+              catch (error) {
+                rejected.add(id);
+                console.warn("Starry role summary read failed:", id, error.message);
+              }
             }));
           }
         } finally { running = false; }
@@ -1330,8 +1335,9 @@ window.__ModuleLoader__.load({
       var retry = window.setInterval(function () {
         var snapshot = source.getSnapshot();
         attempted.forEach(function (id) {
-          if (!snapshot.byId[id] || snapshot.projectionsBySession?.[id]?.state === "error") attempted.delete(id);
+          if (!snapshot.byId[id] || rejected.has(id) || snapshot.projectionsBySession?.[id]?.state === "error") attempted.delete(id);
         });
+        rejected.clear();
         void refresh();
       }, 5000);
       void refresh();
@@ -1444,7 +1450,7 @@ window.__ModuleLoader__.load({
           alive = false; if (request) request.abort();
           window.clearInterval(timer); window.removeEventListener(SKILLS_CHANGED, changed);
         };
-      }, [sessionId, session, revision[0]]);
+      }, [props.sessions, sessionId, revision[0]]);
       var catalog = data && data.catalog;
       var labels = { role: "角色 Skill", cli: "通用 CLI Skill", workspace: "工作区 Skill", general: "通用 Skill" };
       var activation = { always: "始终触发", on_demand: "按需触发", manual: "手动触发" };
@@ -2881,6 +2887,9 @@ window.__ModuleLoader__.load({
     };
 
     function apply(ctx) {
+      ctx.inject(["sessions"], function (summaryCtx) {
+        summaryCtx.effect(function () { return hydrateRoleSummaries(summaryCtx.sessions); });
+      });
       ctx.inject(["uiWorkspace"], function (operationCtx) {
         startRoleConversation = async function (intent, progress) {
           var role = intent.role, requestId = intent.requestId;
