@@ -153,9 +153,16 @@ async function fixture(t) {
           id: cardId, name: "Ada", description: "PERSONA_LOCAL_ONLY", bindings: [binding],
         } }, { type: "worldbook", id: bookId, version: state.version, content: { id: bookId, name: "World",
           entries: [{ id: entryId, worldbook_id: bookId, entry_uid: "star",
-            content: "WORLD_LOCAL_ONLY", keys: ["星河"], use_probability: false },
+            content: "WORLD_LOCAL_ONLY", keys: ["星河"], use_probability: false, position: "at_depth", role: 2, depth: 1 },
           ...(state.desktopOffline ? [{ id: offlineEntryId, worldbook_id: bookId, entry_uid: "day-seven",
-            content: "WORLD_NEW_ON_SECOND_TURN", keys: ["黄昏"], use_probability: false }] : [])],
+            content: "WORLD_NEW_ON_SECOND_TURN", keys: ["黄昏"], use_probability: false, position: "at_depth", role: 2, depth: 0 },
+          { worldbook_id: bookId, entry_uid: "system-before", content: "WORLD_SYSTEM_BEFORE", keys: ["prior-history-key"], use_probability: false },
+          { worldbook_id: bookId, entry_uid: "system-after", content: "WORLD_SYSTEM_AFTER", keys: ["prior-history-key"], use_probability: false, position: "after_char" },
+          { worldbook_id: bookId, entry_uid: "assistant", content: "WORLD_UNSUPPORTED_ASSISTANT", keys: ["prior-history-key"],
+            use_probability: false, position: "at_depth", role: 1, depth: 0 },
+          { worldbook_id: bookId, entry_uid: "negative", content: "WORLD_INVALID_DEPTH", keys: ["prior-history-key"],
+            use_probability: false, position: "at_depth", role: 2, depth: -1 },
+          { worldbook_id: bookId, entry_uid: "synthetic", content: "WORLD_WRONG_SYNTHETIC", keys: ["injected-only-key"], use_probability: false }] : [])],
         } }],
         skills: [{ id: skillBindingId, character_id: cardId, skill_id: skillId, enabled: true,
           recommended_config: { activation: "always" },
@@ -829,14 +836,14 @@ test("installed desktop runs the owner route with native session services and lo
   const { code, output, verified } = await runDesktopRoleFixture(t, state);
   assert.equal(code, 0, output);
   assert.ok(verified.includes("native settings redact, retain and reset the saved Key"));
+  assert.ok(verified.includes("native surface replacement does not leak into Dart preset variables"));
   assert.ok(verified.includes("source cover is authorized and separate from session selection"));
   assert.ok(verified.includes("native fork preserves the history, workspace and snapshot at its cut"));
   assert.ok(verified.includes("native preview, durable cutover, preserved config and updated Skill"));
   assert.ok(verified.includes("day-seven, two real host seams after reload, no duplicate injection, expired lease"));
   assert.equal(state.requests.filter(req => /\/role-snapshots\/[a-f0-9]{64}$/.test(req.path)).length, 2);
   assert.equal(state.requests.filter(request => request.path === "/fixture/background").length, 3);
-  assert.ok(state.requests.every(request => !JSON.stringify(request).includes("PRIVATE_CHAT") &&
-    !JSON.stringify(request).includes("alreadyInjected")));
+  assert.ok(state.requests.every(request => !/PRIVATE_CHAT|prior-history-key|alreadyInjected/.test(JSON.stringify(request))));
 });
 
 test("installed desktop recovers a role cutover after process death between log and journal commits", {

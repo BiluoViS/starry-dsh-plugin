@@ -5,11 +5,11 @@
  * channels, so injected content reaches the model the same way the host's own
  * context providers do:
  *
- * - character card → a `system-prompt/assemble` section, which the loop renders
- *   into the system prompt and snapshots as `request/header`;
- * - worldbook entries → messages returned from the `agent/pre-step` waterfall,
- *   which the loop appends as `user/message` session events before deriving the
- *   request from the log.
+ * - role preset (or a Gateway card) → a `system-prompt/assemble` section,
+ *   which the loop renders into durable `system/message` events;
+ * - role worldbook system entries surround the preset in that same section;
+ *   supported user entries go through `agent/pre-step`, which appends durable
+ *   `user/message` events. Gateway worldbooks keep their flat user channel.
  *
  * WHY NOT `llm/stream` (the previous design): rewriting the request there cannot
  * work on DSH. Cordis' waterfall `next()` discards its arguments, the llm
@@ -57,8 +57,10 @@ import { RoleCommands } from "./role-commands.js";
 import { ROLE_OPERATIONS_ROUTE, ROLE_SOURCE_ROUTE, RoleOperations, type RoleOperationHost } from "./role-operations.js";
 import { accountLibrary, CatalogReader } from "./catalog-reader.js";
 import { CONVERSATION_CONFIG_ROUTE, ConversationConfig } from "./conversation-config.js";
+import { inspectLastRequest, type HostReplay } from "./prompt-inspection.js";
 import type { Credentials } from "./oauth.js";
 import type { FrozenRoleStep } from "./local-runtime.js";
+import type { SnapshotResolveResult } from "./core-worker.js";
 import { NativeSkills } from "./native-skills.js";
 import { WebReleaseCache } from "./web-release.js";
 import { WEB_PREVIEW_ROUTE, WebPreview } from "./web-preview.js";
@@ -66,11 +68,15 @@ import { registerCliTool } from "./cli-tool.js";
 import { SKILL_CATALOG_ROUTE, serveSkillCatalog, listHostSessionSkills,
   type HostSkillSummary, type HostSkillServices, type HostSkillPresets } from "./skill-catalog.js";
 import {
+  appendRoleLore,
   entryToUserMessage,
   flattenText,
   insertionIndex,
   sanitizeCardText,
   scanInjectedKeys,
+  realUserMessage,
+  worldInfoHistory,
+  wrapEntryText,
 } from "./inject.js";
 
 export const name = "starry";
@@ -709,6 +715,17 @@ export function apply(ctx: Context, config: Config) {
       catalogCtx.get("agentPresets") as HostSkillPresets | undefined, id, signal);
     catalogCtx.effect(() => () => { hostSkills = undefined; });
   });
+  let replayHost: (() => Promise<HostReplay>) | undefined;
+  void ctx.inject(["loader"], replayCtx => {
+    const root = ctx as unknown as { root?: { baseUrl?: string }; baseUrl?: string };
+    const parent = root.root?.baseUrl ?? root.baseUrl;
+    if (!parent) return;
+    const loader = (replayCtx as unknown as {
+      loader: { internal: { import(specifier: string, parent: string, options: object): Promise<unknown> } };
+    }).loader;
+    replayHost = async () => await loader.internal.import("@deepseek-ai/dsh-session", parent, {}) as HostReplay;
+    replayCtx.effect(() => () => { replayHost = undefined; });
+  });
   void ctx.inject(["connection", "sessions"], (mediaCtx) => {
     const { connection, sessions } = mediaCtx as unknown as {
       connection: { fetch: { register(route: {
@@ -729,13 +746,17 @@ export function apply(ctx: Context, config: Config) {
             : role.assetLocators.find(item => item.includes("#character/"))!;
           if (sourceId === null) {
             const graph = await runtime.configuredGraph(role);
-            const name = graph.payload.assets.find(asset => asset.locator === locator)?.content.name;
+            const content = graph.payload.assets.find(asset => asset.locator === locator)?.content;
+            const name = content?.name;
             if (typeof name !== "string" || !name.trim()) throw new Error("本地角色快照缺少名称");
-            return { name, description: "" };
+            return { ...content, name, __snapshotVersion: graph.versions[locator] };
           }
           const authorization = await runtime.auth.operation(role.snapshot.accountId, signal);
           return await new CatalogReader(authorization.request, authorization.signal).personaSource(locator);
-        }, () => adapter.logger.warn("starry: 本地对话配置操作失败"));
+        }, () => adapter.logger.warn("starry: 本地对话配置操作失败"), async (session, id) => {
+          if (!replayHost) throw new Error("当前宿主回放服务不可用");
+          return inspectLastRequest(session, id, await replayHost());
+        });
       },
     }));
     mediaCtx.effect(() => connection.fetch.register({
@@ -944,18 +965,28 @@ export function apply(ctx: Context, config: Config) {
   // never becomes a previous-step fallback or a second authority.
   const stepModels = new WeakMap<AgentLike, string>();
   const roleSteps = new WeakMap<AgentLike, { selection: string; frozen?: FrozenRoleStep;
-    budget?: InjectionBudget; recall?: InjectionRecall }>();
+    claimed: Parameters<typeof worldInfoHistory>[1]; lore?: SnapshotResolveResult }>();
   const turnConfigs = new WeakMap<AbortSignal, { owner: AgentLike; selection: string;
     state: ReturnType<ConversationConfig["runtime"]> | null;
-    compiled?: Awaited<ReturnType<ConversationConfig["compile"]>> }>();
+    compiled?: Awaited<ReturnType<ConversationConfig["compile"]>>;
+    lore?: SnapshotResolveResult }>();
 
   const on = ctx.on as (event: string, listener: (...args: any[]) => unknown) => unknown;
+  const submittedInputs = new WeakMap<AgentLike, { turn: number; messages: Parameters<typeof worldInfoHistory>[1][number][] }>();
+  on("agent/inbox/claimed", (payload: { agent: AgentLike; message: unknown; turn: number }) => {
+    if (!realUserMessage(payload.message)) return;
+    const previous = submittedInputs.get(payload.agent);
+    const current = previous?.turn === payload.turn ? previous : { turn: payload.turn, messages: [] };
+    current.messages.push(payload.message);
+    submittedInputs.set(payload.agent, current);
+  });
+  on("agent/turn-stopping", (payload: { agent: AgentLike }) => { submittedInputs.delete(payload.agent); });
 
   // ---- character card → system prompt ------------------------------------
   //
-  // A section rather than a message: the card is persona, and the loop already
-  // snapshots a changed system prompt as `request/header` (reason: 'change'),
-  // so switching cards mid-session is recorded without any work here.
+  // The loop records changed system prompts on its durable message surface.
+  // Role presets own every role/persona contribution; Gateway cards remain
+  // finished service-rendered text.
   on("system-prompt/assemble", async (assembly: any, context: any, next: any) => {
     const result = await next();
     const agent = context?.agent as AgentLike | undefined;
@@ -963,9 +994,12 @@ export function apply(ctx: Context, config: Config) {
       // No agent means a diagnostic assembly, not a model request: injecting a
       // persona into it would misreport what an agent would actually send.
       if (agent === undefined || result === undefined || result === null) return result;
+      const claimed = submittedInputs.get(agent)?.messages ?? [];
+      submittedInputs.delete(agent);
       roleSteps.delete(agent);
       stepModels.delete(agent);
       if (!Array.isArray(result.sections)) return result;
+      conversationConfig?.observeNative(agent.session, result);
       const model = typeof result.variables?.model === "string"
         ? result.variables.model.trim()
         : "";
@@ -977,14 +1011,9 @@ export function apply(ctx: Context, config: Config) {
       // Session records choose prepared roles; otherwise the Gateway chooses
       // workspace resources. Neither route may fall back into the other.
       const role = conversationRole(agent.session);
-      let card: ResolvedCard | null;
-      let configured: Awaited<ReturnType<ConversationConfig["compile"]>> | undefined;
       if (role !== null) {
         const active = source();
-        const step: { selection: string; frozen?: FrozenRoleStep; budget?: InjectionBudget; recall?: InjectionRecall } = {
-          selection: JSON.stringify(role), budget: buildBudget(adapter, agent, active.injectRatio),
-          recall: recallFields(active),
-        };
+        const step: NonNullable<ReturnType<typeof roleSteps.get>> = { selection: JSON.stringify(role), claimed };
         roleSteps.set(agent, step);
         const store = conversationConfig;
         const signal = context.signal instanceof AbortSignal ? context.signal : undefined;
@@ -992,8 +1021,10 @@ export function apply(ctx: Context, config: Config) {
         if (store && (!turn || turn.owner !== agent || turn.selection !== step.selection)) {
           turn = { owner: agent, selection: step.selection, state: null };
           if (signal) turnConfigs.set(signal, turn);
-          try { turn.state = store.runtime(role, agent.id); }
+          try { turn.state = store.runtime(role, agent.id, agent.session); }
           catch { adapter.logger.warn("starry: 无法读取本次会话配置"); }
+          const submitted = claimed.map(flattenText).join("\n");
+          if (turn.state && submitted) turn.state.environment.chat.input = submitted;
         }
         if (!roleCommands) throw new Error("DSH 插件授权服务尚未准备好");
         const runtime = roleCommands.runtime(role.snapshot.backendId);
@@ -1006,37 +1037,56 @@ export function apply(ctx: Context, config: Config) {
         } else {
           await nativeSkills?.remove(agent);
         }
-        card = (await runtime.resolve(frozen, { model })).card;
-        if (card && store && turn?.state && (turn.state.config.preset || turn.state.config.persona)) {
+        if (!store || !turn?.state) throw new Error("角色预设配置不可用");
+        const locator = role.assetLocators.find(item => item.includes("#character/"))!;
+        const content = frozen.graph.payload.assets.find(asset => asset.locator === locator)?.content;
+        if (!content) throw new Error("角色快照缺少字段");
+        const configured = turn.compiled ??= await store.compile(turn.state.config, turn.state.defaults, content,
+          { ...turn.state.environment, chat: { ...turn.state.environment.chat,
+            snapshot_version: frozen.graph.versions[locator]! } }, false);
+        if (configured.warnings.length) adapter.logger.warn(`starry: 对话配置有 ${configured.warnings.length} 条展开或正则提示`);
+        if (claimed.length > 0) {
+          delete turn.lore;
           try {
-            configured = turn.compiled ??= await store.compile(turn.state.config, turn.state.defaults, card.name);
-            if (configured.warnings.length) adapter.logger.warn(`starry: 对话配置有 ${configured.warnings.length} 条展开或正则提示`);
-          } catch {
-            configured = undefined;
-            adapter.logger.warn("starry: 对话配置编译失败，保留原角色注入");
+            if (!agent.session.deriveMessages) throw new Error("宿主未提供会话回放");
+            const budget = buildBudget(adapter, agent, active.injectRatio);
+            const recall = recallFields(active);
+            turn.lore = await runtime.resolve(frozen, {
+              model, probe: claimed.map(flattenText).join("\n"),
+              alreadyInjectedContent: [...scanInjectedKeys(agent.session, true)],
+              ...(budget ? { budget } : {}), ...(recall ? { recall } : {}),
+            }, {
+              history: worldInfoHistory(agent.session.deriveMessages(), claimed),
+              appendableDepth: claimed.length,
+              personaDescription: configured.description,
+            });
+          } catch (error) {
+            adapter.logger.warn(`starry: local worldbook resolve failed: ${message(error)}`);
           }
-          runtime.assertStep(frozen);
-          signal?.throwIfAborted();
-          if (JSON.stringify(conversationRole(agent.session)) !== step.selection) return result;
         }
+        runtime.assertStep(frozen);
+        signal?.throwIfAborted();
+        if (JSON.stringify(conversationRole(agent.session)) !== step.selection) return result;
         step.frozen = frozen;
-      } else {
-        card = await fetchCardForWorkspace(agent, model);
+        step.lore = turn.lore;
+        if (claimed.length) store.observeLore(agent.session, step.selection, step.lore?.unplaced ?? []);
+        const lore = (position: "before" | "after") => step.lore?.entries
+          .filter(entry => entry.placement?.role === "system" && entry.placement.position === position)
+          .map(wrapEntryText) ?? [];
+        const text = [...lore("before"), configured.systemText, ...lore("after")].filter(value => value.trim()).join("\n\n");
+        if (text) result.sections.push({ name: "starry:conversation-preset", text, interpolate: false });
+        return result;
       }
-      if (card === null) return result; // fail-open: no card section this step
+      const card = await fetchCardForWorkspace(agent, model);
+      if (card === null) return result;
       // MUST sanitise: section text goes through strict `{{variable}}`
       // interpolation, and a card's `{{char}}` would throw and take the whole
       // agent's prompt down. See `sanitizeCardText`.
-      const { text, warnings } = sanitizeCardText(card.systemText, card.name, configured?.user);
+      const { text, warnings } = sanitizeCardText(card.systemText, card.name);
       for (const warning of warnings) {
         adapter.logger.warn(`starry: card "${card.name}": ${warning}`);
       }
       if (text.trim()) result.sections.push({ name: "starry:character-card", text, interpolate: false });
-      if (configured?.description.trim()) result.sections.push({
-        name: "starry:user-persona", text: `【用户人设：${configured.user}】\n${configured.description}`, interpolate: false,
-      });
-      const extras = configured?.blocks.map(block => block.text).filter(text => text.trim()).join("\n\n");
-      if (extras) result.sections.push({ name: "starry:conversation-preset", text: extras, interpolate: false });
       return result;
     } catch (error) {
       if (agent !== undefined && roleSteps.has(agent)) {
@@ -1091,36 +1141,37 @@ export function apply(ctx: Context, config: Config) {
         // call when the host believes nothing is bound would mean a binding
         // configured in the app never takes effect until the host is restarted.
 
-        const probe = claimed.map(flattenText).join("\n").trim();
-        if (probe.length === 0) return decision;
-
-        const active = source();
         const role = conversationRole(agent.session);
         const frozenStep = roleSteps.get(agent);
-        const budget = frozenStep ? frozenStep.budget : buildBudget(adapter, agent, active.injectRatio);
-        // Recall tuning belongs on this call only: it governs which worldbook
-        // entries are selected, and the card call does no entry selection.
-        const recall = frozenStep ? frozenStep.recall : recallFields(active);
-        const request = {
-            model,
-            probe,
-            ...(role === null
-              ? { alreadyInjected: [...scanInjectedKeys(agent.session)] }
-              : { alreadyInjectedContent: [...scanInjectedKeys(agent.session, true)] }),
-            ...budget === undefined ? {} : { budget },
-            ...recall === undefined ? {} : { recall },
-        };
-        let plan: ResolveInjectionsResult | null;
         if (role !== null || frozenStep !== undefined) {
           if (!roleCommands || !frozenStep?.frozen || JSON.stringify(role) !== frozenStep.selection) {
             throw new Error("角色或授权已变化，本步不注入世界书");
           }
-          plan = await roleCommands.runtime(frozenStep.frozen.role.snapshot.backendId).resolve(frozenStep.frozen, request);
-        } else {
-          const options = endpointOrFailOpen();
-          if (options === null) return decision;
-          plan = planOrNull(await resolveInjections({ ...workspaceFields(adapter, agent), ...request }, options), "step");
+          if (!frozenStep.lore || frozenStep.claimed.length === 0) return decision;
+          roleCommands.runtime(frozenStep.frozen.role.snapshot.backendId).assertStep(frozenStep.frozen);
+          const appended = appendRoleLore(decision.messages, frozenStep.claimed,
+            frozenStep.lore.entries, frozenStep.frozen.role.snapshot.id);
+          if (appended.unplaced.length) conversationConfig?.observeLore(agent.session, frozenStep.selection,
+            [...(frozenStep.lore.unplaced ?? []), ...appended.unplaced]);
+          return { kind: "enter", messages: appended.messages };
         }
+        const probe = claimed.map(flattenText).join("\n").trim();
+        if (probe.length === 0) return decision;
+        const active = source();
+        const budget = buildBudget(adapter, agent, active.injectRatio);
+        // Recall tuning belongs on this call only: it governs which worldbook
+        // entries are selected, and the card call does no entry selection.
+        const recall = recallFields(active);
+        const request = {
+            model,
+            probe,
+            alreadyInjected: [...scanInjectedKeys(agent.session)],
+            ...budget === undefined ? {} : { budget },
+            ...recall === undefined ? {} : { recall },
+        };
+        const options = endpointOrFailOpen();
+        if (options === null) return decision;
+        const plan = planOrNull(await resolveInjections({ ...workspaceFields(adapter, agent), ...request }, options), "step");
         if (plan === null) return decision;
         // `outcome` is the service's answer to "why is this empty", and the host
         // is the only side that can say it to the user. An empty result has two
@@ -1143,7 +1194,7 @@ export function apply(ctx: Context, config: Config) {
         if (plan.entries.length === 0) return decision;
 
         const at = insertionIndex(decision.messages, claimed);
-        const injected = plan.entries.map(entry => entryToUserMessage(entry, role?.snapshot.id));
+        const injected = plan.entries.map(entry => entryToUserMessage(entry));
         const messages = [
           ...decision.messages.slice(0, at),
           ...injected,

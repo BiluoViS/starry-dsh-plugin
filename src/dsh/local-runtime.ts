@@ -1,11 +1,11 @@
 import { CatalogReader, locatorTarget } from "./catalog-reader.js";
 import { decodeSnapshot, RoleSnapshotReader, SNAPSHOT_ID, type SnapshotGraph, type SnapshotSummary } from "./role-snapshot-reader.js";
-import { InjectionCoreWorker } from "./core-worker.js";
+import { InjectionCoreWorker, type SnapshotResolveResult, type WorldInfoContext } from "./core-worker.js";
 import { ApiError, isBackendUnavailable, PluginOAuth, type LocalAuthorization } from "./oauth.js";
 import { leaseEnvelope, RENEW_AFTER_MS, trustedLease, verifyLease } from "./offline-lease.js";
 import { SnapshotCache } from "./snapshot-cache.js";
 import { ROLE_SCHEMA, type PreparedConversationRole, type RoleSelection, type ConversationRole } from "./role.js";
-import type { ResolveInjectionsRequest, ResolveInjectionsResult } from "../client/index.js";
+import type { ResolveInjectionsRequest } from "../client/index.js";
 
 export interface FrozenRoleStep {
   role: ConversationRole;
@@ -355,9 +355,10 @@ export class LocalRoleRuntime {
     return this.cache(role.snapshot.accountId).skillDirectory(role.snapshot, bindingId);
   }
 
-  async resolve(step: FrozenRoleStep, request: Omit<ResolveInjectionsRequest, "assetLocators">): Promise<ResolveInjectionsResult> {
+  async resolve(step: FrozenRoleStep, request: Omit<ResolveInjectionsRequest, "assetLocators">,
+    worldInfo?: WorldInfoContext): Promise<SnapshotResolveResult> {
     this.assertStep(step);
-    const result = await this.core.resolve(step.graph.payload, { ...request, assetLocators: step.graph.assetLocators });
+    const result = await this.core.resolve(step.graph.payload, { ...request, assetLocators: step.graph.assetLocators }, worldInfo);
     this.assertStep(step);
     return result;
   }

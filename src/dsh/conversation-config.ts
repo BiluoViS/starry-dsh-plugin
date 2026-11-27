@@ -1,9 +1,10 @@
 import { createHash, randomUUID } from "node:crypto";
 import { closeSync, fsyncSync, mkdirSync, openSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
-import { InjectionCoreWorker } from "./core-worker.js";
-import { USER_PLACEHOLDER_VALUE, type BindableSession } from "./inject.js";
+import { InjectionCoreWorker, isPromptRole, type PresetMessage, type PromptRole, type UnplacedEntry } from "./core-worker.js";
+import { flattenText, USER_PLACEHOLDER_VALUE, type BindableSession } from "./inject.js";
 import { conversationRole, type ConversationRole } from "./role.js";
+import type { inspectLastRequest } from "./prompt-inspection.js";
 
 export const CONVERSATION_CONFIG_ROUTE = "/api/starry.conversation-config";
 const MAX_BODY = 384 * 1024;
@@ -11,12 +12,32 @@ const MAX_STORE = 1024 * 1024;
 const hash = (value: string) => createHash("sha256").update(value).digest("hex");
 const sessionId = (value: string) => /^[a-zA-Z0-9_-]{1,128}$/.test(value);
 
-type Block = { name: string; text: string; enabled: boolean };
-type Preset = { name: string; blocks: Block[] };
+type BlockKind = "role" | "persona" | "scenario" | "examples" | "system" | "depth" | "history" | "custom";
+type Block = { name: string; text: string; enabled: boolean; kind: BlockKind; role?: PromptRole };
+function presetDelivery(message: PresetMessage): "system" | "unsupported" {
+  return message.role === "system" && message.position === "beforeHistory" ? "system" : "unsupported";
+}
+type Preset = { schemaVersion: 1; name: string; blocks: Block[] };
+export function defaultRolePreset(): Preset {
+  return { schemaVersion: 1, name: "默认角色预设", blocks: [
+    { kind: "system", name: "角色卡系统提示", text: "{{char.system_prompt}}", enabled: true },
+    { kind: "role", name: "角色核心", text: "你将扮演「{{char.name}}」。\n{{char.nickname}}\n\n{{char.description}}\n\n{{char.personality}}", enabled: true },
+    { kind: "persona", name: "用户人设", text: "【用户人设：{{user}}】\n{{persona_description}}", enabled: true },
+    { kind: "scenario", name: "场景", text: "【场景】\n{{char.scenario}}", enabled: true },
+    { kind: "examples", name: "对话示例", text: "【对话示例】\n{{char.example_messages}}", enabled: true },
+    { kind: "depth", name: "角色提示", text: "【角色提示】\n{{char.depth_prompt.text}}", enabled: true },
+    { kind: "custom", name: "演绎风格", text: "以角色的身份、性格和经历回应，保持与当前场景和已有对话一致。把用户的言行留给用户决定，不替用户作答。", enabled: true },
+    { kind: "history", name: "重要指令", text: "{{char.post_history_instructions}}", enabled: true },
+  ] };
+}
 type Persona = { name: string; description: string };
 type Rule = { name: string; pattern: string; flags: string; replacement: string; enabled: boolean };
 type Reply = { name: string; group: string; text: string; enabled: boolean };
 type Variable = { name: string; value: string };
+export type PromptEnvironment = {
+  now: string;
+  chat: Record<string, string | number>;
+};
 type LibraryItem<T> = { id: string; value: T };
 export type AppliedConfig = {
   preset: Preset | null; persona: Persona | null; rules: Rule[]; replies: Reply[]; variables: Variable[];
@@ -26,6 +47,42 @@ type Library = {
 };
 const empty = (): AppliedConfig => ({ preset: null, persona: null, rules: [], replies: [], variables: [] });
 const library = (): Library => ({ presets: [], personas: [], defaults: [], starter: null });
+export function promptEnvironment(session: BindableSession, id: string, now = new Date()): PromptEnvironment {
+  const chat: PromptEnvironment["chat"] = { chat_id: id };
+  let messageCount = 0;
+  let lastId: string | undefined;
+  for (const raw of session.deriveMessages?.() ?? []) {
+    const message = raw as { id?: string; role?: string; source?: { kind?: string } } | null;
+    const user = message?.role === "user" && message.source?.kind === "user";
+    const assistant = message?.role === "assistant" && message.source?.kind === "model";
+    if (!user && !assistant) continue;
+    const text = flattenText(raw);
+    if (!text.trim()) continue;
+    messageCount++;
+    lastId = message?.id;
+    chat.last_message = text;
+    chat[user ? "last_user_message" : "last_char_message"] = text;
+  }
+  chat.message_count = messageCount;
+  // Membership and content come from the replay. Use the active node's log event
+  // only for its timestamp; a replacement can reuse a shadowed message's ID.
+  const nodes = session.surface?.nodes;
+  if (lastId !== undefined && nodes) {
+    const events = session.snapshotEvents();
+    for (let index = nodes.length - 1; index >= 0; index--) {
+      const seq = nodes[index];
+      const event = seq === undefined ? undefined : events[seq];
+      if (event?.type !== "user/message" && event?.type !== "assistant/message") continue;
+      const data = event.data as { id?: string; message?: { id?: string } } | undefined;
+      if ((event.type === "user/message" ? data?.id : data?.message?.id) !== lastId) continue;
+      if (typeof event.time === "number" && Number.isFinite(event.time)) {
+        chat.idle_duration = Math.max(0, Math.floor((now.getTime() - event.time) / 60000));
+      }
+      break;
+    }
+  }
+  return { now: now.toISOString(), chat };
+}
 class InvalidConfig extends Error {}
 class ChangedConfig extends Error {}
 function requireValue(condition: unknown, text = "配置格式无效"): asserts condition {
@@ -48,11 +105,32 @@ function list<T>(value: unknown, limit: number, map: (value: unknown) => T): T[]
   return value.map(map);
 }
 function preset(raw: unknown): Preset {
+  if (raw === null) return defaultRolePreset();
   const input = obj(raw);
-  return { name: text(input.name, 120, true), blocks: list(input.blocks, 30, raw => {
+  requireValue(input.schemaVersion === undefined || input.schemaVersion === 1, "不支持此预设版本");
+  const blocks = list(input.blocks, input.schemaVersion === undefined ? 30 : 40, raw => {
     const block = obj(raw);
-    return { name: text(block.name, 120, true), text: text(block.text, 6000), enabled: enabled(block.enabled) };
-  }) };
+    const kind = input.schemaVersion === undefined ? "custom" : block.kind;
+    requireValue(["role", "persona", "scenario", "examples", "system", "depth", "history", "custom"].includes(kind as string), "预设分段类型无效");
+    const name = text(block.name, 120, true);
+    const role = block.role;
+    requireValue(role === undefined || (kind === "custom" && isPromptRole(role)), "仅自定义分段可指定消息角色");
+    return { kind: kind as BlockKind, name: kind === "system" && name === "角色系统提示" ? "角色卡系统提示" : name,
+      text: text(block.text, 6000), enabled: enabled(block.enabled), ...(isPromptRole(role) ? { role } : {}) };
+  });
+  if (input.schemaVersion === undefined) {
+    const defaults = defaultRolePreset().blocks;
+    blocks.unshift(...defaults.filter(block => block.kind !== "custom" && block.kind !== "history"));
+    blocks.push(...defaults.filter(block => block.kind === "history"));
+  }
+  requireValue(blocks.filter(block => block.kind === "role").length === 1, "预设必须保留一个角色核心分段");
+  const core = blocks.find(block => block.kind === "role")!;
+  requireValue(core.enabled && ["name", "description", "personality"].every(field =>
+    new RegExp(`\\{\\{\\s*char\\.${field}\\s*\\}\\}`).test(core.text)), "角色核心必须启用并保留名称、描述与性格变量");
+  for (const kind of ["persona", "scenario", "examples", "system", "depth", "history"]) {
+    requireValue(blocks.filter(block => block.kind === kind).length <= 1, "角色材料分段不能重复");
+  }
+  return { schemaVersion: 1, name: text(input.name, 120, true), blocks };
 }
 function persona(raw: unknown): Persona {
   const input = obj(raw);
@@ -82,7 +160,7 @@ function variables(raw: unknown): Variable[] {
 }
 function applied(raw: unknown): AppliedConfig {
   const input = obj(raw);
-  return { preset: input.preset === null ? null : preset(input.preset), persona: input.persona === null ? null : persona(input.persona),
+  return { preset: preset(input.preset), persona: input.persona === null ? null : persona(input.persona),
     rules: list(input.rules, 12, entry => rule(entry)), variables: variables(input.variables),
     replies: list(input.replies, 30, raw => {
       const entry = obj(raw);
@@ -116,6 +194,16 @@ function write(path: string, value: unknown): void {
 
 export class ConversationConfig {
   private readonly core = new InjectionCoreWorker(650);
+  private readonly native = new WeakMap<BindableSession, { time: number; sections: { name: string; text: string }[] }>();
+  private readonly lore = new WeakMap<BindableSession, { selection: string; unplaced: UnplacedEntry[] }>();
+
+  observeNative(session: BindableSession, assembly: { sections: { name: string; text: string }[] }): void {
+    this.native.set(session, { time: Date.now(), sections: assembly.sections.map(({ name, text }) => ({ name, text })) });
+  }
+
+  observeLore(session: BindableSession, selection: string, unplaced: UnplacedEntry[]): void {
+    this.lore.set(session, { selection, unplaced });
+  }
 
   constructor(private readonly home: string, private readonly profileId: string) {}
 
@@ -135,14 +223,17 @@ export class ConversationConfig {
     const paths = this.paths(role, id);
     const local = read(paths.library, library);
     const session = read(paths.session, empty);
-    return { applied: applied(session.value), library: local.value, sessionRevision: session.revision,
+    return { applied: applied(session.value), defaultPreset: defaultRolePreset(), library: { ...local.value,
+      presets: local.value.presets.map(item => ({ ...item, value: preset(item.value) })),
+      starter: local.value.starter === null ? null : preset(local.value.starter) }, sessionRevision: session.revision,
       libraryRevision: local.revision, role: role.titleAtSelection,
       scope: hash(this.directory(role)), selection: hash(JSON.stringify(role)) };
   }
 
-  runtime(role: ConversationRole, id: string) {
+  runtime(role: ConversationRole, id: string, session?: BindableSession) {
     const paths = this.paths(role, id);
-    return { config: applied(read(paths.session, empty).value), defaults: variables(read(paths.library, library).value.defaults) };
+    return { config: applied(read(paths.session, empty).value), defaults: variables(read(paths.library, library).value.defaults),
+      environment: session ? promptEnvironment(session, id) : { now: new Date().toISOString(), chat: { chat_id: id } } };
   }
 
   retainedFields(role: ConversationRole, id: string): string[] {
@@ -160,7 +251,7 @@ export class ConversationConfig {
     const paths = this.paths(role, id);
     if (read(paths.session, empty).revision !== null) return;
     const starter = read(paths.library, library).value.starter;
-    if (starter !== null) write(paths.session, { ...empty(), preset: preset(starter) });
+    write(paths.session, { ...empty(), preset: preset(starter) });
   }
 
   update(role: ConversationRole, id: string, body: Record<string, unknown>) {
@@ -188,7 +279,7 @@ export class ConversationConfig {
         case "starter": {
           const current = read(paths.session, empty);
           if (body.sessionRevision !== current.revision) throw new ChangedConfig("会话配置已更新，请重新读取");
-          value.starter = body.clear === true ? null : current.value.preset;
+          value.starter = body.clear === true ? null : preset(current.value.preset);
           break;
         }
         default: throw new InvalidConfig("未知配置操作");
@@ -198,11 +289,15 @@ export class ConversationConfig {
     return this.view(role, id);
   }
 
-  async compile(config: AppliedConfig, defaults: Variable[], character: string) {
+  async compile(config: AppliedConfig, defaults: Variable[], character: string | Record<string, unknown> | null,
+    environment: PromptEnvironment = { now: new Date().toISOString(), chat: {} }, catalogue = true) {
     const user = config.persona?.name ?? USER_PLACEHOLDER_VALUE;
     const values = Object.fromEntries([...defaults, ...config.variables].map(item => [item.name, item.value]));
-    const blocks = config.preset?.blocks.filter(block => block.enabled && block.text.trim()) ?? [];
-    const base = { character, user, description: "", variables: values };
+    const chosen = preset(config.preset);
+    const { __snapshotVersion, ...fields } = typeof character === "string" ? { name: character } : character ?? {};
+    const base = { card: character === null ? null : fields, user, description: config.persona?.description ?? "", variables: values,
+      ...environment, chat: { ...environment.chat,
+        ...(typeof __snapshotVersion === "string" ? { snapshot_version: __snapshotVersion } : {}) } };
     const warnings: string[] = [];
     let description = config.persona?.description ?? "";
     if (description) {
@@ -210,23 +305,51 @@ export class ConversationConfig {
       description = result.texts[0]!;
       warnings.push(...result.warnings);
     }
-    if (!blocks.length) return { user, description, blocks: [], warnings };
-    const result = await this.core.prompt({ texts: blocks.map(block => block.text), ...base, description });
+    const sources: Partial<Record<BlockKind, unknown>> = { persona: description, system: fields.system_prompt,
+      scenario: fields.scenario, examples: fields.example_messages, history: fields.post_history_instructions,
+      depth: (fields.depth_prompt as { text?: unknown } | null)?.text };
+    const states = chosen.blocks.map(block => ({ ...block, status: !block.enabled ? "disabled"
+      : block.kind !== "role" && block.kind !== "custom" && (typeof sources[block.kind] !== "string" || !(sources[block.kind] as string).trim()) ? "empty"
+      : !block.text.trim() ? "empty" : "enabled" }));
+    const blocks = states.filter(block => block.status === "enabled");
+    const result = await this.core.prompt({ texts: blocks.map(block => block.text), ...base,
+      card: character === null ? null : { nickname: "", description: "", personality: "", ...fields }, description, catalogue });
     warnings.push(...result.warnings);
     let texts = result.texts;
     for (const rule of config.rules.filter(rule => rule.enabled)) {
-      try { texts = (await this.core.prompt({ texts, rule })).texts; }
+      try {
+        const editable = blocks.flatMap((block, index) => block.kind === "role" ? [] : [index]);
+        const replaced = (await this.core.prompt({ texts: editable.map(index => texts[index]!), rule })).texts;
+        texts = texts.map((value, index) => editable.includes(index) ? replaced[editable.indexOf(index)]! : value);
+      }
       catch {
         warnings.push(`正则「${rule.name}」未能完成，已保留此前文本，后续规则未执行`);
         break;
       }
     }
-    return { user, description, blocks: blocks.map((block, index) => ({ name: block.name, text: texts[index]! })), warnings };
+    const compiled = blocks.map((block, index) => ({ kind: block.kind, name: block.name, role: block.role, text: texts[index]! }));
+    const structured = await this.core.preset({
+      blocks: compiled, character: typeof fields.name === "string" ? fields.name : "", user,
+      depthPrompt: fields.depth_prompt && typeof fields.depth_prompt === "object"
+        ? fields.depth_prompt as Record<string, unknown> : undefined,
+    });
+    const messages = structured.messages.map(message => ({ ...message, delivery: presetDelivery(message) }));
+    const byBlock = compiled.map((block, index) => ({ ...block, messages: messages.filter(message => message.blockIndex === index),
+      unparsed: structured.unparsed.includes(index) }));
+    const unsupported = new Set(messages.filter(message => message.delivery === "unsupported").map(message => message.blockIndex));
+    return { user, description, preset: chosen.name, variables: result.variables ?? [],
+      blocks: byBlock, messages, states: states.map(state => {
+        const index = blocks.indexOf(state);
+        const { text: _text, ...summary } = state;
+        return { ...summary, unavailable: unsupported.has(index) || structured.unparsed.includes(index) };
+      }),
+      systemText: messages.filter(message => message.delivery === "system").map(message => message.text).join("\n\n"), warnings };
   }
 
   async serve(request: Request, find: (id: string) => BindableSession | undefined,
-    card: (role: ConversationRole, signal: AbortSignal, sourceId: string | null) => Promise<Persona>,
-    warn: () => void = () => undefined): Promise<Response> {
+    card: (role: ConversationRole, signal: AbortSignal, sourceId: string | null) => Promise<Record<string, unknown>>,
+    warn: () => void = () => undefined,
+    inspect?: (session: BindableSession, id: string) => Promise<ReturnType<typeof inspectLastRequest>>): Promise<Response> {
     const reply = (value: object, status = 200) => Response.json(value, {
       status, headers: { "cache-control": "no-store", "x-content-type-options": "nosniff" },
     });
@@ -244,7 +367,28 @@ export class ConversationConfig {
         }
         request.signal.throwIfAborted();
       };
-      if (request.method === "GET") return reply(this.view(role, id));
+      const lastRequest = async () => {
+        let actual = null;
+        let actualError: string | null = null;
+        try { actual = inspect ? await inspect(session!, id) : null; }
+        catch { actualError = "宿主请求记录暂时无法回放"; }
+        check();
+        return { actual, actualError };
+      };
+      const decorate = async (view: ReturnType<ConversationConfig["view"]>, config = view.applied, defaults = view.library.defaults) => {
+        const environment = promptEnvironment(session!, id);
+        let resource: Record<string, unknown> | null;
+        try { resource = await card(role, request.signal, null); }
+        catch { resource = null; }
+        check();
+        const compiled = await this.compile({ ...config, rules: [] }, defaults, resource, environment);
+        check();
+        const lore = this.lore.get(session!);
+        return { ...view, variables: compiled.variables, variableWarnings: compiled.warnings,
+          blockStates: compiled.states, native: this.native.get(session!) ?? null,
+          unplacedLore: lore?.selection === selected ? lore.unplaced : [] };
+      };
+      if (request.method === "GET") return reply(await decorate(this.view(role, id)));
       if (request.method !== "POST") return reply({ message: "方法不支持" }, 405);
       requireValue(/^application\/json(?:;|$)/i.test(request.headers.get("content-type") ?? ""), "需要 JSON 请求");
       const bytes = await request.arrayBuffer();
@@ -252,6 +396,12 @@ export class ConversationConfig {
       const body = obj(JSON.parse(new TextDecoder().decode(bytes)));
       check();
       if (body.selection !== hash(selected)) throw new ChangedConfig("当前角色已变化，请重新打开配置");
+      if (body.action === "inspect-request") return reply(await lastRequest());
+      if (body.action === "variables") {
+        const current = this.view(role, id);
+        return reply(await decorate(current, body.value === undefined ? current.applied : applied(body.value),
+          body.defaults === undefined ? current.library.defaults : variables(body.defaults)));
+      }
       if (body.action === "test") {
         const tested = rule(body.rule, true), sample = text(body.sample, 6000);
         const result = await this.core.prompt({ texts: [sample], rule: tested }).catch(() => {
@@ -268,7 +418,8 @@ export class ConversationConfig {
         if (body.action === "convert") return reply({ persona: persona(resource) });
         const current = this.runtime(role, id);
         const config = body.value === undefined ? current.config : applied(body.value);
-        const result = await this.compile(config, current.defaults, resource.name);
+        const result = await this.compile(config, body.defaults === undefined ? current.defaults : variables(body.defaults),
+          resource, promptEnvironment(session!, id));
         check();
         return reply(result);
       }

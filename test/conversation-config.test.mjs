@@ -3,7 +3,7 @@ import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
-import { ConversationConfig } from "../lib/dsh/conversation-config.js";
+import { ConversationConfig, defaultRolePreset, promptEnvironment } from "../lib/dsh/conversation-config.js";
 import { ROLE_RECORD } from "../lib/dsh/role.js";
 import { selectionRecord } from "./role-fixtures.mjs";
 
@@ -36,24 +36,117 @@ test("本地库、默认预设和会话版本分别保存，重启后恢复且�
     const local = store.update(identity, "first", { action: "save-preset", revision: saved.libraryRevision, value: config.preset });
     const starter = store.update(identity, "first", { action: "starter", revision: local.libraryRevision, sessionRevision: saved.sessionRevision });
     store.initialize(identity, "new");
-    assert.deepEqual(store.view(identity, "new").applied, { ...first.applied, preset: config.preset });
+    assert.deepEqual(store.view(identity, "new").applied, { ...first.applied, preset: saved.applied.preset });
     assert.deepEqual(store.view(identity, "old").applied, first.applied);
     assert.deepEqual(store.view(role("1002"), "first").library.presets, []);
     store.update(identity, "first", { action: "delete-preset", revision: starter.libraryRevision, value: local.library.presets[0].id });
     const reopened = new ConversationConfig(home, profile);
     try {
-      assert.deepEqual(reopened.view(identity, "first").applied, config);
-      assert.deepEqual(reopened.view(identity, "new").applied.preset, config.preset);
+      assert.deepEqual(reopened.view(identity, "first").applied, saved.applied);
+      assert.deepEqual(reopened.view(identity, "new").applied.preset, saved.applied.preset);
+      assert.deepEqual(saved.applied.preset.blocks.filter(block => block.kind === "custom")
+        .map(({ kind: _kind, ...block }) => block), config.preset.blocks, "legacy authored text is retained exactly");
     } finally { reopened.dispose(); }
   });
 });
 
 test("真实 Dart worker 展开人设和变量，保留未知宏，并只对启用的预设分段应用正则", async () => {
   await usingStore(async store => {
-    const preview = await store.compile(config, [{ name: "region", value: "旧值" }, { name: "weather", value: "晴" }], "Ada");
+    const preview = await store.compile(config, [{ name: "region", value: "旧值" }, { name: "weather", value: "晴" }], "Ada",
+      { now: "2030-01-02T03:04:05", chat: {} });
     assert.equal(preview.description, "旅人 造访 Ada");
-    assert.deepEqual(preview.blocks, [{ name: "场景", text: "Ada／旅人：/晴/{{time}}" }]);
-    assert.deepEqual(preview.warnings, ["{{time}}"]);
+    assert.equal(preview.blocks.find(block => block.kind === "custom").text, "Ada／旅人：/晴/03:04");
+    assert.match(preview.blocks.find(block => block.kind === "role").text, /Ada/);
+    assert.match(preview.blocks.find(block => block.kind === "persona").text, /旅人 ／ Ada/);
+    assert.deepEqual(preview.warnings, []);
+  });
+});
+
+test("变量目录与真实 worker 解析角色全字段、别名、子字段及当前版本一致", async () => {
+  await usingStore(async store => {
+    const fields = { name: "Ada", description: "{{user}}的朋友", personality: "冷静", nickname: "",
+      alternate_greetings: ["欢迎", "再见"], depth_prompt: { text: "{{char}}的口吻", depth: 0 },
+      tags: ["星空"], talkativeness: 0, character_version: "作者版本", __snapshotVersion: "12" };
+    const value = { ...config, rules: [], preset: { name: "字段", blocks: [{ name: "字段", enabled: true,
+      text: "{{description}}/{{char.personality}}/{{char.alternate_greetings.1}}/{{char.depth_prompt.depth}}/{{snapshot_version}}/{{version}}" }] } };
+    const result = await store.compile(value, [], fields);
+    assert.match(result.blocks.find(block => block.kind === "role").text, /旅人的朋友/);
+    assert.equal(result.blocks.find(block => block.kind === "custom").text, "旅人的朋友/冷静/再见/0/12/作者版本");
+    assert.equal(result.variables.find(entry => entry.name === "char.description").value, "旅人的朋友");
+    assert.equal(result.variables.find(entry => entry.name === "char.nickname").status, "empty");
+    assert.equal(result.variables.find(entry => entry.name === "original").status, "unavailable");
+  });
+});
+
+test("默认角色预设统一装配材料；可选块独立停用且角色核心不能被移除或正则清空", async () => {
+  await usingStore(async store => {
+    const selected = role();
+    const first = store.view(selected, "first");
+    assert.equal(first.applied.preset.name, "默认角色预设");
+    const value = { ...first.applied, persona: { name: "旅人", description: "人设唯一正文" },
+      rules: [{ name: "清空可选项", pattern: "[\\s\\S]+", flags: "g", replacement: "", enabled: true }] };
+    const fields = { name: "Ada", description: "角色唯一正文", personality: "冷静",
+      scenario: "场景唯一正文", example_messages: "<START>\n{{user}}: 示例提问\n{{char}}: 示例回复\n续行", system_prompt: "系统唯一正文",
+      depth_prompt: { text: "深度唯一正文", role: "assistant", depth: 2 }, post_history_instructions: "尾部唯一正文" };
+    const assembled = await store.compile({ ...value, rules: [] }, [], fields);
+    for (const marker of ["角色", "人设", "场景", "系统"]) {
+      assert.equal(assembled.systemText.split(marker + "唯一正文").length - 1, 1);
+    }
+    assert.deepEqual(assembled.messages.filter(part => part.delivery === "unsupported")
+      .map(({ role, position, depth, text }) => [role, position, depth, text]), [
+      ["user", "beforeHistory", undefined, "示例提问"],
+      ["assistant", "beforeHistory", undefined, "示例回复\n续行"],
+      ["assistant", "atDepth", 2, "【角色提示】\n深度唯一正文"],
+      ["system", "afterHistory", undefined, "尾部唯一正文"],
+    ]);
+    assert.doesNotMatch(assembled.systemText, /示例|深度唯一正文|尾部唯一正文/);
+    const ambiguous = await store.compile({ ...value, rules: [] }, [], { ...fields, example_messages: "没有说话者的示例" });
+    assert.equal(ambiguous.blocks.find(block => block.kind === "examples").unparsed, true);
+    assert.doesNotMatch(ambiguous.systemText, /没有说话者/);
+    const filtered = await store.compile(value, [], fields);
+    assert.match(filtered.systemText, /角色唯一正文/);
+    assert.doesNotMatch(filtered.systemText, /人设唯一正文/);
+    value.preset.blocks.find(block => block.kind === "persona").enabled = false;
+    const disabled = await store.compile({ ...value, rules: [] }, [], fields);
+    assert.doesNotMatch(disabled.systemText, /人设唯一正文/);
+    const empty = await store.compile({ ...first.applied, preset: defaultRolePreset() }, [], { name: "Ada", description: "role", personality: "" });
+    assert.equal(empty.states.find(block => block.kind === "persona").status, "empty");
+    assert.equal(empty.states.find(block => block.kind === "scenario").status, "empty");
+    const invalid = structuredClone(value);
+    invalid.preset.blocks = invalid.preset.blocks.filter(block => block.kind !== "role");
+    assert.throws(() => store.update(selected, "first", { action: "apply", revision: null, value: invalid }), /角色核心/);
+    invalid.preset = defaultRolePreset();
+    invalid.preset.blocks.find(block => block.kind === "role").enabled = false;
+    assert.throws(() => store.update(selected, "first", { action: "apply", revision: null, value: invalid }), /角色核心/);
+    const restored = store.update(selected, "first", { action: "apply", revision: null, value: { ...value, preset: null } });
+    assert.equal(restored.applied.preset.name, "默认角色预设");
+  });
+});
+
+test("会话变量排除工具、注入和无来源正文，不回退到原始日志", () => {
+  const user = { id: "u", role: "user", source: { kind: "user" }, content: [{ type: "text", text: "你好" }] };
+  const assistant = { id: "a", role: "assistant", source: { kind: "model" }, content: [{ type: "text", text: "欢迎" }] };
+  const events = [
+    { type: "user/message", time: 1000, data: user },
+    { type: "assistant/message", time: 61000, data: { message: assistant } },
+  ];
+  const session = {
+    snapshotEvents: () => events,
+    surface: { nodes: [0, 1] },
+    deriveMessages: () => [
+      user, assistant,
+      { ...user, source: { kind: "starry" } },
+      { ...user, source: undefined },
+      { ...assistant, content: [{ type: "tool-call" }] },
+      { ...assistant, role: "tool" },
+    ],
+  };
+  assert.deepEqual(promptEnvironment(session, "session", new Date(121000)).chat, {
+    chat_id: "session", message_count: 2, idle_duration: 1, last_message: "欢迎",
+    last_user_message: "你好", last_char_message: "欢迎",
+  });
+  assert.deepEqual(promptEnvironment({ snapshotEvents: session.snapshotEvents }, "session").chat, {
+    chat_id: "session", message_count: 0,
   });
 });
 
@@ -68,6 +161,13 @@ test("配置路由拒绝普通会话、过期选择和无效规则；预览与�
     const response = await serve("role");
     assert.equal(response.status, 200);
     const view = await response.json();
+    assert.equal(view.variables.find(entry => entry.name === "char.name").value, "Ada");
+    const draftCatalogue = await serve("role", { action: "variables", selection: view.selection,
+      value: config, defaults: [{ name: "weather", value: "{{char.name}}的天气" }] });
+    const draftResult = await draftCatalogue.json();
+    assert.equal(draftResult.variables.find(entry => entry.name === "weather").value, "Ada的天气");
+    assert.equal(draftResult.variables.find(entry => entry.name === "user").value, "旅人");
+    assert.equal(draftResult.sessionRevision, null, "reading draft values does not apply the draft");
     assert.equal((await serve("role", { action: "apply", selection: "wrong", revision: null, value: config })).status, 409);
     const invalid = structuredClone(config);
     invalid.rules[0].pattern = "[";
@@ -79,5 +179,57 @@ test("配置路由拒绝普通会话、过期选择和无效规则；预览与�
     const converted = await serve("role", { action: "convert", selection: view.selection, cardId: "" });
     assert.deepEqual(await converted.json(), { persona: { name: "Ada", description: "只复制描述" } });
     assert.equal((await (await serve("role")).json()).sessionRevision, null);
+  });
+});
+
+test("保存回执不依赖预览，预览失败后仍可用新修订号继续保存", async () => {
+  await usingStore(async store => {
+    const identity = role();
+    const session = { snapshotEvents: () => [{ type: ROLE_RECORD, data: identity }] };
+    const initial = store.view(identity, "role");
+    const serve = body => store.serve(new Request("https://dsh.example/api/starry.conversation-config?session=role", {
+      method: "POST", headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ selection: initial.selection, ...body }),
+    }), () => session, async () => ({ name: "Ada" }));
+    let compiled = 0;
+    store.compile = async () => { compiled++; throw new Error("Starry core timed out"); };
+    const saved = await serve({ action: "apply", revision: initial.sessionRevision, value: config });
+    assert.equal(saved.status, 200);
+    const view = await saved.json();
+    assert.ok(view.sessionRevision);
+    assert.equal(compiled, 0);
+    assert.equal((await serve({ action: "variables" })).status, 503);
+    assert.equal(compiled, 1);
+    const next = await serve({ action: "apply", revision: view.sessionRevision,
+      value: { ...view.applied, variables: [{ name: "region", value: "north" }] } });
+    assert.equal(next.status, 200);
+    assert.deepEqual(store.view(identity, "role").applied.variables, [{ name: "region", value: "north" }]);
+  });
+});
+
+test("未观测原生分段时可独立回放实际请求，不读取角色资源", async () => {
+  await usingStore(async store => {
+    const identity = role();
+    const session = { snapshotEvents: () => [{ type: ROLE_RECORD, data: identity }] };
+    const { selection } = store.view(identity, "role");
+    const request = new Request("https://dsh.example/api/starry.conversation-config?session=role", {
+      method: "POST", headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ action: "inspect-request", selection }),
+    });
+    const actual = { system: "DSH 与 Starry 已发送的合并正文", model: "sent-model", messageCount: 2,
+      tools: [], runtime: [], injections: [] };
+    let resourceReads = 0;
+    const response = await store.serve(request, () => session, async () => {
+      resourceReads++;
+      throw new Error("角色资源不可用");
+    }, undefined, async (target, id) => {
+      assert.equal(target, session);
+      assert.equal(id, "role");
+      return actual;
+    });
+    assert.equal(response.status, 200);
+    assert.deepEqual(await response.json(), { actual, actualError: null });
+    assert.equal(resourceReads, 0);
+    assert.equal(store.view(identity, "role").sessionRevision, null);
   });
 });

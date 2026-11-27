@@ -18,11 +18,13 @@ const { Storage } = await import(host + "dsh-storage/lib/index.js");
 const storageJSON = await import(host + "dsh-storage-json/lib/index.js");
 const domain = await import(host + "dsh-storage-domain/lib/index.js");
 const persistence = await import(host + "dsh-session-persistence-jsonl/lib/index.js");
-const { createUserMessage } = await import(host + "dsh-llm/lib/index.js");
+const { createUserMessage, createSystemMessage, createAssistantMessage } = await import(host + "dsh-llm/lib/index.js");
 const { renderPrompt } = await import(host + "dsh-system-prompt/lib/index.js");
 const { SessionProjectionRegistry } = await import(host + "dsh-session-projection/lib/index.js");
 const { SettingsForms } = await import(host + "dsh-settings/lib/index.js");
 const { apply, Config } = await import("../lib/dsh/index.js");
+const { promptEnvironment } = await import("../lib/dsh/conversation-config.js");
+const { inspectLastRequest } = await import("../lib/dsh/prompt-inspection.js");
 const { PluginOAuth } = await import("../lib/dsh/oauth.js");
 const { accountLibrary } = await import("../lib/dsh/catalog-reader.js");
 const { ROLE_RECORD, ROLE_PROJECTION, conversationRole, roleProjection, roleAppearanceProjection } =
@@ -83,6 +85,26 @@ const additionalEvidence = [];
     await settingsRoot.fiber.dispose();
   }
 }
+{
+  const log = Session.create("preset-request-replay");
+  const original = createSystemMessage("ORIGINAL_SENT_SYSTEM");
+  log.append("system/message", { turn: 1, step: 1, message: original }, { surfaceOp: "append" });
+  log.append("request/header", { reason: "initial", header: { config: { model: "sent-model", provider: "fixture" },
+    tools: [{ name: "sent-tool", description: "native", parameters: { type: "object" } }] } });
+  log.append("user/message", createUserMessage({ content: [{ type: "text", text: "SENT_RUNTIME" }],
+    source: { kind: "runtime-context" } }), { surfaceOp: "append" });
+  log.append("assistant/message", { turn: 1, step: 1, message: createAssistantMessage({
+    content: [{ type: "text", text: "ANSWER_MUST_NOT_BE_IN_REQUEST" }] }) }, { surfaceOp: "append" });
+  log.append("system/message", { turn: 2, step: 1, message: createSystemMessage("UNSENT_EDIT") },
+    { surfaceOp: { op: "replace", startSeq: 0, endSeq: 0 }, sourceEventSeqs: [0] });
+  const actual = inspectLastRequest(log, log.id, { Session });
+  assert.equal(actual.system, "ORIGINAL_SENT_SYSTEM");
+  assert.equal(actual.model, "sent-model");
+  assert.deepEqual(actual.runtime, ["SENT_RUNTIME"]);
+  assert.equal(actual.tools[0].name, "sent-tool");
+  assert.equal(actual.messageCount, 2, "the assistant settlement and subsequent unsent edits are excluded");
+  assert.equal(inspectLastRequest(Session.create("never-sent"), "never-sent", { Session }), null);
+}
 const credentials = {
   resolve: async ref => values.has(ref) ? { value: values.get(ref), source: "fixture" } : undefined,
   describe: async () => ({ configured: false, writable: true }),
@@ -94,7 +116,7 @@ const live = new Map();
 const inert = () => () => {};
 const selection = { version: 2, title: "Ada", backendId: backend, accountId: "1001",
   assetLocators: [accountLibrary("1001") + "#character/20000000-0000-4000-8000-000000000001"], expectedVersions: {} };
-const config = { injectRatio: 0.7 };
+const config = { injectRatio: 0.7, recallMaxCandidates: 0 };
 const diagnostics = [];
 const setup = ctx => apply(ctx.extend({
   baseUrl: pathToFileURL(join(scratch, "different-plugin-directory") + "/").href,
@@ -333,17 +355,25 @@ try {
       globalThis.fetch = originalFetch;
     }
   }
-  const assembly = signal => root.waterfall("system-prompt/assemble", {}, { agent, signal }, async () => ({
-    sections: [{ name: "host:base", text: "Host prompt" }], variables: { model: "current-host-model" },
+  const nativeSections = [{ name: "host:base", text: "Host prompt" }, { name: "host:workspace", text: "Workspace prompt" }];
+  const assembly = (signal, owner = agent) => root.waterfall("system-prompt/assemble", {}, { agent: owner, signal }, async () => ({
+    sections: [...nativeSections], variables: { model: "current-host-model" },
   }));
   const first = await assembly();
-  assert.match(first.sections.find(section => section.name === "starry:character-card").text, /PERSONA_LOCAL_ONLY/);
+  assert.deepEqual(first.sections.map(section => section.name), ["host:base", "host:workspace", "starry:conversation-preset"]);
+  assert.match(first.sections.find(section => section.name === "starry:conversation-preset").text, /PERSONA_LOCAL_ONLY/);
+  assert.equal(first.sections.some(section => section.name === "starry:character-card" || section.name === "starry:user-persona"), false);
   const configRoute = fetchRoutes.get("/api/starry.conversation-config");
   assert.ok(configRoute);
   const configUrl = `http://localhost/api/starry.conversation-config?session=${session.id}`;
   const localConfigView = await (await configRoute.fetch(new Request(configUrl))).json();
+  assert.deepEqual(localConfigView.native.sections, nativeSections);
+  assert.equal(localConfigView.variables.find(entry => entry.name === "char.description").value, "PERSONA_LOCAL_ONLY");
+  assert.equal(localConfigView.variables.find(entry => entry.name === "snapshot_version").value, "5");
   const localConfig = { persona: { name: "第一人设", description: "{{user}} 的本地人设" },
-    preset: { name: "本地预设", blocks: [{ name: "演绎", text: "{{char}} 与 {{user}}。{{unknown-dsh-macro}}", enabled: true }] },
+    preset: { name: "本地预设", blocks: [{ name: "演绎",
+      text: "{{char}} 与 {{user}}。{{char.description}}/{{input}}/{{chat_id}}/{{snapshot_version}}/{{time}}。{{unknown-dsh-macro}}"
+        + "\n历史：{{last_message}}/{{last_user_message}}/{{last_char_message}}/{{message_count}}", enabled: true }] },
     rules: [], variables: [], replies: [] };
   const applyConfig = async revision => {
     const response = await configRoute.fetch(new Request(configUrl, {
@@ -364,14 +394,40 @@ try {
     assert.equal(response.status, 200);
     assert.equal((await response.json()).user, "第一人设");
   } finally { globalThis.fetch = authorizedFetch; }
+  const historySession = Session.create(session.id, session.snapshotEvents());
+  const historyAgent = { ...agent, session: historySession };
+  const historyUser = text => createUserMessage({ content: [{ type: "text", text }], source: { kind: "user" } });
+  historySession.append("user/message", historyUser("SURVIVING_USER"), { surfaceOp: "append" });
+  const survivingReply = historySession.append("assistant/message", { turn: 1, step: 1, stream: [], message: createAssistantMessage({
+    content: [{ type: "text", text: "SURVIVING_ASSISTANT" }], source: { provider: "fixture", model: "fixture" },
+  }) }, { surfaceOp: "append" });
+  const shadowedUser = historySession.append("user/message", historyUser("SHADOWED_USER"), { surfaceOp: "append" });
+  const shadowedReply = historySession.append("assistant/message", { turn: 1, step: 1, stream: [], message: createAssistantMessage({
+    content: [{ type: "text", text: "SHADOWED_ASSISTANT" }], source: { provider: "fixture", model: "fixture" },
+  }) }, { surfaceOp: "append" });
+  historySession.append("system/message", { turn: 1, step: 1, message: createSystemMessage("HOST_CHECKPOINT") },
+    { surfaceOp: { op: "replace", startSeq: shadowedUser.seq, endSeq: shadowedReply.seq },
+      sourceEventSeqs: [shadowedUser.seq, shadowedReply.seq] });
+  assert.match(JSON.stringify(historySession.snapshotEvents()), /SHADOWED_USER/);
+  assert.deepEqual(promptEnvironment(historySession, session.id, new Date(survivingReply.time + 120000)).chat, {
+    chat_id: session.id, message_count: 2, idle_duration: 2, last_message: "SURVIVING_ASSISTANT",
+    last_user_message: "SURVIVING_USER", last_char_message: "SURVIVING_ASSISTANT",
+  });
+  root.emit("agent/inbox/claimed", { agent: historyAgent, turn: 1,
+    message: createUserMessage({ content: [{ type: "text", text: "输入变量验收" }], source: { kind: "user" } }) });
   const turn = new AbortController().signal;
-  const rendered = renderPrompt(await assembly(turn));
+  const rendered = renderPrompt(await assembly(turn, historyAgent));
   assert.match(rendered, /第一人设 的本地人设/);
+  assert.equal(rendered.split("第一人设 的本地人设").length - 1, 1, "persona has exactly one preset-owned slot");
   assert.match(rendered, /\{\{unknown-dsh-macro\}\}/, "literal plugin sections bypass official strict interpolation");
+  assert.ok(rendered.includes(`PERSONA_LOCAL_ONLY/输入变量验收/${session.id}/5/`));
+  assert.match(rendered, /历史：SURVIVING_ASSISTANT\/SURVIVING_USER\/SURVIVING_ASSISTANT\/2/);
+  assert.doesNotMatch(rendered, /SHADOWED_USER|SHADOWED_ASSISTANT|HOST_CHECKPOINT/);
+  additionalEvidence.push("native surface replacement does not leak into Dart preset variables");
   localConfig.persona.name = "下一轮人设";
   await applyConfig(configured.sessionRevision);
-  assert.match(renderPrompt(await assembly(turn)), /第一人设/);
-  assert.match(renderPrompt(await assembly(new AbortController().signal)), /下一轮人设/);
+  assert.match(renderPrompt(await assembly(turn, historyAgent)), /第一人设/);
+  assert.match(renderPrompt(await assembly(new AbortController().signal, historyAgent)), /下一轮人设/);
   const repairSession = Session.create("starry-repair-session");
   appendPluginRecord(repairSession, ROLE_RECORD, {
     version: 1, title: "Unprepared", assetLocators: ["local#character/old"],
@@ -396,11 +452,24 @@ try {
   });
   assert.deepEqual(conversationRole(repairSession), role);
   await projectionRoot.fiber.dispose();
-  measured = 10000;
-  config.injectRatio = 0;
+  const userMessage = text => createUserMessage({ content: [{ type: "text", text }], source: { kind: "user" } });
+  session.append("user/message", userMessage("prior-history-key"), { surfaceOp: "append" });
+  session.append("user/message", createUserMessage({ content: [{ type: "text", text: "injected-only-key" }],
+    source: { kind: "runtime-context" } }), { surfaceOp: "append" });
+  const claim = (messages, turn) => {
+    for (const message of messages) root.emit("agent/inbox/claimed", { agent, turn, message });
+  };
   const claimed = [createUserMessage({
     content: [{ type: "text", text: "星河 PRIVATE_CHAT" }], source: { kind: "user" },
   })];
+  const loreTurn = new AbortController().signal;
+  claim(claimed, 2);
+  const lorePrompt = renderPrompt(await assembly(loreTurn));
+  assert.match(lorePrompt, /Host prompt[\s\S]*WORLD_SYSTEM_BEFORE[\s\S]*PERSONA_LOCAL_ONLY[\s\S]*WORLD_SYSTEM_AFTER/,
+    diagnostics.join("; "));
+  assert.doesNotMatch(lorePrompt, /WORLD_(UNSUPPORTED_ASSISTANT|WRONG_SYNTHETIC|INVALID_DEPTH)/);
+  measured = 10000;
+  config.injectRatio = 0;
   const preStep = messages => root.waterfall("agent/pre-step", { agent, messages }, async () => ({
     kind: "enter", messages: [...messages],
   }));
@@ -415,11 +484,18 @@ try {
   const lore = decision.messages.find(item => item.source?.kind === "starry");
   assert.match(lore.content[0].text, /WORLD_LOCAL_ONLY/);
   assert.equal(lore.source.kind, "starry");
+  assert.equal(decision.messages.at(-2), lore, "depth one is immediately before the real user message");
+  const observed = await (await configRoute.fetch(new Request(configUrl))).json();
+  assert.deepEqual(observed.unplacedLore.map(item => [item.uid, item.placement.role, item.placement.depth]),
+    [["assistant", "assistant", 0], ["negative", "user", -1]]);
   for (const message of decision.messages) session.append("user/message", message, { surfaceOp: "append" });
   assert.match(JSON.stringify(session.deriveMessages()), /WORLD_LOCAL_ONLY/, "injection survives the host's real log projection");
   const restored = Session.create(session.id, session.snapshotEvents());
   assert.deepEqual(conversationRole(restored), role);
   assert.deepEqual(restored.deriveMessages(), session.deriveMessages(), "all injected messages survive full session restore");
+  restored.append("system/message", { turn: 2, step: 1, message: createSystemMessage(lorePrompt) }, { surfaceOp: "append" });
+  assert.match(Session.create(restored.id, restored.snapshotEvents()).deriveMessages().find(item => item.role === "system").content[0].text,
+    /WORLD_SYSTEM_BEFORE[\s\S]*WORLD_SYSTEM_AFTER/);
   if (withSkills) {
     const skillMessages = restored.deriveMessages().filter(message => message.source.kind === "skill-invocation");
     assert.equal(skillMessages.length, 1);
@@ -427,10 +503,12 @@ try {
   }
   config.injectRatio = 0.7;
   measured = 100;
-  await assembly();
+  assert.match(renderPrompt(await assembly(loreTurn)), /WORLD_SYSTEM_BEFORE/, "same-turn tool continuation retains system lore");
   assert.equal((await preStep([])).messages.length, 0, "tool continuation adds no worldbook events");
-  await assembly();
-  assert.equal((await preStep(claimed)).messages.length, withSkills ? 2 : 1, "restored book/uid identity prevents duplicates");
+  const repeated = [userMessage("星河 PRIVATE_CHAT")];
+  claim(repeated, 3);
+  await assembly(new AbortController().signal);
+  assert.equal((await preStep(repeated)).messages.length, withSkills ? 2 : 1, "restored book/uid identity prevents duplicates");
   if (downloadedBackground && withSkills) {
     await root.sessions.flush(session);
     const oldBoundary = session.snapshotEvents().at(-1).seq;
@@ -544,15 +622,19 @@ try {
       globalThis.fetch = originalFetch;
       const offlineTurns = ["星河", "星河 黄昏"];
       for (const [index, text] of offlineTurns.entries()) {
+        const messages = [userMessage(text)];
+        claim(messages, index + 4);
         const header = await assembly(new AbortController().signal);
         assert.equal(header.sections[0].name, "host:base");
         assert.match(renderPrompt(header), /PERSONA_LOCAL_ONLY/, diagnostics.join("; "));
         assert.match(renderPrompt(header), /下一轮人设/);
-        const messages = [createUserMessage({ content: [{ type: "text", text }], source: { kind: "user" } })];
         const decision = await preStep(messages);
         const lore = decision.messages.filter(item => item.source.kind === "starry");
         assert.equal(lore.length, index, "existing lore stays deduplicated; second turn adds one new entry");
-        if (index) assert.match(lore[0].content[0].text, /WORLD_NEW_ON_SECOND_TURN/);
+        if (index) {
+          assert.match(lore[0].content[0].text, /WORLD_NEW_ON_SECOND_TURN/);
+          assert.equal(decision.messages.at(-1), lore[0], "depth zero is after the last real user message");
+        }
         for (const message of decision.messages) session.append("user/message", message, { surfaceOp: "append" });
       }
       const status = async () => (await (await fetchRoutes.get("/api/starry.role-selection").fetch(new Request(
@@ -571,7 +653,7 @@ try {
     }
   }
   const untouched = await assembly();
-  assert.equal(untouched.sections.length, 1, "unloading removes production listeners");
+  assert.deepEqual(untouched.sections, nativeSections, "unloading leaves only the host sections");
   const report = { verified: ["native owner operation and session services", "profile identity", "credential events",
     "actual plugin record", "session replay", "two local seams", "frozen budget", "tool continuation",
     "deduplication", "unload", ...additionalEvidence, ...verifiedOffline] };

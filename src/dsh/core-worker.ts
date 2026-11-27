@@ -1,5 +1,27 @@
 import { Worker } from "node:worker_threads";
-import type { ResolveInjectionsRequest, ResolveInjectionsResult } from "../client/index.js";
+import type { ResolveInjectionsRequest, ResolveInjectionsResult, ResolvedEntry } from "../client/index.js";
+
+export type PromptRole = "system" | "user" | "assistant";
+export type PresetMessage = { blockIndex: number; role: PromptRole; text: string;
+  position: "beforeHistory" | "atDepth" | "afterHistory"; depth?: number };
+export type WorldInfoPlacement = { role: PromptRole;
+  position: "before" | "after" | "atDepth" | "anTop" | "anBottom" | "emTop" | "emBottom" | "outlet";
+  depth?: number; outlet?: string };
+export type UnplacedEntry = Pick<ResolvedEntry, "book" | "uid"> & { placement: WorldInfoPlacement };
+export type SnapshotResolveResult = Omit<ResolveInjectionsResult, "entries"> & {
+  entries: (ResolvedEntry & { placement?: WorldInfoPlacement })[];
+  unplaced?: UnplacedEntry[];
+};
+export type WorldInfoContext = { history: string[]; appendableDepth: number; personaDescription: string };
+export function isPromptRole(value: unknown): value is PromptRole {
+  return value === "system" || value === "user" || value === "assistant";
+}
+function validPlacement(value: WorldInfoPlacement | undefined): boolean {
+  return !!value && isPromptRole(value.role) &&
+    ["before", "after", "atDepth", "anTop", "anBottom", "emTop", "emBottom", "outlet"].includes(value.position) &&
+    (value.position === "atDepth" ? Number.isInteger(value.depth) : value.depth === undefined) &&
+    (value.outlet === undefined || (value.position === "outlet" && typeof value.outlet === "string"));
+}
 
 export interface SnapshotPayload {
   schemaVersion: 1;
@@ -10,6 +32,18 @@ export interface SnapshotPayload {
 export interface LocalPromptResult {
   texts: string[];
   warnings: string[];
+  variables?: PromptVariable[];
+}
+
+export interface PromptVariable {
+  name: string;
+  macro: string;
+  label: string;
+  group: string;
+  description: string;
+  value: string;
+  status: "available" | "empty" | "unavailable" | "dynamic";
+  aliases: string[];
 }
 
 export class InjectionCoreWorker {
@@ -26,14 +60,31 @@ export class InjectionCoreWorker {
     private readonly workerUrl = new URL("./core-worker-thread.js", import.meta.url),
   ) {}
 
-  async resolve(snapshot: SnapshotPayload, request: ResolveInjectionsRequest): Promise<ResolveInjectionsResult> {
-    const result = await this.call({ snapshot, request }) as ResolveInjectionsResult;
+  async resolve(snapshot: SnapshotPayload, request: ResolveInjectionsRequest, worldInfo?: WorldInfoContext): Promise<SnapshotResolveResult> {
+    const result = await this.call({ snapshot, request, worldInfo }) as SnapshotResolveResult;
     if (typeof result !== "object" || result === null || !Array.isArray(result.entries) ||
         (result.card !== null && (typeof result.card?.name !== "string" || typeof result.card?.systemText !== "string")) ||
         result.entries.some(entry => typeof entry?.book !== "string" || typeof entry.uid !== "string" ||
           typeof entry.content !== "string" || (entry.key !== undefined && typeof entry.key !== "string") ||
-          !Number.isInteger(entry.insertionOrder))) {
+          !Number.isInteger(entry.insertionOrder) || (worldInfo !== undefined && !validPlacement(entry.placement))) ||
+        (result.unplaced !== undefined && (!Array.isArray(result.unplaced) ||
+          result.unplaced.some(entry => typeof entry?.book !== "string" || typeof entry.uid !== "string" ||
+            !validPlacement(entry.placement))))) {
       throw new Error("Starry core returned invalid output");
+    }
+    return result;
+  }
+
+  async preset(localPreset: { blocks: { kind: string; text: string; role?: PromptRole }[];
+    character: string; user: string; depthPrompt?: Record<string, unknown> }) {
+    const result = await this.call({ localPreset }) as { messages: PresetMessage[]; unparsed: number[] };
+    const index = (value: number) => Number.isInteger(value) && value >= 0 && value < localPreset.blocks.length;
+    if (!Array.isArray(result?.messages) || !Array.isArray(result.unparsed) ||
+        result.messages.some(message => !message || !index(message.blockIndex) || !isPromptRole(message.role) ||
+          typeof message.text !== "string" || !["beforeHistory", "atDepth", "afterHistory"].includes(message.position) ||
+          (message.position === "atDepth" ? !Number.isInteger(message.depth) || message.depth! < 0 : message.depth !== undefined)) ||
+        result.unparsed.some(value => !index(value))) {
+      throw new Error("Starry core returned invalid preset output");
     }
     return result;
   }

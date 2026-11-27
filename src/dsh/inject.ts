@@ -13,6 +13,7 @@
  * matters: content that is already in the log must never be injected twice.
  */
 import type { ResolvedEntry } from "../client/index.js";
+import type { SnapshotResolveResult, UnplacedEntry } from "./core-worker.js";
 
 /**
  * The slice of a host session the dedupe scan needs.
@@ -26,7 +27,9 @@ import type { ResolvedEntry } from "../client/index.js";
  * package just to borrow a type would couple the plugin to its version.
  */
 export interface BindableSession {
-  snapshotEvents(): readonly { type: string; data?: unknown }[];
+  snapshotEvents(): readonly { type: string; data?: unknown; time?: number }[];
+  deriveMessages?(): readonly unknown[];
+  readonly surface?: { readonly nodes: readonly number[] };
 }
 
 /**
@@ -258,4 +261,58 @@ export function flattenText(message: unknown): string {
       && typeof (block as { text?: unknown }).text === "string")
     .map(block => block.text)
     .join("\n");
+}
+
+type HostMessage = { id: string; role: string; source?: { kind?: string } };
+
+function hostMessage(value: unknown): HostMessage | undefined {
+  if (value === null || typeof value !== "object") return;
+  const message = value as HostMessage;
+  if (typeof message.id === "string" && message.id && typeof message.role === "string") return message;
+}
+
+export function realUserMessage(value: unknown): value is HostMessage & { role: "user" } {
+  const message = hostMessage(value);
+  return message?.role === "user" && message.source?.kind === "user";
+}
+
+/** Read only the host's current replay surface. Injected context and tools
+ * neither trigger lore nor consume a slot in the configured scan window. */
+export function worldInfoHistory(messages: readonly unknown[], claimed: readonly HostMessage[]): string[] {
+  const pending = new Set(claimed.map(message => message.id));
+  return [...messages.filter(value => {
+    const message = hostMessage(value);
+    return message && !pending.has(message.id) &&
+      (realUserMessage(message) || (message.role === "assistant" && message.source?.kind === "model" &&
+        !!flattenText(value).trim()));
+  }), ...claimed].map(flattenText);
+}
+
+/** At-depth user lore can only be appended within the incoming real-user batch. */
+export function appendRoleLore(
+  decision: unknown[],
+  claimed: readonly HostMessage[],
+  entries: SnapshotResolveResult["entries"],
+  snapshotId: string,
+): { messages: unknown[]; unplaced: UnplacedEntry[] } {
+  const anchors = decision.flatMap((value, index) => realUserMessage(value) ? [{ id: value.id, index }] : []);
+  const exact = anchors.length === claimed.length && anchors.every((entry, index) => entry.id === claimed[index]!.id);
+  const unplaced: UnplacedEntry[] = [];
+  const insertions = new Map<number, UserMessageLike[]>();
+  for (const entry of entries) {
+    const placement = entry.placement;
+    if (placement?.role !== "user" || placement.position !== "atDepth") continue;
+    const depth = placement.depth!;
+    if (!exact || anchors.length === 0 || depth < 0 || depth > anchors.length) {
+      unplaced.push({ book: entry.book, uid: entry.uid, placement });
+      continue;
+    }
+    const index = depth === 0 ? anchors.at(-1)!.index + 1 : anchors[anchors.length - depth]!.index;
+    const slot = insertions.get(index) ?? [];
+    slot.push(entryToUserMessage(entry, snapshotId));
+    insertions.set(index, slot);
+  }
+  return { unplaced, messages: insertions.size === 0 ? decision :
+    [...decision.flatMap((message, index) => [...(insertions.get(index) ?? []), message]),
+      ...(insertions.get(decision.length) ?? [])] };
 }

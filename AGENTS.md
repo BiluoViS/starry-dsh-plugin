@@ -6,13 +6,14 @@
 
 - 普通会话提交 `workspacePath`、可选 `workspaceId` 与本步可信 `model`，Gateway 按默认 profile 或工作区路径最长段前缀选择资源。角色会话由 owner-only `POST /api/starry.role-operations` 统一创建；先通过 OAuth 准备服务端可信快照，再登记工作区并持久写入 V1 `plugin:starry/role` 记录。角色会话只使用记录选定的快照与 Dart JS 核心，不回退 Gateway 或工作区默认选择。
 - DSH 不保存独立的 session ID → resource ID 映射，不提供默认角色配置。角色记录是会话的唯一选择来源，`starry.role` 投影仅用于侧栏展示与归类；侧栏在工作区上方展示角色入口及角色会话，点击恢复正常会话。角色会话不在工作区列表重复展示，但必须保留运行时工作区归属。无角色投影的普通会话不能按名称归到角色区。
-- `system-prompt/assemble` 承载角色卡；`agent/pre-step` 承载世界书条目。
+- 角色预设先保留 `messages[]` 的角色与位置；只有聊天历史前的 `system` 消息进入 `starry:conversation-preset`。世界书系统条目可在角色预设前后组装，深度处的 `user` 条目仅能通过 `agent/pre-step` 插入当前批次。普通 Gateway 会话保留成品卡和扁平世界书通道。
 - 角色会话可从原生「对话配置」页签（空白会话从行菜单）管理本地配置。只读实际角色记录确定作用域，以宿主回合信号冻结已应用版本。预览与实际组装共享本地 Dart worker，新增段落使用官方 `interpolate: false`。不得改写世界书历史、普通会话或输入框内部状态。
 - 「对话配置」显示时，在当前会话容器内隐藏原生输入座位及聊天宽度拖拽条；返回对话恢复。官方 0.2.2-rc.3 的 `.kiGsTW_widthHandle` 会跨越配置页按钮，不能只隐藏输入框而保留拖拽层。配置内容从页面顶部开始排列。
-- 世界书条目必须作为带 `source.kind = "starry"` 的 `user/message` 会话事件进入宿主日志；角色卡必须进入 `starry:character-card` section。
-- 所有注入失败均 fail-open：不注入，但不得阻断正常对话。
+- 内置变量目录与解析器共用 Dart 核心定义。角色字段用 `{{char.字段名}}`，数组与对象同时提供整体 JSON 和子项路径；字段读取当前选定快照，不读取云端最新卡。目录显示说明、值、别名与状态。自定义变量走 `getvar` 独立命名空间，会话覆盖优先且空值有效。日期、历史与已提交输入按本轮冻结；缺失、未知与循环引用必须可见，写入宏不执行。详见 `CONTRACT.md` 的对话配置契约。
+- 世界书 `user` 条目须带 `source.kind = "starry"` 进入宿主日志；`system` 条目由宿主随系统提示记录。官方宿主无法投递的角色与位置须可见，不伪造模型回复、不改写历史。默认角色预设必选核心、可选材料空值不发送；不另加独立角色卡或人设 section。原生内容只读，实际预览通过宿主 Session 回放最近模型响应之前的请求状态。
+- 注入失败保持 fail-open，不阻断普通对话。迁移后明确待恢复的角色会话可查看历史，但不接受模型回合，直至用户确认可用版本。
 - 对话内容不离开本机；插件不读取 LLM key。
-- 会话日志使用当前 DSH 的 `snapshotEvents()`，写角色记录使用当前宿主 peer 的 `appendPluginRecord`。禁止误用旧 CLI 安装包或只提供 `events` 的 mock 证明宿主接线。
+- 角色记录读取 `snapshotEvents()`，写入使用当前宿主 peer 的 `appendPluginRecord`。内置聊天历史变量使用 `deriveMessages()`；只按活跃 surface 节点从日志补取时间。禁止误用旧 CLI 安装包或只提供 `events` 的 mock 证明宿主接线。
 - 缓存按宿主 `dshHomePath()`、启动根的 profile URL、后端 origin 与已验证账号隔离。每步按已选快照的历史依赖核验当前授权；两个接缝共享冻结状态。坏摘要在重新准备时清除对应快照并完整重取；磁盘读取/写入错误不得冒充缓存命中。
 - **服务端在同级 `starry_injection_service`（Dart），与本仓是协议两端。**
   改协议必须两侧一起改,并实际跑一次端到端注入 —— 两侧各自单测全绿也可能契约
