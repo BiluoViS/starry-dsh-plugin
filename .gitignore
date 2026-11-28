@@ -6,6 +6,7 @@ node_modules/
 # Never edit lib/** by hand -- it is overwritten on every build.
 lib/
 core/
+.dart_tool/
 
 # Logs / scratch
 *.log

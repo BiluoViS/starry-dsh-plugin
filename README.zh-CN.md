@@ -8,14 +8,9 @@
 
 ## 安装
 
-目前可从源码打包。准备 Node.js 22 或更新版本、Dart 3.9.2 或更新版本，将本仓库和以下依赖克隆到同一父目录，保留仓库名：
+目前可从源码打包。准备 Git、Node.js 22 或更新版本和 Dart 3.9.2 或更新版本，克隆本仓库。构建时会按 [`core-source.json`](core-source.json) 中的固定 Git 提交，将四个 Dart 包获取到 `.dart_tool/`，解析依赖并编译随包携带的核心。
 
-- [Starry Injection Service](https://github.com/allenvissong-source/starry_injection_service)
-- [Starry Character Card Codec](https://github.com/allenvissong-source/starry_character_card_codec)
-- [Starry Domain Entities](https://github.com/allenvissong-source/starry_domain_entities)
-- [Starry Prompt Compiler](https://github.com/allenvissong-source/starry_prompt_compiler)
-
-先在 `starry_injection_service` 中运行 `dart pub get`，再回到本仓库打包：
+在本仓库打包：
 
 ```sh
 npm ci --ignore-scripts --legacy-peer-deps
@@ -29,6 +24,10 @@ dsh plugin --profile web add "/path/to/starry-dsh-plugin-VERSION.tgz"
 ```
 
 重启 Harness，在侧栏打开 Starry 并登录。安装已打包的插件只需要 Harness，无需 Dart 工具链。
+
+本地联调时，将四个 Dart 仓库克隆到本仓库的同级目录，在注入服务中把 `pubspec_overrides.yaml.example` 复制为 `pubspec_overrides.yaml`。运行 `npm run build -- --source ../starry_injection_service`，再使用 `node --test "test/*.test.mjs"` 测试这份本地构建。`npm test` 和 `npm pack` 均按固定 Git 来源重新构建。
+
+更新核心时，按 compiler → entities → codec → service 的顺序发布，每一步同步更新下游依赖 ref，最后把本仓库的 `core-source.json` 更新到已发布提交。
 
 ## 许可证
 

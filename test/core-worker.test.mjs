@@ -1,8 +1,8 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import { spawnSync } from "node:child_process";
-import { fileURLToPath } from "node:url";
 import { InjectionCoreWorker } from "../lib/dsh/core-worker.js";
+import { builtCoreSource } from "../scripts/core-source.mjs";
 
 const card = "account:fixture#character/card";
 const book = "account:fixture#worldbook/book";
@@ -44,7 +44,7 @@ test("official worker accepts dynamic snapshots and matches Dart VM for matching
       { ...base, probe: "orbit concatenate", recall: { minScore: 0 } },
     ]) {
       const vm = spawnSync(process.env.STARRY_TEST_DART ?? "dart", ["run", "tool/injection_core_vm.dart"], {
-        cwd: fileURLToPath(new URL("../../starry_injection_service/", import.meta.url)),
+        cwd: builtCoreSource(),
         input: JSON.stringify({ snapshot, request }), encoding: "utf8", timeout: 30_000,
       });
       assert.equal(vm.status, 0, vm.stderr);

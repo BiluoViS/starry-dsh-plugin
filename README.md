@@ -8,14 +8,9 @@ In [DeepSeek Harness](https://github.com/deepseek-ai/deepseek-harness), open [St
 
 ## Install
 
-To build the package from source, use Node.js 22 or later and Dart 3.9.2 or later. Clone this repository and the following dependencies into the same parent directory, keeping their repository names:
+To build the package from source, use Git, Node.js 22 or later, and Dart 3.9.2 or later. Clone this repository. The build fetches the four Dart packages at the fixed Git commits in [`core-source.json`](core-source.json) into `.dart_tool/`, resolves dependencies, and compiles the bundled core.
 
-- [Starry Injection Service](https://github.com/allenvissong-source/starry_injection_service)
-- [Starry Character Card Codec](https://github.com/allenvissong-source/starry_character_card_codec)
-- [Starry Domain Entities](https://github.com/allenvissong-source/starry_domain_entities)
-- [Starry Prompt Compiler](https://github.com/allenvissong-source/starry_prompt_compiler)
-
-Run `dart pub get` in `starry_injection_service`, then return to this repository and build the package:
+Build the package:
 
 ```sh
 npm ci --ignore-scripts --legacy-peer-deps
@@ -29,6 +24,10 @@ dsh plugin --profile web add "/path/to/starry-dsh-plugin-VERSION.tgz"
 ```
 
 Restart Harness, open Starry from the sidebar, and sign in. The packaged plugin runs in Harness without the Dart toolchain.
+
+For local development, clone the four Dart repositories alongside this repository and copy `pubspec_overrides.yaml.example` to `pubspec_overrides.yaml` in the injection service. Run `npm run build -- --source ../starry_injection_service`, then `node --test "test/*.test.mjs"` to test that local build. `npm test` and `npm pack` rebuild from the fixed Git sources.
+
+When updating the core, publish compiler → entities → codec → service in order, updating downstream dependency refs at each step. Then update this repository's `core-source.json` to the published commits.
 
 ## License
 

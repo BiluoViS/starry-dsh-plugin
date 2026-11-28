@@ -14,7 +14,7 @@
  * mutations (a host-side short circuit on the card seam, a smuggled card id in the
  * worldbook request) survived the entire suite. Nothing reached them.
  *
- * The planner is real too. `bin/serve.dart` runs over the Kalabiyuu fixtures --
+ * The planner is real too. `bin/serve.dart` runs over the test's original SillyTavern assets --
  * one card, three worldbooks, 22 entries -- with a real bindings file, and the
  * seams reach it over loopback HTTP through a discovery file, as in production. A
  * mocked `resolveInjections` would have agreed with itself while proving nothing
@@ -37,14 +37,15 @@ import { spawn, spawnSync } from "node:child_process";
 import { mkdtempSync, rmSync, writeFileSync, existsSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { fileURLToPath } from "node:url";
+import { builtCoreSource } from "../scripts/core-source.mjs";
+import { writeHttpSeamAssets } from "./http-seam-assets.mjs";
 
 import { apply } from "../lib/dsh/index.js";
 import { RESOLVE_INJECTIONS_PATH } from "../lib/client/index.js";
 
 const PORT = 44905;
 const API_KEY = "k-93-seams";
-const SERVICE_DIR = fileURLToPath(new URL("../../starry_injection_service/", import.meta.url));
+const SERVICE_DIR = builtCoreSource();
 const DART = process.env.STARRY_TEST_DART ?? "dart";
 
 /**
@@ -54,7 +55,7 @@ const DART = process.env.STARRY_TEST_DART ?? "dart";
  * case, so the normalisation the planner performs is part of what passes here
  * rather than something asserted separately.
  */
-const WORKSPACE_PATH = "D:\\Starry-1.07\\_hook_probe";
+const WORKSPACE_PATH = "D:\\Workspace\\Project";
 const BOUND_SESSION = "sess-bound";
 const UNBOUND_SESSION = "sess-unbound";
 const CURRENT_STEP_MODEL = "deepseek-v3-current-step";
@@ -119,6 +120,7 @@ before(async () => {
   scratch = mkdtempSync(join(tmpdir(), "starry-93-"));
   const discoveryFile = join(scratch, "endpoint.json");
   const bindingsFile = join(scratch, "bindings.json");
+  const assetBindingFile = writeHttpSeamAssets(scratch);
 
   // All three books, because the always-on entries are spread across them.
   // Lower-cased path: the host will report the original case.
@@ -126,12 +128,12 @@ before(async () => {
     bindingsFile,
     JSON.stringify({
       workspaces: {
-        "d:\\starry-1.07\\_hook_probe": {
-          card: "michele-lee",
+        "d:\\workspace\\project": {
+          card: "atlas-watcher",
           worldbooks: [
-            "klbq-worldview-core",
-            "klbq-factions",
-            "klbq-collapse",
+            "atlas-observatory",
+            "atlas-crews",
+            "atlas-weather",
           ],
         },
       },
@@ -146,7 +148,7 @@ before(async () => {
       "run",
       "bin/serve.dart",
       "--binding",
-      "test/fixtures/binding.json",
+      assetBindingFile,
       "--bindings",
       bindingsFile,
       "--port",
@@ -308,7 +310,7 @@ test("a bound workspace gets its persona section from the current-step model", a
   );
 
   // The real fixture card, not a placeholder.
-  assert.match(starry[0].text, /米雪儿/);
+  assert.match(starry[0].text, /陆离/);
 
   // Injection adds; it never replaces what the host assembled.
   assert.ok(result.sections.some((section) => section.name === "host:base"));
@@ -349,7 +351,7 @@ test("worldbook entries use the same current-step model as the card", async () =
   const agent = makeAgent();
   await assembleStep(agent);
   const seam = seams.get("agent/pre-step");
-  const claimed = [userMessage("崩溃症是什么？")];
+  const claimed = [userMessage("蓝雾是什么？")];
   const decision = { kind: "enter", messages: [...claimed] };
 
   const result = await seam(
@@ -370,7 +372,7 @@ test("worldbook entries use the same current-step model as the card", async () =
 
   // The claimed message survives intact and stays last.
   const last = result.messages[result.messages.length - 1];
-  assert.equal(last.content[0].text, "崩溃症是什么？");
+  assert.equal(last.content[0].text, "蓝雾是什么？");
   assert.equal(
     resolveRequests.at(-1)?.model,
     CURRENT_STEP_MODEL,
@@ -419,7 +421,7 @@ test("a consumed model snapshot is not reused by a later pre-step", async () => 
   const agent = makeAgent();
   await assembleStep(agent);
   const seam = seams.get("agent/pre-step");
-  const claimed = [userMessage("崩溃症是什么？")];
+  const claimed = [userMessage("蓝雾是什么？")];
   const decision = { kind: "enter", messages: [...claimed] };
 
   await seam({ agent, messages: claimed }, async () => decision);
@@ -434,7 +436,7 @@ test("an unbound workspace injects no entries", async () => {
   const agent = makeAgent(UNBOUND_SESSION);
   await assembleStep(agent);
   const seam = seams.get("agent/pre-step");
-  const claimed = [userMessage("崩溃症是什么？")];
+  const claimed = [userMessage("蓝雾是什么？")];
   const decision = { kind: "enter", messages: [...claimed] };
 
   const result = await seam(
@@ -566,7 +568,7 @@ test("a non-enter decision is passed through", async () => {
   const decision = { kind: "halt" };
 
   const result = await seam(
-    { agent: makeAgent(), messages: [userMessage("崩溃症")] },
+    { agent: makeAgent(), messages: [userMessage("蓝雾")] },
     async () => decision,
   );
 

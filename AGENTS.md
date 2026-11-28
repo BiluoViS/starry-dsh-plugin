@@ -32,7 +32,8 @@
 ## 2. 安装
 
 Starry CLI 是独立用户级程序，不能放入 `dshHomePath()` 或 profile 目录。
-`postinstall` 与运行时工具初始化共用 `ensureCli()`；下载固定 GitHub Release，
+官方 DSH 的 pnpm 默认拦截依赖安装脚本；npm 包不得声明安装期脚本。
+运行时工具初始化与手动 `npm run install-cli` 共用 `ensureCli()`；下载固定 GitHub Release，
 核验摘要/平台/版本后安装完整目录。CLI 配置和登录不继承插件 OAuth。
 复用时核验发行清单与程序一致、四个 SKILL.md 及其直接引用的 references、
 能力文件声明的可执行格式宿主。自动发现旧于固定发行版本或残缺的包时安装完整发行；
@@ -223,6 +224,16 @@ DSH 内，同样必须由脱离当前进程组的 helper 完成退出与重新�
 绑定不属于这些设置。请在 Starry“网关”页配置默认 profile 与工作区绑定。
 
 ## 5. 修改与验证
+
+默认构建按 `core-source.json` 的固定 Git 提交获取四个 Dart 包，缓存仅在
+`.dart_tool/core-sources/`。缓存必须匹配提交且没有已跟踪文件改动。
+缓存内的服务覆盖文件将传递依赖指向同批固定提交的克隆；不读取外部同级仓库。
+本地联调须在本地服务启用 `pubspec_overrides.yaml`，显式运行
+`npm run build -- --source ../starry_injection_service`。测试使用最近一次构建选定的
+服务源码，VM 对照和 HTTP 联调不能混用另一份核心。本地构建后用
+`node --test "test/*.test.mjs"` 验证；`npm test` 与 `npm pack` 会重新构建固定 Git 来源。
+更新来源时核对各包及下游 Git ref，按 compiler → entities → codec → service
+发布；依赖的 Git 提交必须已可公开获取。
 
 ```bash
 npm run build

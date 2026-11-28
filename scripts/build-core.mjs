@@ -2,16 +2,43 @@
 import { execFileSync } from "node:child_process";
 import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { createHash } from "node:crypto";
-import { fileURLToPath } from "node:url";
+import { fileURLToPath, pathToFileURL } from "node:url";
 import { join } from "node:path";
+import { prepareCoreSource, recordBuiltCoreSource } from "./core-source.mjs";
 
 const root = fileURLToPath(new URL("../", import.meta.url));
-const service = fileURLToPath(new URL("../../starry_injection_service/", import.meta.url));
+const args = process.argv.slice(2);
+if (args.length !== 0 && (args.length !== 2 || args[0] !== "--source")) {
+  throw new Error("Usage: node scripts/build-core.mjs [--source <local-service-directory>]");
+}
+const { service, source } = prepareCoreSource(args[1]);
+const dart = process.env.STARRY_TEST_DART ?? "dart";
+execFileSync(dart, ["pub", "get"], { cwd: service, stdio: "inherit" });
+const serviceUrl = pathToFileURL(service + "/");
 const output = join(root, "core");
 mkdirSync(output, { recursive: true });
-execFileSync(process.env.STARRY_TEST_DART ?? "dart", [
-  "compile", "js", "-O2", "tool/injection_core_js.dart",
+execFileSync(dart, [
+  "compile", "js", "-O2", "--no-source-maps", "tool/injection_core_js.dart",
   "-o", join(output, "injection_core.js"),
 ], { cwd: service, stdio: "inherit" });
 const digest = createHash("sha256").update(readFileSync(join(output, "injection_core.js"))).digest("hex");
-writeFileSync(join(output, "manifest.json"), JSON.stringify({ schemaVersion: 1, sha256: digest }) + "\n");
+const inputs = readFileSync(join(output, "injection_core.js.deps"), "utf8").trim().split(/\r?\n/);
+const configUrl = new URL(".dart_tool/package_config.json", serviceUrl);
+const packages = JSON.parse(readFileSync(configUrl, "utf8")).packages;
+const sdkInput = inputs.find(input => input.endsWith("/lib/_internal/dart2js_platform.dill"));
+if (!sdkInput) throw new Error("Cannot locate the Dart SDK license from the compiled core inputs");
+const notices = [["Dart SDK", new URL("../../LICENSE", sdkInput)]];
+const ownPackages = new Set(["starry_injection_service", "starry_domain_entities", "starry_character_card_codec"]);
+for (const pkg of packages) {
+  if (ownPackages.has(pkg.name)) continue;
+  const url = new URL(`${pkg.rootUri.replace(/\/+$/, "")}/`, configUrl);
+  const library = new URL(pkg.packageUri ?? "lib/", url);
+  if (inputs.some(input => input.startsWith(library.href))) {
+    notices.push([pkg.name, new URL("LICENSE", url)]);
+  }
+}
+writeFileSync(join(output, "THIRD_PARTY_NOTICES.txt"), notices
+  .map(([name, license]) => `${name}\n${"=".repeat(name.length)}\n${readFileSync(license, "utf8").trimEnd()}\n`)
+  .join("\n"));
+writeFileSync(join(output, "manifest.json"), JSON.stringify({ schemaVersion: 1, sha256: digest, source }) + "\n");
+recordBuiltCoreSource(service);
