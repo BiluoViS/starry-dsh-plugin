@@ -23,6 +23,7 @@
     "lib",
     "core",
     "client",
+    "presets",
     "scripts",
     "docs",
     "AGENTS.md",

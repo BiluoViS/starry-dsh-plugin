@@ -78,12 +78,45 @@ test("变量目录与真实 worker 解析角色全字段、别名、子字段及
   });
 });
 
-test("默认角色预设统一装配材料；可选块独立停用且角色核心不能被移除或正则清空", async () => {
+test("五套内置预设可选，新会话实际使用原版七段自然聊天，已应用副本保持独立", async () => {
+  await usingStore(async store => {
+    const selected = role();
+    store.initialize(selected, "first");
+    const first = store.view(selected, "first");
+    assert.deepEqual(first.builtInPresets.map(({ value }) => value.name),
+      ["自然聊天", "场景演绎", "长篇叙事互动", "小说协作", "影视剧本创作"]);
+    assert.deepEqual(first.applied.preset, first.defaultPreset);
+    assert.deepEqual(first.applied.preset.blocks.map(block => block.name),
+      ["全局契约与媒介路由", "认知边界与接话逻辑", "分歧留白与情绪惯性", "语言质感与弹性篇幅",
+        "角色核心", "角色扮演 Skill", "动态感知与系统侧防漂移"]);
+    const compiled = await store.compile({ ...first.applied, persona: { name: "旅人", description: "人设正文" } },
+      [], { name: "Ada", description: "角色正文", personality: "冷静" },
+      { now: "2030-01-02T03:04:05", chat: { idle_duration: 10 } });
+    assert.deepEqual(compiled.messages.map(message => message.delivery), Array(7).fill("system"));
+    assert.match(compiled.systemText, /Ada/);
+    assert.match(compiled.systemText, /角色正文/);
+    assert.match(compiled.systemText, /人设正文/);
+    assert.doesNotMatch(compiled.systemText, /\{\{/);
+    const scene = first.builtInPresets[1].value;
+    assert.throws(() => store.update(selected, "first", { action: "save-preset", revision: null, value: scene }), /已内置/);
+    const customized = structuredClone(scene);
+    customized.blocks.find(block => block.kind === "custom").text += "\n本地补充";
+    const saved = store.update(selected, "first", { action: "save-preset", revision: null, value: customized });
+    assert.deepEqual(saved.library.presets.map(entry => entry.value), [customized]);
+    const appliedScene = store.update(selected, "first", { action: "apply", revision: first.sessionRevision,
+      value: { ...first.applied, preset: scene } });
+    store.initialize(selected, "second");
+    assert.deepEqual(store.runtime(selected, "first").config.preset, appliedScene.applied.preset);
+    assert.deepEqual(store.runtime(selected, "second").config.preset, first.defaultPreset);
+  });
+});
+
+test("独立材料分段保留投递位置；可选块独立停用且角色核心不能被移除或正则清空", async () => {
   await usingStore(async store => {
     const selected = role();
     const first = store.view(selected, "first");
-    assert.equal(first.applied.preset.name, "默认角色预设");
-    const value = { ...first.applied, persona: { name: "旅人", description: "人设唯一正文" },
+    const structured = first.builtInPresets[1].value;
+    const value = { ...first.applied, preset: structuredClone(structured), persona: { name: "旅人", description: "人设唯一正文" },
       rules: [{ name: "清空可选项", pattern: "[\\s\\S]+", flags: "g", replacement: "", enabled: true }] };
     const fields = { name: "Ada", description: "角色唯一正文", personality: "冷静",
       scenario: "场景唯一正文", example_messages: "<START>\n{{user}}: 示例提问\n{{char}}: 示例回复\n续行", system_prompt: "系统唯一正文",
@@ -109,7 +142,7 @@ test("默认角色预设统一装配材料；可选块独立停用且角色核�
     value.preset.blocks.find(block => block.kind === "persona").enabled = false;
     const disabled = await store.compile({ ...value, rules: [] }, [], fields);
     assert.doesNotMatch(disabled.systemText, /人设唯一正文/);
-    const empty = await store.compile({ ...first.applied, preset: defaultRolePreset() }, [], { name: "Ada", description: "role", personality: "" });
+    const empty = await store.compile({ ...first.applied, preset: structured }, [], { name: "Ada", description: "role", personality: "" });
     assert.equal(empty.states.find(block => block.kind === "persona").status, "empty");
     assert.equal(empty.states.find(block => block.kind === "scenario").status, "empty");
     const invalid = structuredClone(value);
@@ -119,7 +152,7 @@ test("默认角色预设统一装配材料；可选块独立停用且角色核�
     invalid.preset.blocks.find(block => block.kind === "role").enabled = false;
     assert.throws(() => store.update(selected, "first", { action: "apply", revision: null, value: invalid }), /角色核心/);
     const restored = store.update(selected, "first", { action: "apply", revision: null, value: { ...value, preset: null } });
-    assert.equal(restored.applied.preset.name, "默认角色预设");
+    assert.deepEqual(restored.applied.preset, defaultRolePreset());
   });
 });
 

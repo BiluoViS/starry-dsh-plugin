@@ -1885,8 +1885,6 @@ window.__ModuleLoader__.load({
       function edit(value) { setDirty(value); cache(value, draftDefaults); }
       function editDefaults(value) { setDraftDefaults(value); cache(dirty, value); }
       function setSection(value) {
-        if (pane === "preset" && value && value.name === view.defaultPreset.name &&
-          JSON.stringify(value) !== JSON.stringify(view.defaultPreset)) value = Object.assign({}, value, { name: "自定义角色预设" });
         edit(Object.assign({}, draft, { [pane]: value }));
       }
       function setRows(value) { setSection(pane === "preset" ? Object.assign({}, section, { blocks: value }) : value); }
@@ -1915,15 +1913,18 @@ window.__ModuleLoader__.load({
       }
       function libraryPicker(kind, label) {
         var entries = view.library[kind + "s"];
-        var chosen = entries.findIndex(entry => JSON.stringify(entry.value) === JSON.stringify(section));
+        var builtIns = kind === "preset" ? view.builtInPresets : [];
+        var serialized = JSON.stringify(section);
+        var chosen = entries.findIndex(entry => JSON.stringify(entry.value) === serialized);
         return h(StarryMenu, { label: label, wide: true, disabled: work,
           className: "starry-discard starry-config-picker",
           children: [h("span", null, section?.name || "未选用"), configIcon("m6 9 6 6 6-6")],
-          note: kind === "preset" ? "预设统一组装角色与人设。修改默认预设会生成本会话副本。" : entries.length ? null : "本地库为空，可新建或导入。",
-          items: [{ label: kind === "preset" ? "默认角色预设" : "本会话不使用",
-            checked: kind === "preset" ? JSON.stringify(section) === JSON.stringify(view.defaultPreset) : !section,
-            run: () => { setSection(kind === "preset" ? structuredClone(view.defaultPreset) : null); select(0); } },
-            ...entries.map((entry, index) => ({ key: entry.id, label: entry.value.name, checked: index === chosen,
+          note: kind === "preset" ? "选择或编辑预设后，应用到当前会话。" : entries.length ? null : "本地库为空，可新建或导入。",
+          items: [...(kind === "preset" ? builtIns.map(entry => ({ key: entry.id, label: entry.value.name,
+            checked: JSON.stringify(entry.value) === serialized, run: () => { setSection(structuredClone(entry.value)); select(0); } }))
+            : [{ label: "本会话不使用", checked: !section, run: () => { setSection(null); select(0); } }]),
+            ...entries.map((entry, index) => ({ key: entry.id,
+              label: entry.value.name + (builtIns.some(item => item.value.name === entry.value.name) ? "（本地）" : ""), checked: index === chosen,
               run: () => { setSection(entry.value); select(0); },
               remove: () => { void action("delete-" + kind, entry.id); }, removeDisabled: work }))] });
       }
@@ -2139,7 +2140,7 @@ window.__ModuleLoader__.load({
         status && h("p", { role: "status" }, status),
         h(react.Fragment, null,
           view && h("div", { className: "starry-config-summary", "aria-label": "已经应用的配置" },
-            [["提示词预设", view.applied.preset?.name || "默认角色预设"], ["我扮演", view.applied.persona?.name || "引航者"],
+            [["提示词预设", view.applied.preset?.name || view.defaultPreset.name], ["我扮演", view.applied.persona?.name || "引航者"],
               ["正则规则", view.applied.rules.filter(entry => entry.enabled).length + " 条启用"],
               ["会话变量", view.applied.variables.length + " 个覆盖值"]].map(([label, value]) => h("div", { key: label }, h("small", null, label), h("strong", null, value)))),
           preview && h("div", { className: "starry-config-preview" },
@@ -2175,12 +2176,13 @@ window.__ModuleLoader__.load({
                       { className: "starry-discard starry-config-icon", title: "新建预设", "aria-label": "新建预设" }),
                     h(StarryMenu, { label: "更多预设操作", disabled: work, items: [
                       { label: "导入", run: () => file.current.click() }, { label: "导出", run: download, disabled: !section },
-                      { label: "另存为本地预设", run: () => { void action("save-preset", section); }, disabled: !section },
+                      { label: "另存为本地预设", run: () => { void action("save-preset", section); },
+                        disabled: !section || view.builtInPresets.some(entry => JSON.stringify(entry.value) === JSON.stringify(section)) },
                       { label: "将已应用预设设为新会话默认", run: () => { void action("starter"); }, disabled: !view.applied.preset },
-                      view.library.starter && { label: "新会话恢复默认角色预设", run: () => { void action("starter", undefined, { clear: true }); } },
+                      view.library.starter && { label: "新会话恢复默认预设", run: () => { void action("starter", undefined, { clear: true }); } },
                     ] }),
                     h("input", { hidden: true, type: "file", accept: ".json,application/json", onChange: importFile, ref: file })),
-                  view.library.starter && h("small", null, "新会话默认：" + view.library.starter.name),
+                  h("small", null, "新会话默认：" + (view.library.starter || view.defaultPreset).name),
                   imported && h("div", { className: "starry-config-row" }, h("span", null, imported.name + " · " + imported.blocks.length + " 个分段"),
                     configButton("存入本地预设库", () => { void action("save-preset", imported, {}, data => { setImported(null); setView(current => Object.assign({}, current, data)); setStatus("已导入，可从本地预设库选择。"); }); }), configButton("取消导入", () => setImported(null))),
                   section && [configField("预设名称", section.name, name => setSection(Object.assign({}, section, { name: name }))),

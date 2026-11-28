@@ -18,17 +18,16 @@ function presetDelivery(message: PresetMessage): "system" | "unsupported" {
   return message.role === "system" && message.position === "beforeHistory" ? "system" : "unsupported";
 }
 type Preset = { schemaVersion: 1; name: string; blocks: Block[] };
-export function defaultRolePreset(): Preset {
-  return { schemaVersion: 1, name: "默认角色预设", blocks: [
+function legacyRoleMaterials(): Block[] {
+  return [
     { kind: "system", name: "角色卡系统提示", text: "{{char.system_prompt}}", enabled: true },
     { kind: "role", name: "角色核心", text: "你将扮演「{{char.name}}」。\n{{char.nickname}}\n\n{{char.description}}\n\n{{char.personality}}", enabled: true },
     { kind: "persona", name: "用户人设", text: "【用户人设：{{user}}】\n{{persona_description}}", enabled: true },
     { kind: "scenario", name: "场景", text: "【场景】\n{{char.scenario}}", enabled: true },
     { kind: "examples", name: "对话示例", text: "【对话示例】\n{{char.example_messages}}", enabled: true },
     { kind: "depth", name: "角色提示", text: "【角色提示】\n{{char.depth_prompt.text}}", enabled: true },
-    { kind: "custom", name: "演绎风格", text: "以角色的身份、性格和经历回应，保持与当前场景和已有对话一致。把用户的言行留给用户决定，不替用户作答。", enabled: true },
     { kind: "history", name: "重要指令", text: "{{char.post_history_instructions}}", enabled: true },
-  ] };
+  ];
 }
 type Persona = { name: string; description: string };
 type Rule = { name: string; pattern: string; flags: string; replacement: string; enabled: boolean };
@@ -119,8 +118,8 @@ function preset(raw: unknown): Preset {
       text: text(block.text, 6000), enabled: enabled(block.enabled), ...(isPromptRole(role) ? { role } : {}) };
   });
   if (input.schemaVersion === undefined) {
-    const defaults = defaultRolePreset().blocks;
-    blocks.unshift(...defaults.filter(block => block.kind !== "custom" && block.kind !== "history"));
+    const defaults = legacyRoleMaterials();
+    blocks.unshift(...defaults.filter(block => block.kind !== "history"));
     blocks.push(...defaults.filter(block => block.kind === "history"));
   }
   requireValue(blocks.filter(block => block.kind === "role").length === 1, "预设必须保留一个角色核心分段");
@@ -131,6 +130,33 @@ function preset(raw: unknown): Preset {
     requireValue(blocks.filter(block => block.kind === kind).length <= 1, "角色材料分段不能重复");
   }
   return { schemaVersion: 1, name: text(input.name, 120, true), blocks };
+}
+const bundledPresets = ["natural-chat", "scene-roleplay", "longform-interactive", "novel-writing", "screenplay-writing"]
+  .map(id => ({ id, value: preset(JSON.parse(readFileSync(new URL(`../../presets/${id}.json`, import.meta.url), "utf8"))) }));
+const naturalChat = bundledPresets[0]!.value;
+export function defaultRolePreset(): Preset {
+  return structuredClone(naturalChat);
+}
+export function builtInRolePresets(): LibraryItem<Preset>[] {
+  return structuredClone(bundledPresets);
+}
+function presetFingerprint(value: Preset): string {
+  return hash(JSON.stringify([value.name, value.blocks.map(block =>
+    [block.kind, block.name, block.text, block.enabled, block.role])]));
+}
+// Match complete normalized presets so personal variants and applied snapshots stay intact.
+const supersededPresets = new Set([
+  "9eb48aed9bffb99d276a1a3ccb4c1c8c1eac78dc0f05c40b1c22a479949c72e8", // 默认角色预设
+  "a6cea448c548c07a45a100dbdd00096df8d8da259f7b2d6108bc9833c29133fb", // 自然聊天, unversioned six blocks
+  "f4479ddcbce845954dcb4ec715da78096d73090e826e0e122eb7761933864daa", // 自然聊天, V1 without Skill
+]);
+const naturalChatFingerprint = presetFingerprint(naturalChat);
+const bundledFingerprints = new Set(bundledPresets.map(item => presetFingerprint(item.value)));
+function starterOverride(raw: Preset | null): Preset | null {
+  if (raw === null) return null;
+  const value = preset(raw);
+  const fingerprint = presetFingerprint(value);
+  return fingerprint === naturalChatFingerprint || supersededPresets.has(fingerprint) ? null : value;
 }
 function persona(raw: unknown): Persona {
   const input = obj(raw);
@@ -223,9 +249,13 @@ export class ConversationConfig {
     const paths = this.paths(role, id);
     const local = read(paths.library, library);
     const session = read(paths.session, empty);
-    return { applied: applied(session.value), defaultPreset: defaultRolePreset(), library: { ...local.value,
-      presets: local.value.presets.map(item => ({ ...item, value: preset(item.value) })),
-      starter: local.value.starter === null ? null : preset(local.value.starter) }, sessionRevision: session.revision,
+    return { applied: applied(session.value), defaultPreset: defaultRolePreset(), builtInPresets: builtInRolePresets(),
+      library: { ...local.value, presets: local.value.presets.map(item => ({ ...item, value: preset(item.value) }))
+        .filter(item => {
+          const fingerprint = presetFingerprint(item.value);
+          return !bundledFingerprints.has(fingerprint) && !supersededPresets.has(fingerprint);
+        }),
+      starter: starterOverride(local.value.starter) }, sessionRevision: session.revision,
       libraryRevision: local.revision, role: role.titleAtSelection,
       scope: hash(this.directory(role)), selection: hash(JSON.stringify(role)) };
   }
@@ -250,8 +280,8 @@ export class ConversationConfig {
   initialize(role: ConversationRole, id: string): void {
     const paths = this.paths(role, id);
     if (read(paths.session, empty).revision !== null) return;
-    const starter = read(paths.library, library).value.starter;
-    write(paths.session, { ...empty(), preset: preset(starter) });
+    const starter = starterOverride(read(paths.library, library).value.starter);
+    write(paths.session, { ...empty(), preset: starter ?? defaultRolePreset() });
   }
 
   update(role: ConversationRole, id: string, body: Record<string, unknown>) {
@@ -264,9 +294,14 @@ export class ConversationConfig {
       if (body.revision !== local.revision) throw new ChangedConfig("本地配置库已更新，请重新读取");
       const value = local.value;
       switch (body.action) {
-        case "save-preset":
+        case "save-preset": {
+          const chosen = preset(body.value);
+          const fingerprint = presetFingerprint(chosen);
+          requireValue(!bundledFingerprints.has(fingerprint), "此预设已内置，可在预设列表直接选用");
+          requireValue(!supersededPresets.has(fingerprint), "此预设已被新版「自然聊天」替换");
           requireValue(value.presets.length < 50, "本地预设库已满");
-          value.presets.push({ id: randomUUID(), value: preset(body.value) }); break;
+          value.presets.push({ id: randomUUID(), value: chosen }); break;
+        }
         case "save-persona":
           requireValue(value.personas.length < 50, "本地人设库已满");
           value.personas.push({ id: randomUUID(), value: persona(body.value) }); break;
@@ -279,7 +314,10 @@ export class ConversationConfig {
         case "starter": {
           const current = read(paths.session, empty);
           if (body.sessionRevision !== current.revision) throw new ChangedConfig("会话配置已更新，请重新读取");
-          value.starter = body.clear === true ? null : preset(current.value.preset);
+          const chosen = body.clear === true ? null : preset(current.value.preset);
+          const fingerprint = chosen && presetFingerprint(chosen);
+          requireValue(!fingerprint || !supersededPresets.has(fingerprint), "此预设已被新版「自然聊天」替换");
+          value.starter = fingerprint === naturalChatFingerprint ? null : chosen;
           break;
         }
         default: throw new InvalidConfig("未知配置操作");

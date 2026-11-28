@@ -4,7 +4,7 @@ import { runInNewContext } from "node:vm";
 import { createHash, webcrypto } from "node:crypto";
 import test from "node:test";
 import { Context } from "@deepseek-ai/cordis";
-import { defaultRolePreset } from "../lib/dsh/conversation-config.js";
+import { builtInRolePresets, defaultRolePreset } from "../lib/dsh/conversation-config.js";
 
 const clientSource = readFileSync(new URL("../client/index.js", import.meta.url), "utf8");
 
@@ -683,7 +683,7 @@ test("config row icons reorder and delete drafts without applying changes", () =
     group: "", pattern: name, flags: "", replacement: name, value: name }));
   const applied = { preset: { name: "preset", blocks: rows }, rules: rows, replies: rows, variables: rows };
   states[0] = { applied, scope: "role", selection: "one", sessionRevision: 1,
-    defaultPreset: defaultRolePreset(), library: { presets: [], personas: [], defaults: [] } };
+    defaultPreset: defaultRolePreset(), builtInPresets: builtInRolePresets(), library: { presets: [], personas: [], defaults: [] } };
   const listRows = tree => findElement(tree, node => node.props?.className === "starry-config-list")
     .props.children[0].filter(node => node.props.className === "starry-config-row");
   const action = (row, label) => findElement(row, node => node.type === "button" && node.props["aria-label"] === label);
@@ -761,7 +761,7 @@ function configHarness(runtime = {}) {
   const preset = { name: "saved preset", blocks: [{ name: "block", text: "ABCD", enabled: true }] };
   const persona = { name: "saved persona", description: "ABCD" };
   states[0] = { applied: { preset, persona, rules: [], replies: [], variables: [{ name: "city", value: "local" }] },
-    defaultPreset: defaultRolePreset(),
+    defaultPreset: defaultRolePreset(), builtInPresets: builtInRolePresets(),
     scope: "role", selection: "one", sessionRevision: 1, libraryRevision: 1,
     library: { presets: [{ id: "p1", value: preset }, { id: "p2", value: { name: "other", blocks: [] } }],
       personas: [{ id: "u1", value: persona }], defaults: [{ name: "city", value: "shared" }] } };
@@ -846,12 +846,18 @@ test("config pickers show selection and keep library deletion separate from draf
     const picker = findElement(node, child => child.type?.name === "StarryMenu" && child.props.label === label);
     assert.ok(picker);
     assert.equal(picker.props.wide, true);
-    assert.equal(picker.props.items[1].checked, true);
-    assert.equal(typeof picker.props.items[1].remove, "function");
+    const localIndex = pane === "preset" ? 5 : 1;
+    if (pane === "preset") {
+      assert.deepEqual(Array.from(picker.props.items.slice(0, 5), item => item.label),
+        ["自然聊天", "场景演绎", "长篇叙事互动", "小说协作", "影视剧本创作"]);
+      assert.ok(picker.props.items.slice(0, 5).every(item => !item.remove));
+    }
+    assert.equal(picker.props.items[localIndex].checked, true);
+    assert.equal(typeof picker.props.items[localIndex].remove, "function");
     assert.equal(findElement(picker, child => child.type === "details"), null, "the picker is not a disclosure");
     picker.props.items[0].run();
-    assert.equal(states[1][pane]?.name ?? null, pane === "preset" ? "默认角色预设" : null);
-    picker.props.items[1].run();
+    assert.equal(states[1][pane]?.name ?? null, pane === "preset" ? "自然聊天" : null);
+    picker.props.items[localIndex].run();
     assert.equal(states[1][pane].name, states[0].applied[pane].name);
     assert.notEqual(states[1], states[0].applied, "selection changes a draft only");
   }
@@ -864,15 +870,16 @@ test("config pickers show selection and keep library deletion separate from draf
 
 test("system prompt list keeps host sections in order and separate from preset edits", () => {
   const { states, render } = configHarness();
-  states[0].applied.preset = defaultRolePreset();
-  states[15] = defaultRolePreset().blocks.map(block => ({ ...block, status: block.kind === "persona" ? "empty" : "enabled" }));
+  const preset = states[0].builtInPresets[1].value;
+  states[0].applied.preset = preset;
+  states[15] = preset.blocks.map(block => ({ ...block, status: block.kind === "persona" ? "empty" : "enabled" }));
   states[0].native = { sections: [{ name: "host:base", text: "BASE_TEXT" }, { name: "host:policy", text: "POLICY_TEXT" }] };
   const listRows = () => findElement(render(), node => node.props?.["aria-label"] === "系统提示组装顺序").props.children[0]
     .filter(node => node.props.className === "starry-config-row");
   const toggle = label => findElement(render(), node => node.props?.["aria-label"] === label);
   assert.equal(toggle("展开DSH 原生系统提示").props["aria-expanded"], false);
   assert.equal(toggle("收起Starry 预设").props["aria-expanded"], true);
-  assert.equal(listRows().length, defaultRolePreset().blocks.length);
+  assert.equal(listRows().length, preset.blocks.length);
   toggle("展开DSH 原生系统提示").props.onClick();
   const rows = listRows();
   const rowButton = row => row.props.children[0];
@@ -900,10 +907,10 @@ test("system prompt list keeps host sections in order and separate from preset e
   assert.equal(listRows().length, 0);
   assert.equal(findElement(render(), node => node.props?.["aria-label"] === "DSH 原生段正文"), null);
   toggle("展开Starry 预设").props.onClick();
-  assert.equal(listRows().length, defaultRolePreset().blocks.length);
+  assert.equal(listRows().length, preset.blocks.length);
   assert.equal(states[1], null, "disclosure does not change the draft");
   const picker = findElement(render(), node => node.type?.name === "StarryMenu" && node.props.label === "选择提示词预设");
-  assert.equal(picker.props.items[0].checked, true);
+  assert.equal(picker.props.items[1].checked, true);
   assert.equal(picker.props.items.some(item => item.label === "本会话不使用"), false);
 });
 
@@ -1041,9 +1048,10 @@ test("config menus delegate popup, keyboard and focus behavior to native DSH pri
   assert.equal(node.props.returnFocus(), node.props.anchor.props.ref.current);
   assert.equal(findElement(node, child => child.props?.popover), null);
   let selected = 0, removed = 0;
-  menuNode.props.items[1].run = () => selected++;
-  menuNode.props.items[1].remove = () => removed++;
-  const choice = node.props.children[1][1];
+  const localIndex = menuNode.props.items.findIndex(item => item.remove);
+  menuNode.props.items[localIndex].run = () => selected++;
+  menuNode.props.items[localIndex].remove = () => removed++;
+  const choice = node.props.children[1][localIndex];
   assert.equal(choice.props.children[0].type, "native-menu-item");
   assert.equal(choice.props.children[0].props.selected, true);
   choice.props.children[0].props.onSelect();
