@@ -61,7 +61,7 @@ test("an absent card is read as no card", async () => {
 });
 
 test("a fully-formed card survives verbatim", async () => {
-  const card = { name: "米雪儿·李", systemText: "【角色描述】…" };
+  const card = { name: "陆离", systemText: "【角色描述】…" };
   const got = await resolveInjections(
     {},
     { ...OPTIONS, fetchImpl: respondWith({ json: { card, entries: [] } }) },

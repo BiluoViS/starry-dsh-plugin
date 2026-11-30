@@ -21,7 +21,7 @@ import type {
  * latency rather than overlapped with generation — which is exactly why the
  * budget must cover the worst case instead of the typical one.
  *
- * Measured against the real service (3 Kalabiyou books, 22 entries):
+ * Measured against the real service (3 worldbooks, 22 entries):
  *
  * ```
  * first request after start   379.4ms   ← JIT, file reads, JSON parse
