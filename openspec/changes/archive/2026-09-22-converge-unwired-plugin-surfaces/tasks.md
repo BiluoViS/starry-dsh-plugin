@@ -34,7 +34,7 @@
 - [~] 5.3 Keep `lib/` untracked (gitignored). Instead of tracking it, enforce the build through the package lifecycle: `pretest = tsc` and `prepare = tsc` so a clean clone builds before tests and on install
 - [~] 5.4 Add a byte-for-byte guard: `test/build-output-matches-source.test.mjs` recompiles to a temp dir and compares against the `lib/` the suite imports; a stale or missing `lib/` fails here rather than passing against outdated code
 - [~] 5.5 Verify the install flow with `lib/` untracked: on a fresh local clone the suite went from 5 pass / 7 fail (no build) to a green run once `prepare`/`pretest` compiled it
-- [~] 5.6 Verify discovery still finds the endpoint file the service actually writes, including the XDG path on Linux — verified on Linux-native Dart and node: both resolve `/home/allen/.config/Starry/endpoint.json`; alignment holds and did not regress
+- [~] 5.6 Verify discovery still finds the endpoint file the service actually writes, including the XDG path on Linux — verified on Linux-native Dart and node: both resolve `<linux-home>/.config/Starry/endpoint.json`; alignment holds and did not regress
 
 ## 6. Do not touch these
 

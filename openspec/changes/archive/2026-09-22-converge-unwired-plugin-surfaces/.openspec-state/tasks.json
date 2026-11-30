@@ -654,7 +654,7 @@
         "5. Build the lifecycle guard that replaces the phantom \"two drifted implementations\""
       ],
       "ordinal": 23,
-      "description": "5.6 Verify discovery still finds the endpoint file the service actually writes, including the XDG path on Linux — verified on Linux-native Dart and node: both resolve `/home/allen/.config/Starry/endpoint.json`; alignment holds and did not regress",
+      "description": "5.6 Verify discovery still finds the endpoint file the service actually writes, including the XDG path on Linux — verified on Linux-native Dart and node: both resolve `<linux-home>/.config/Starry/endpoint.json`; alignment holds and did not regress",
       "sourceClaim": "in_progress",
       "sourceFingerprint": "28d1564ec9e39142e14ffdc24e5654a58d6ae1f4bb3b361f84a023b768571368",
       "state": "verified",
@@ -663,7 +663,7 @@
           "id": "ccf4e597-e72a-4d76-801f-d05d880234e4",
           "kind": "analysis",
           "source": "executed",
-          "summary": "Linux XDG alignment verified on Linux-native Dart and node: both resolve /home/allen/.config/Starry/endpoint.json as first candidate; alignment holds, no regression.",
+          "summary": "Linux XDG alignment verified on Linux-native Dart and node: both resolve <linux-home>/.config/Starry/endpoint.json as first candidate; alignment holds, no regression.",
           "command": "WSL native dart EndpointDiscoveryFile.defaultPath(); WSL native node defaultEndpointFilePaths()",
           "exitCode": 0,
           "commitHash": "409001e",
