@@ -6,6 +6,8 @@
 
 In [DeepSeek Harness](https://github.com/deepseek-ai/deepseek-harness), open [Starry](https://dustarry.com) and start a chat from a character’s page. The plugin loads the character’s settings, matches relevant worldbook entries, and makes the character’s linked Skills available in the chat.
 
+Role Skills can supply hosted additions separately from their standalone character core. Conditional references stay closed until a trusted host unlock provider is available.
+
 ## Install
 
 To build the package from source, use Git, Node.js 22 or later, and Dart 3.9.2 or later. Clone this repository. The build fetches the four Dart packages at the fixed Git commits in [`core-source.json`](core-source.json) into `.dart_tool/`, resolves dependencies, and compiles the bundled core.

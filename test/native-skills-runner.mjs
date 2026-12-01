@@ -111,6 +111,30 @@ try {
   await bridge.mount(second, stepTwo, runtimeTwo);
   assert.match((await root.skills.get("test-always", { scope: second })).content, /SECOND_CHARACTER_BODY/);
   assert.doesNotMatch((await root.skills.get("test-always", { scope: agent })).content, /SECOND_CHARACTER_BODY/);
+  const hostedAgent = { id: "hosted-role" };
+  const hostedGraph = structuredClone(graph);
+  hostedGraph.skills = [hostedGraph.skills[0]];
+  const hostedSnapshot = hostedGraph.skills[0].skill_snapshot;
+  hostedSnapshot.hosted_eager_paths = ["references/eager.md"];
+  hostedSnapshot.conditional_paths = {
+    ready: { requires_condition: "ready", files: ["references/locked.md"] },
+  };
+  hostedSnapshot.files.push(file("references/locked.md", "LOCKED_BRANCH"));
+  const hostedRef = await publishGraph(cache, hostedGraph, controller.signal);
+  const hostedRole = { ...role, snapshot: hostedRef };
+  const hostedStep = { ...step, role: hostedRole, graph: hostedGraph };
+  selected.set(hostedAgent, hostedRole);
+  const hostedRuntime = { ...runtime,
+    skillDirectory: (_, id) => cache.skillDirectory(hostedRef, id),
+    beginStep: async () => { await cache.load(hostedRef); return hostedStep; },
+  };
+  await bridge.mount(hostedAgent, hostedStep, hostedRuntime);
+  const hostedDefinition = await root.skills.get("test-always", { scope: hostedAgent });
+  assert.match(hostedDefinition.content, /EAGER_BODY/);
+  assert.doesNotMatch(hostedDefinition.content, /BODY_always|LOCKED_BRANCH|REFERENCE_FIXED_BYTES/);
+  await assert.rejects(readFile(join(hostedDefinition.resourceBase.path, "references/locked.md")), { code: "ENOENT" });
+  await assert.rejects(readFile(join(hostedDefinition.resourceBase.path, "references/detail.md")), { code: "ENOENT" });
+  await bridge.remove(hostedAgent);
   assert.match((await root.skills.get("test-manual", { scope: agent })).content, /BODY_manual/);
   assert.equal((await root.skills.get("test-manual", { scope: other })).content, "GENERAL_BODY");
   assert.equal(await root.skills.get("workspace-only", { scope: agent }), undefined);

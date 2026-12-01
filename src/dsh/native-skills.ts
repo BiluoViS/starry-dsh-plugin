@@ -2,7 +2,7 @@ import type { Context } from "@deepseek-ai/cordis";
 import { dirname, join } from "node:path";
 import { readFile } from "node:fs/promises";
 import type { FrozenRoleStep, LocalRoleRuntime } from "./local-runtime.js";
-import { textList, type BoundSkill } from "./skill-package.js";
+import { hostedSkillPaths, textList, type BoundSkill } from "./skill-package.js";
 import type { ConversationRole } from "./role.js";
 import { CLI_SKILL_NAMES } from "./cli-runtime.js";
 
@@ -225,6 +225,8 @@ export class NativeSkills {
       const definitions = new Map<string, { skill: BoundSkill; definition: Definition }>();
       const unavailable: UnavailableRoleSkill[] = [];
       for (const skill of bindings) {
+        if ((skill.skill_snapshot.hosted_eager_paths !== undefined || skill.load_mode === "conditional_only") &&
+            hostedSkillPaths(skill).length === 0) continue;
         const name = String(skill.skill_snapshot.display_name ?? skill.skill_id);
         const skip = (reason: string) => {
           if (skill.required) throw new Error(`必要 Skill「${name}」${reason}`);
@@ -244,7 +246,7 @@ export class NativeSkills {
           skip("禁止手动调用"); continue;
         }
         const eager: string[] = [];
-        for (const path of textList(skill.skill_snapshot.eager_paths)) {
+        for (const path of hostedSkillPaths(skill)) {
           if (path === "SKILL.md") continue;
           eager.push(`\n\n<skill_resource path="${path}">\n${new TextDecoder("utf-8", { fatal: true }).decode(
             await readFile(join(directory, path)))}\n</skill_resource>`);

@@ -561,9 +561,11 @@ Starry 预设默认展开；折叠只影响显示。原生行可查看、复制�
 ## 10. 发布基线
 
 - 装配核心是 Dart 纯函数，不碰网络、key 或宿主会话；服务层只提供资产与 HTTP 外壳。
-- Starry Gateway 管理普通工作区绑定；角色会话选择由 V2 会话记录管理，本地快照使用现有账号 API 核验，不回退工作区。DSH 使用宿主在本步 prompt assembly 捕获的可信 `model`，不迁移旧绑定键，也不猜默认模型或复用上一轮模型。
+- Starry Gateway 管理普通工作区绑定；角色会话选择由 V1 会话记录管理，本地快照使用现有账号 API 核验，不回退工作区。DSH 使用宿主在本步 prompt assembly 捕获的可信 `model`，不迁移旧绑定键，也不猜默认模型或复用上一轮模型。
 - `system-prompt/assemble` 注入可投递的角色预设及系统世界书；`agent/pre-step` 将可投递的用户世界书写入宿主持久通道。
-- 角色绑定 Skill 使用绑定内的固定 `skill_snapshot`、完整原文件与配置，不能换成独立 Skill 最新版。包发布后校验目录清单和原字节，路径只允许安全相对路径。
+- 角色绑定 Skill 使用绑定内的固定 `skill_snapshot` 与配置，不能换成独立 Skill 最新版。包内保存完整原文件；原生资源目录仅写入本轮可用文件，并校验清单与字节。路径只允许安全相对路径。
+- `hosted_eager_paths` 是已载角色卡时的增量清单，显式 `[]` 表示无默认增量；缺省时沿用普通 Skill 的 `eager_paths`。绑定 `load_mode` 为 `eager` 或 `conditional_only`，与 `activation` 独立。已声明宿主增量的入口正文由受限 frontmatter 和获准增量组成，不重复加载独立角色核心。
+- DSH 未接入可信存档解锁源时，`conditional_paths` 中的文件不落入原生资源目录；手动调用、关键词命中和聊天中的解锁陈述均不构成资格。可下载角色包的内容视为公开，平台独占机密不得放入包内。
 - Skill 注册到角色 agent 的原生 SkillRegistry 作用域，不写全局目录；复用宿主 YAML 解析、`skill` 工具、手动调用和资源路径。`always`（默认）、`on_demand`、`manual` 沿 Starry 绑定语义，手动模式不允许模型自主调用。
 - 角色只读授权共十项，包含 `catalog.skill.read`、`assets.skill.read`、`assets.skill.package.read`；旧授权必须重新同意。Starry 资源授权不增加 DSH 工具执行权限；声明工具缺失须明确诊断。
 - 新步骤和原生 Skill 读取重核当前权限、版本及缓存；撤权、退出、agent 销毁和插件卸载清理挂载。已发送到 DSH 历史的正文不追溯删除。

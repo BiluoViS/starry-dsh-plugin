@@ -2,7 +2,7 @@ import { createHash } from "node:crypto";
 import { lstat, mkdir, mkdtemp, open, readFile, readdir, rename, rm } from "node:fs/promises";
 import { join } from "node:path";
 import { decodeSnapshot, MAX_SNAPSHOT_BYTES, SNAPSHOT_ID, type SnapshotGraph } from "./role-snapshot-reader.js";
-import { skillFiles } from "./skill-package.js";
+import { hostedSkillFiles } from "./skill-package.js";
 
 export interface CacheIdentity {
   profileId: string;
@@ -68,7 +68,7 @@ export class SnapshotCache {
       for (const skill of graph.skills) {
         if (!skill.enabled) continue;
         const directory = join(staging, "skills", skill.id);
-        for (const file of skillFiles(skill.skill_snapshot)) {
+        for (const file of hostedSkillFiles(skill)) {
           const path = join(directory, file.path);
           await mkdir(join(path, ".."), { recursive: true, mode: 0o700 });
           await writeDurable(path, Buffer.from(file.content, "base64"));
@@ -107,7 +107,7 @@ export class SnapshotCache {
     catch (error) { throw new SnapshotCorruption("Snapshot cache integrity mismatch", { cause: error }); }
     for (const skill of graph.skills) {
       if (!skill.enabled) continue;
-      const files = skillFiles(skill.skill_snapshot);
+      const files = hostedSkillFiles(skill);
       const expected = new Set(files.map(file => file.path));
       const base = join(directory, "skills", skill.id);
       const inspect = async (relative = ""): Promise<void> => {

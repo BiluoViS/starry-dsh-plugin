@@ -6,6 +6,8 @@
 
 在 [DeepSeek Harness](https://github.com/deepseek-ai/deepseek-harness) 中打开 [Starry](https://dustarry.com)，从角色详情发起对话。插件会为会话载入角色设定、匹配相关世界书条目，并提供角色绑定的 Skill。
 
+角色 Skill 可单独声明宿主行为增量，避免重复载入角色核心；接通可信宿主解锁源之前，条件参考文件保持关闭。
+
 ## 安装
 
 目前可从源码打包。准备 Git、Node.js 22 或更新版本和 Dart 3.9.2 或更新版本，克隆本仓库。构建时会按 [`core-source.json`](core-source.json) 中的固定 Git 提交，将四个 Dart 包获取到 `.dart_tool/`，解析依赖并编译随包携带的核心。
