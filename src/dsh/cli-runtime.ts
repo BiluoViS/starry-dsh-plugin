@@ -8,7 +8,7 @@ import { StringDecoder } from "node:string_decoder";
 import { setTimeout as delay } from "node:timers/promises";
 import { gunzipSync } from "node:zlib";
 
-const REPOSITORY = "allenvissong-source/starry-cli";
+const REPOSITORY = "BiluoViS/starry-cli";
 export const CLI_RELEASE = "v1.0.1";
 export const CLI_SKILL_NAMES = ["starry-character", "starry-worldbook", "starry-assets", "starry-community"] as const;
 const MAX_ARCHIVE = 128 * 1024 * 1024;

@@ -2,19 +2,19 @@
   "schemaVersion": 1,
   "packages": {
     "starry_prompt_compiler": {
-      "url": "https://github.com/allenvissong-source/starry_prompt_compiler.git",
+      "url": "https://github.com/BiluoViS/starry_prompt_compiler.git",
       "ref": "81e9d0903d10fecf4eeb5d5ac42b8e248b7f52c7"
     },
     "starry_domain_entities": {
-      "url": "https://github.com/allenvissong-source/starry_domain_entities.git",
+      "url": "https://github.com/BiluoViS/starry_domain_entities.git",
       "ref": "b53c4f1b31e2136cbd3dba78f37052a6173a3f60"
     },
     "starry_character_card_codec": {
-      "url": "https://github.com/allenvissong-source/starry_character_card_codec.git",
+      "url": "https://github.com/BiluoViS/starry_character_card_codec.git",
       "ref": "08806561ab1d38ca3f7ec1b09495db0bb5641079"
     },
     "starry_injection_service": {
-      "url": "https://github.com/allenvissong-source/starry_injection_service.git",
+      "url": "https://github.com/BiluoViS/starry_injection_service.git",
       "ref": "3b2c64fa9a8e1cc017371ed59ada516159fd37e6"
     }
   }

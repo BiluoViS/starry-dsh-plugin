@@ -59,7 +59,7 @@ async function release(t, options) {
   let downloads = 0;
   return { bytes, prefix, get downloads() { return downloads; },
     fetch: async url => {
-      assert.equal(url, `https://github.com/allenvissong-source/starry-cli/releases/download/${CLI_RELEASE}/${url.endsWith("/SHA256SUMS") ? "SHA256SUMS" : `${prefix}.tar.gz`}`);
+      assert.equal(url, `https://github.com/BiluoViS/starry-cli/releases/download/${CLI_RELEASE}/${url.endsWith("/SHA256SUMS") ? "SHA256SUMS" : `${prefix}.tar.gz`}`);
       downloads++;
       return new Response(url.endsWith("/SHA256SUMS") ? `${digest}  ${prefix}.tar.gz\n` : bytes);
     } };

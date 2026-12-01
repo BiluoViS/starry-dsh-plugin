@@ -18,7 +18,7 @@ export function readCoreSources() {
     throw new Error("Invalid core-source.json package graph");
   }
   for (const [name, source] of Object.entries(manifest.packages)) {
-    if (source.url !== `https://github.com/allenvissong-source/${name}.git` ||
+    if (source.url !== `https://github.com/BiluoViS/${name}.git` ||
         !/^[a-f0-9]{40}$/.test(source.ref)) {
       throw new Error(`Invalid fixed Git source for ${name}`);
     }
