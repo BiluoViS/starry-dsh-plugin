@@ -1,13 +1,10 @@
 /**
- * Budget math (CONTRACT.md §3.5).
+ * External injection allowance helpers (CONTRACT.md §3.5).
  *
- * The Starry core measures with the HOST's token yardstick so its trimming
- * decision is authoritative — no post-hoc check, no resend. The yardstick is
- * three constants (chars per token + per-block overhead + per-message
- * overhead); they travel on the wire as the optional `budget.charsPerToken` /
- * `budget.blockOverhead` / `budget.messageOverhead` fields precisely because a
- * different host means a different yardstick. The values below are the DSH
- * defaults those fields fall back to when a request omits them.
+ * The endpoint allocates whole worldbook entries within the supplied share.
+ * Its fixed cost is ceil(content.trim().length / 4) + 4 in UTF-16 code units;
+ * optional wire estimation constants do not change that cost. The model host
+ * remains responsible for its final context budget.
  */
 
 /** Fixed text-density estimate used until exact tokenization is needed. */
@@ -16,9 +13,9 @@ export const CHARS_PER_TOKEN = 4;
 export const BLOCK_OVERHEAD = 4;
 /** Per-message structural overhead. */
 export const MESSAGE_OVERHEAD = 4;
-/** Safety margin absorbing estimate drift (fraction of context window). */
+/** Host policy reference only; not deducted from the endpoint allowance. */
 export const SAFETY_MARGIN_RATIO = 0.05;
-/** Host-side compression threshold the budget must stay under. */
+/** Host policy reference only; not a cap on the endpoint allowance. */
 export const HOST_THRESHOLD_RATIO = 0.8;
 /** Default injection budget ratio when the request carries none. */
 export const DEFAULT_INJECT_RATIO = 0.7;
@@ -28,16 +25,16 @@ export function estimateTextTokens(text: string): number {
 }
 
 /**
- * Token headroom available for injection, in tokens.
- * `min(hostThreshold, injectRatio) × window − currentEstimate − margin`.
- * Never negative — zero headroom means "inject nothing".
+ * Worldbook allowance for valid endpoint budget inputs, in tokens.
+ * `max(0, floor(injectRatio × window) − currentEstimate)`.
+ * Zero rejects budgeted entries; ignoreBudget entries can bypass the share.
+ * This is not a guarantee that the final model request fits its context.
  */
 export function availableInjectionTokens(
   contextWindow: number,
   currentEstimate: number,
   injectRatio: number = DEFAULT_INJECT_RATIO,
 ): number {
-  const cap = Math.min(HOST_THRESHOLD_RATIO, injectRatio) * contextWindow;
-  const margin = SAFETY_MARGIN_RATIO * contextWindow;
-  return Math.max(0, Math.floor(cap - currentEstimate - margin));
+  const cap = Math.floor(injectRatio * contextWindow);
+  return Math.max(0, cap - currentEstimate);
 }

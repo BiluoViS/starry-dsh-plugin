@@ -14,7 +14,7 @@ function loadClient(savedUrl, stored = new Map(), desktop = null, runtime = {}) 
   const listeners = new Map();
   const refs = [];
   const cleanups = [];
-  const jsx = (type, props) => ({ type, props });
+  const jsx = (type, props, key) => ({ type, props, ...(key === undefined ? {} : { key: String(key) }) });
   const react = { useState: value => [
     typeof value === "function" ? value() : value,
     () => {},
@@ -29,7 +29,7 @@ function loadClient(savedUrl, stored = new Map(), desktop = null, runtime = {}) 
     URLSearchParams,
     TextEncoder,
     CustomEvent: class {
-      constructor(type, options) { this.type = type; this.detail = options.detail; }
+      constructor(type, options) { this.type = type; this.detail = options?.detail; }
     },
     Promise,
     structuredClone,
@@ -39,8 +39,10 @@ function loadClient(savedUrl, stored = new Map(), desktop = null, runtime = {}) 
     document: runtime.document,
     ResizeObserver: runtime.ResizeObserver,
     Date: runtime.Date || Date,
+    performance,
     window: {
       dshDesktop: desktop,
+      __DSH_REMOTE_ACCESS__: runtime.accessBaseline,
       crypto: runtime.crypto,
       indexedDB: runtime.indexedDB,
       location: runtime.location,
@@ -561,7 +563,7 @@ test("config version navigation stays in place and works before local config loa
     },
   } });
   const { registrations, pendingSettings, ctx } = registerClient(api);
-  const role = { id: "character", library: "account:0123456789abcdef0123456789abcdef" };
+  const role = { kind: "installed_role", id: "a".repeat(64), pairingId: "b".repeat(64) };
   pendingSettings.find(entry => entry.services.join() === "slots,sessions,uiWorkspace,layout,workspaces").apply({
     ...ctx, sessions: { list: { getSnapshot: () => ({ byId: { one: { projectionValues: {
       "starry.role": "Ada", "starry.role-appearance": role,
@@ -587,7 +589,7 @@ test("config version navigation stays in place and works before local config loa
   assert.equal(states[1].preset.name, "unsaved");
 });
 
-test("role version entries select the native config tab once and retain mounted drafts", () => {
+test("role version entries select recovery once without mounting the legacy editor", () => {
   const states = [], effects = [], opened = [];
   let index = 0;
   const api = loadClient(null, new Map(), null, { react: {
@@ -625,9 +627,7 @@ test("role version entries select the native config tab once and retain mounted 
   });
   const config = registrations.get("conversation.view:starry-conversation-config");
   const panel = config.renderer(config.options.inject("one"));
-  const render = () => { index = 0; effects.length = 0; return panel.type(panel.props); };
-  render();
-  states[1] = { preset: { name: "unsaved", blocks: [] } };
+  assert.equal(panel.type, "section", "cloud history does not mount writable account settings");
   const target = { key: JSON.stringify([identity.backendId, identity.accountId, identity.id]), sessionId: "one" };
   menus.get("starry.role.actions").resolve(target)[1].run();
   assert.equal(ctx.selected, null);
@@ -641,16 +641,12 @@ test("role version entries select the native config tab once and retain mounted 
   assert.deepEqual(ctx.selectedViews, [{ sessionId: "one", view: "starry-conversation-config" }]);
   navigation.renderer(navProps("one"));
   assert.equal(ctx.selectedViews.length, 1, "returning to chat does not reopen the config tab");
-  render();
-  effects[0]();
-  const versions = findElement(render(), node => node.type?.name === "StarryRoleManagement");
-  assert.equal(versions.props.sessionId, "one");
-  assert.equal(states[1].preset.name, "unsaved", "menu navigation leaves edits intact");
+  assert.ok(findElement(panel, node => node.type?.name === "StarryRoleManagement"));
   menus.get("starry.role.actions").resolve({ ...target, sessionId: "blank" })[1].run();
   assert.equal(ctx.selected, "starry-conversation-config", "blank sessions reuse the same configuration component");
   const blankPanel = config.renderer(config.options.inject("blank"));
   states.length = 0; index = 0;
-  assert.ok(findElement(blankPanel.type(blankPanel.props), node => node.type?.name === "StarryRoleManagement"));
+  assert.ok(findElement(blankPanel, node => node.type?.name === "StarryRoleManagement"));
   navigation.renderer(navProps("blank"));
   assert.equal(ctx.selectedViews.length, 1, "blank sessions do not leave a deferred navigation request");
   assert.deepEqual(opened, ["one", "blank"]);
@@ -1061,98 +1057,10 @@ test("config menus delegate popup, keyboard and focus behavior to native DSH pri
   assert.equal(selected, 1);
 });
 
-test("version rows keep secondary actions in a menu and require preview before applying", async () => {
-  const preview = { status: "prepared", characterVersion: 12, currentVersion: 11, priorAvailable: true,
-    books: [], skills: [], localConfig: [] };
-  const harness = configHarness({ crypto: webcrypto, fetch: async () => ({ ok: true, json: async () => preview }) });
-  const { states, render, renderChild, panel, requests } = harness;
-  panel.props.role = { id: "character" };
-  states[2] = "role";
-  const management = findElement(render(), node => node.type?.name === "StarryRoleManagement");
-  const versions = findElement(management.type({ ...management.props,
-    sessions: { getSnapshot: () => ({ ids: [], byId: {} }) },
-    workspaces: { getSnapshot: () => ({ items: [], archivedSessionIds: [] }) },
-  }), node => node.type?.name === "StarryRoleVersions");
-  const versionState = states.length;
-  renderChild(versions);
-  states[versionState] = [{ id: "snapshot-one", characterVersion: 12 }];
-  states[versionState + 2] = { activeId: "snapshot-one" };
-  let node = renderChild(versions);
-  const row = findElement(node, child => child.props?.className === "starry-config-version-row");
-  const more = findElement(row, child => child.type?.name === "StarryMenu");
-  assert.equal(Array.from(more.props.items, item => item?.label).filter(Boolean).join(), "复制快照 ID,用此版新建");
-  assert.equal(findElement(row, child => child.type === "button" && child.props.children.includes("复制快照 ID")), null);
-  findElement(row, child => child.type === "button" && child.props.children.includes("预览并应用")).props.onClick();
-  await new Promise(resolve => setImmediate(resolve));
-  assert.equal(requests.length, 1);
-  assert.equal(JSON.parse(requests[0].body).action, "start", "the primary button only prepares a preview");
-  assert.equal(states[versionState + 4].preview.characterVersion, 12);
-  node = renderChild(versions);
-  assert.ok(findElement(node, child => child.type === "button" && child.props.children.includes("应用到下个回合")));
-  assert.equal(requests.length, 1, "showing the preview does not commit it");
-});
-
-test("batch recovery refreshes only stale previews and waits for renewed confirmation", async () => {
-  const snapshotId = "chosen-snapshot";
-  const rows = ["done", "stale", "retry"].map(id => ({ id, label: id }));
-  const started = new Map(), applied = new Map();
-  const { states, render, renderChild, panel, requests } = configHarness({ crypto: webcrypto,
-    fetch: async (_url, options) => {
-      const { action, requestId, sourceId } = JSON.parse(options.body);
-      if (action === "start") {
-        const fresh = [...started.values()].includes(sourceId);
-        started.set(requestId, sourceId);
-        return { ok: true, json: async () => ({ status: "prepared", snapshotId, characterVersion: 12,
-          books: [], skills: [], unavailable: fresh ? [{ id: "optional", name: "寻路", reason: "缺少工具" }] : [] }) };
-      }
-      assert.equal(action, "apply");
-      const id = started.get(requestId), attempt = (applied.get(id) ?? 0) + 1;
-      applied.set(id, attempt);
-      if (id === "stale" && attempt === 1) return { ok: true, json: async () => ({
-        status: "error", code: "preview_required", message: "可用的 Skill 已变化",
-      }) };
-      if (id === "retry" && attempt === 1) return { ok: false, json: async () => ({ message: "暂时不可用" }) };
-      return { ok: true, json: async () => ({ status: "committed", sessionId: id }) };
-    },
-  });
-  panel.props.role = { id: "character" };
-  states[2] = "role";
-  const management = findElement(render(), node => node.type?.name === "StarryRoleManagement");
-  const versions = findElement(management.type({ ...management.props,
-    sessions: { getSnapshot: () => ({ ids: [], byId: {} }) },
-    workspaces: { getSnapshot: () => ({ items: [], archivedSessionIds: [] }) },
-  }), node => node.type?.name === "StarryRoleVersions");
-  versions.props.recoveryCandidates = rows;
-  const button = label => findElement(renderChild(versions), node => node.type === "button" && node.props.children.includes(label));
-  const click = async label => {
-    const item = button(label);
-    assert.ok(item, label);
-    item.props.onClick();
-    await new Promise(resolve => setImmediate(resolve));
-  };
-  await click("全选");
-  await click("预览用最新版批量恢复");
-  await click("确认恢复 3 个会话");
-  assert.equal(button("重试未完成的会话"), null);
-  await click("重新预览失效的会话");
-  const calls = requests.map(request => JSON.parse(request.body));
-  assert.equal(calls.length, 7, "refresh sends just one preparation, without applying");
-  assert.equal(calls[6].action, "start");
-  assert.equal(calls[6].sourceId, "stale");
-  assert.equal(calls[6].snapshotId, snapshotId);
-  assert.equal(applied.get("stale"), 1);
-  assert.ok(findElement(renderChild(versions), node => node.type === "p" && node.props.children.includes("可选 Skill「寻路」将停用：缺少工具")));
-  await click("确认恢复 2 个会话");
-  const commits = requests.slice(7).map(request => JSON.parse(request.body));
-  assert.deepEqual(commits.map(call => [call.action, call.requestId]),
-    [["apply", calls[6].requestId], ["apply", calls[2].requestId]]);
-  assert.deepEqual([...applied], [["done", 1], ["stale", 2], ["retry", 2]]);
-});
-
-test("role status preserves full reasons in embedded version management", () => {
+test("legacy version management offers only explicit installed selection and never cloud snapshots", () => {
   let selection;
   const api = loadClient(null, new Map(), null, {
-    react: {
+    accessBaseline: { owner: true }, react: {
       createElement: (type, props, ...children) => ({ type, props: { ...props, children } }),
       useCallback: fn => fn,
       useEffect: () => {},
@@ -1172,27 +1080,134 @@ test("role status preserves full reasons in embedded version management", () => 
   });
   const entry = registrations.get("conversation.view:starry-conversation-config");
   const seat = entry.renderer(entry.options.inject("one"));
-  const panel = seat.type(seat.props);
-  const management = findElement(panel, node => node.type?.name === "StarryRoleManagement");
-  const versions = management.type(management.props).props.children.at(-1);
-  const status = versions.type(versions.props).props.children[0];
-  assert.equal(status.props.detailed, true);
-  const reason = "历史角色快照未认证；本会话保留历史，当前不应用角色";
-  selection = { status: { state: "unavailable", message: reason } };
-  const compact = status.type({ ...status.props, detailed: false });
-  assert.equal(compact.props.children, "角色待恢复");
-  assert.equal(compact.props.role, "status");
-  const full = status.type({ ...status.props, detailed: true });
-  assert.equal(full.props.children, reason);
-  assert.equal(full.props.className, "starry-role-use-status is-detailed");
-  selection = { snapshot: { characterVersion: 3 }, status: { state: "offline", message: "离线使用至明天" } };
-  assert.equal(status.type({ ...status.props, detailed: false }).props.children, "角色保存版 3 · 角色离线可用");
-  assert.equal(status.type({ ...status.props, detailed: true }).props.children, "角色保存版 3 · 离线使用至明天");
-  selection = { snapshot: { characterVersion: 4 }, status: { state: "online", message: "授权有效" } };
-  assert.equal(status.type({ ...status.props, detailed: false }).props.children, "角色保存版 4 · 角色可用");
+  assert.equal(seat.type, "section");
+  const management = findElement(seat, node => node.type?.name === "StarryRoleManagement");
+  const managed = management.type({ ...management.props, target: { ...management.props.target, accountId: "1001" } });
+  const migration = findElement(managed, node => node.type?.name === "InstalledRolePicker");
+  assert.equal(migration.props.sourceId, "one", "owner can select an installed edition from the active cloud session's version panel");
+  assert.equal(findElement(managed, node => node.type?.name === "StarryRoleVersions"), null);
+  assert.match(JSON.stringify(managed), /历史角色/);
+  const installed = management.type({ ...management.props, target: { kind: "installed_role", id: "fixed" } });
+  assert.match(JSON.stringify(installed), /fixed/);
+  const installedUpdate = findElement(installed, node => node.type?.name === "InstalledRolePicker");
+  assert.equal(installedUpdate.props.sourceId, "one");
+  assert.equal(installedUpdate.props.currentEdition, "fixed");
 });
 
-test("native role tab retains its guest across tabs and follows the native content bounds", () => {
+test("confirmed library changes appear without a focus transition and offline checks preserve the list", async () => {
+  let cursor = 0, available = true, renderingPicker = false;
+  const hooks = [];
+  const docEvents = new Map(), requests = [];
+  const alpha = { id: "a".repeat(64), title: "Original" };
+  const beta = { id: "b".repeat(64), title: "Installed later" };
+  let roles = [alpha];
+  const api = loadClient(null, new Map(), null, {
+    accessBaseline: { owner: true },
+    fetch: async (_url, { body }) => {
+      requests.push(JSON.parse(body));
+      if (!available) throw new Error("offline");
+      return Response.json({ pairingId: "device", roles, next: "" });
+    },
+    document: {
+      hidden: false,
+      querySelector: () => ({}),
+      addEventListener: (name, handler) => docEvents.set(name, handler),
+      removeEventListener: name => docEvents.delete(name),
+    },
+    react: {
+      createElement: (type, props, ...children) => ({ type, props: { ...props, children } }),
+      useState(initial) {
+        if (!renderingPicker) return [typeof initial === "function" ? initial() : initial, () => {}];
+        const index = cursor++;
+        if (!(index in hooks)) hooks[index] = initial;
+        return [hooks[index], value => { hooks[index] = typeof value === "function" ? value(hooks[index]) : value; }];
+      },
+      useRef(initial) {
+        if (!renderingPicker) return { current: initial };
+        const index = cursor++;
+        return hooks[index] ??= { current: initial };
+      },
+      useEffect(apply, deps) {
+        if (!renderingPicker) { apply(); return; }
+        const index = cursor++;
+        const previous = hooks[index];
+        if (previous && deps.every((value, position) => value === previous.deps[position])) return;
+        previous?.dispose?.();
+        hooks[index] = { deps, dispose: apply() };
+      },
+    },
+  });
+  const { registrations, pendingSettings, ctx } = registerClient(api);
+  pendingSettings.find(entry => entry.services.join() === "slots,sessions,uiWorkspace,layout,workspaces").apply({
+    ...ctx,
+    sessions: { list: { getSnapshot: () => ({ ids: ["one"], byId: { one: { projectionValues: {
+      "starry.role": "Original", "starry.role-appearance": { id: "original", pendingRecovery: true },
+    } } } }) } },
+    workspaces: { list: { getSnapshot: () => ({ items: [], archivedSessionIds: [] }) } },
+    uiWorkspace: { selection: { getSnapshot: () => ({ sessionId: "one" }) } },
+  });
+  const view = registrations.get("conversation.view:starry-conversation-config");
+  const manager = findElement(view.renderer(view.options.inject("one")), node => node.type?.name === "StarryRoleManagement");
+  const picker = findElement(manager.type(manager.props), node => node.type?.name === "InstalledRolePicker");
+  const render = () => {
+    cursor = 0; renderingPicker = true;
+    try { return picker.type(picker.props); }
+    finally { renderingPicker = false; }
+  };
+  const settle = () => new Promise(resolve => setImmediate(resolve));
+  const open = () => findElement(render(), node => node.props.children?.includes("改用本机已安装版本")).props.onClick();
+  const close = () => findElement(render(), node => node.type === "native-modal").props.onClose();
+  const select = () => findElement(render(), node => node.type === "select");
+  const text = () => JSON.stringify(render());
+  // Render the real iframe alongside the owner picker. Its guest can request
+  // a refresh, but the offered rows must still come from the Host read.
+  const frame = registrations.get("main:starry").renderer().props.children.find(node => node?.type === "iframe");
+  const child = { postMessage() {} };
+  frame.props.ref.current = { contentWindow: child };
+  const fromWeb = (origin, source, extra) => api.listeners.get("message")({
+    origin, source, data: { type: "starry.device.editions-changed", version: 1, ...extra },
+  });
+
+  open(); await settle();
+  assert.match(text(), /Original/);
+  select().props.onChange({ target: { value: alpha.id } });
+  api.listeners.get("focus")();
+  await settle();
+  assert.doesNotMatch(text(), /已同步/);
+
+  roles = [alpha, beta];
+  const count = requests.length;
+  fromWeb("https://untrusted.example", child);
+  fromWeb("https://dustarry.com", {});
+  fromWeb("https://dustarry.com", child, { sessionId: "one", editionId: beta.id });
+  assert.equal(requests.length, count);
+  fromWeb("https://dustarry.com", child);
+  fromWeb("https://dustarry.com", child);
+  await settle();
+  assert.equal(requests.length, count + 1);
+  assert.match(text(), /Installed later/);
+  assert.match(text(), /已同步/);
+  assert.equal(select().props.value, alpha.id);
+
+  available = false;
+  close();
+  assert.equal(findElement(render(), node => node.type === "native-modal"), null);
+  await settle();
+  open(); await settle();
+  assert.match(text(), /Installed later/);
+  assert.doesNotMatch(text(), /offline|已同步/);
+  available = true;
+  roles = [beta];
+  close(); await settle();
+  open(); await settle();
+  assert.match(text(), /Installed later/);
+  assert.match(text(), /已同步/);
+  assert.doesNotMatch(text(), /Original/);
+  assert.ok(requests.length >= 6);
+  assert.ok(requests.every(request => request.action === "installed-list"));
+});
+
+test("read-only role tab isolates historical metadata across tabs and follows the native content bounds", () => {
   const target = { id: "real-character", library: "account:0123456789abcdef0123456789abcdef" };
   const role = { projectionValues: {
     "starry.role": "Ada", "starry.role-appearance": target,
@@ -1266,9 +1281,8 @@ test("native role tab retains its guest across tabs and follows the native conte
   const panel = render(opened);
   assert.deepEqual({ ...opened.child.props.style },
     { position: "absolute", gridArea: "auto", left: 240, top: 76, width: 800, height: 600 });
-  assert.deepEqual(Array.from(panel.props.toolbarAction, action =>
-    typeof action.type === "function" ? action.type.name : action.props.children),
-  ["StarryRoleUseStatus", "版本管理", "显示会话背景"], "native overlay does not add a standalone back button");
+  assert.equal(panel.type, "section"); assert.match(JSON.stringify(panel), /历史角色会话/);
+  assert.equal(findElement(panel, n => ["iframe", "webview", "img"].includes(n.type)), null);
   viewCleanups.pop()();
   assert.equal(selected, "role");
   const closed = renderLayer();
@@ -1285,26 +1299,19 @@ test("native role tab retains its guest across tabs and follows the native conte
   rect = { left: 300, top: 100, width: 700, height: 500 };
   resize();
   assert.equal(renderLayer().child.props.style.width, 700);
-  const toggle = node => node.props.toolbarAction.find(action => action.props.children === "显示会话背景").props;
-  assert.equal(toggle(panel)["aria-pressed"], true);
-  toggle(panel).onClick();
-  assert.equal(toggle(render(renderLayer()))["aria-pressed"], false);
   selected = "another";
   // A stale mount must never expose the previous role in another session.
   assert.equal(renderLayer().child.props.hidden, true);
   entry.renderer(entry.options.inject("another"));
   const replacement = renderLayer();
-  assert.equal(toggle(render(replacement))["aria-pressed"], true);
   assert.notEqual(replacement.child.props.children.props.key, opened.child.props.children.props.key);
-  const guest = panel.type(panel.props).props.children.at(-1);
-  assert.equal(guest.props.src, "https://dustarry.com/app/#/character?id=real-character&library=account%3A0123456789abcdef0123456789abcdef&edit=false");
   // Disposing an old occurrence must not clear a newer native mount.
   viewCleanups.shift()();
   assert.equal(renderLayer().child.props.hidden, false);
   selected = "ordinary";
   entry.renderer(entry.options.inject("ordinary"));
   const ordinary = render(renderLayer());
-  assert.match(ordinary.props.children.at(-1).props.children, /当前会话未关联角色/);
+  assert.match(String(ordinary.props.children.at(-1).props.children), /当前会话未关联角色/);
   ctx.selected = "starry-me";
   assert.equal(renderLayer().child.props.hidden, true);
   const composer = registrations.get("conversation.composer:undefined");
@@ -1320,7 +1327,7 @@ test("native role tab retains its guest across tabs and follows the native conte
   navigation.renderer(navigation.options.inject("role", { setView: view => assert.equal(view, "starry-conversation-config") }));
   assert.deepEqual(ctx.selectedViews, [{ sessionId: "role", view: "starry-conversation-config" }]);
   const configPanel = config.renderer(config.options.inject("role"));
-  assert.equal(configPanel.type.name, "StarryConfigPanel");
+  assert.ok(findElement(configPanel, node => node.type?.name === "StarryRoleManagement"));
 });
 
 test("durable role projections partition sidebar data without changing workspace ownership", () => {
@@ -1338,6 +1345,7 @@ test("durable role projections partition sidebar data without changing workspace
     subscribe: listener => { subscribers.add(listener); return () => subscribers.delete(listener); },
   };
   const api = loadClient(null, new Map(), null, {
+    document: { hidden: false, querySelector: () => ({}), addEventListener() {}, removeEventListener() {} },
     react: {
       useState: value => [typeof value === "function" ? value() : value, () => {}],
       useEffect: effect => cleanups.push(effect()),
@@ -1370,15 +1378,7 @@ test("durable role projections partition sidebar data without changing workspace
   const section = rendered.props.children[0];
   const groups = section.type(section.props).props.children[1].props.children;
   const sectionHeader = section.type(section.props).props.children[0];
-  const addRole = sectionHeader.props.children[2];
-  assert.equal(addRole.props["aria-label"], "新增角色");
-  assert.equal(addRole.props.children.type(addRole.props.children.props).props.children.length, 3,
-    "header uses a person-plus icon");
-  let prevented = false, headerStopped = false;
-  addRole.props.onClick({ preventDefault: () => { prevented = true; },
-    stopPropagation: () => { headerStopped = true; } });
-  assert.equal(prevented && headerStopped, true, "adding does not collapse the section");
-  assert.equal(ctx.selected, "starry-me", "the header action opens the role library");
+  assert.ok(!sectionHeader.props.children[2], "an unverified owner never sees a role selector");
   assert.equal(groups.length, 1, "all role sessions in the workspace share one parent");
   const group = groups[0].type(groups[0].props);
   const groupLabel = group.props.children[0].props.children.find(
@@ -1387,7 +1387,7 @@ test("durable role projections partition sidebar data without changing workspace
   assert.equal(groupLabel.props.children, "Ada");
   const groupRows = node => node.props.children.find(child => child?.props?.className === "starry-role-group-sessions").props.children;
   const roleButtons = groupRows(group);
-  assert.deepEqual(Array.from(roleButtons, button => button.key || button.props.title), ["Ada", "Ada", "Ada"]);
+  assert.deepEqual(Array.from(roleButtons, button => button.key), ["role", "blank", "archived"]);
   assert.equal(roleButtons[0].props["aria-current"], "page");
   roleButtons[0].props.children[0].props.onClick();
   assert.deepEqual(opened, ["role"]);
@@ -1892,6 +1892,216 @@ test("role groups use backend, account and card across workspaces, retaining col
   assert.ok(groups.every(group => group.props.group.sessions.every(session => session.id !== "other")));
 });
 
+function roleCreationHarness(runtime = {}) {
+  const role = (id, name, card, updatedAt) => ({
+    id, workspaceId: card === "ada" ? "wa" : "wb", updatedAt,
+    displayTitle: id, retainedBy: {}, projectionValues: {
+      "starry.role": name, "starry.role-appearance": {
+        library: "account:0123456789abcdef0123456789abcdef", id: card,
+        backendId: "https://api.starry.example", accountId: "1001",
+      },
+    },
+  });
+  const snapshot = { ids: ["ada-history", "ada-old", "bob-history"], byId: {
+    "ada-history": role("ada-history", "Ada", "ada", 3),
+    "ada-old": role("ada-old", "Ada", "ada", 1),
+    "bob-history": role("bob-history", "Bob", "bob", 2),
+  } };
+  const adaWorkspace = { workspaceId: "wa", sessionIds: ["ada-history", "ada-old"] };
+  const bobWorkspace = { workspaceId: "wb", sessionIds: ["bob-history"] };
+  const state = { workspaceSnapshot: { items: [adaWorkspace, bobWorkspace],
+    pinnedSessionIds: [], archivedSessionIds: [] }, allowed: true };
+  const permissionCalls = [], opened = [];
+  const useWorkspaceAccess = (id, action) => {
+    assert.equal(typeof id, "string", "permission Hook requires a string workspace ID");
+    assert.ok(id.length > 0, "permission Hook must never receive an empty workspace ID");
+    assert.equal(action, "session/create");
+    permissionCalls.push([id, action]);
+    return state.allowed;
+  };
+  const { registrations, pendingSettings } = registerClient(loadClient(null, new Map(), null, {
+    ...runtime, react: { useEffect: () => {}, ...runtime.react },
+  }));
+  pendingSettings.find(entry => entry.services.length === 1 && entry.services[0] === "uiWorkspace").apply({
+    uiWorkspace: { openSession: id => opened.push(id) },
+  });
+  pendingSettings.find(entry => entry.services.length === 3 && entry.services.includes("workspaces")).apply({
+    sessions: { list: { getSnapshot: () => snapshot, subscribe: () => () => {} } },
+    workspaces: { list: { getSnapshot: () => state.workspaceSnapshot, subscribe: () => () => {} } },
+    uiWorkspace: { openSession: id => opened.push(id) },
+  });
+  const section = renderSidebar(registrations, {
+    wide: true, useWorkspaceAccess,
+    useSessionStatus: select => select(new Map()),
+    usePanelInfo: select => select({ activePanelId: null }),
+    renderFactorySlot: (name, props) => ({ type: name, props }),
+  }).props.children[0];
+  return { state, snapshot, adaWorkspace, bobWorkspace, permissionCalls, opened, useWorkspaceAccess,
+    groups: () => section.type(section.props).props.children[1].props.children,
+    picker: () => section.type(section.props).props.children[0].props.children[2],
+  };
+}
+
+test("owner installed picker pages fixed editions and opens a committed session in the selected workspace", async () => {
+  assert.ok(!roleCreationHarness({ accessBaseline: { owner: false } }).picker());
+  const hooks = [], calls = [];
+  const a = "a".repeat(64), b = "b".repeat(64), pair = "c".repeat(64);
+  let index = 0, active = false, first = true, corruptPreview = true;
+  const react = {
+    createElement: (type, props, ...children) => ({ type, props: { ...props, children } }),
+    useState(initial) {
+      if (!active) return [typeof initial === "function" ? initial() : initial, () => {}];
+      const n = index++;
+      if (!(n in hooks)) hooks[n] = initial;
+      return [hooks[n], v => { hooks[n] = v; }];
+    },
+    useRef(value) { return !active ? { current: value } : (hooks[index++] ??= { current: value }); },
+  };
+  const owner = roleCreationHarness({ react, accessBaseline: { owner: true }, crypto: webcrypto,
+    setTimeout: cb => setImmediate(cb), fetch: async (url, init) => {
+      assert.equal(url, "api/starry.role-operations"); assert.equal(init.credentials, "same-origin");
+      const input = JSON.parse(init.body); calls.push(input);
+      let result;
+      if (input.action === "installed-list") result = { roles: [{ id: input.cursor ? b : a, title: "固定角色" }], next: input.cursor ? "" : a, pairingId: pair };
+      else if (input.action === "status") result = { status: "committed", sessionId: "installed-session" };
+      else if (input.kind === "update") result = { status: "prepared", installed: true, titleAtSelection: "本机角色", priorTitle: "云端角色", snapshotId: corruptPreview ? b : a };
+      else if (input.action === "apply") result = { status: "committed", sessionId: "cloud-session" };
+      else if (first) { first = false; throw new Error("暂时无法连接"); }
+      else result = { status: "preparing" };
+      return { ok: true, json: async () => result };
+    } });
+  const picker = owner.picker(); active = true;
+  const render = () => { index = 0; return picker.type(picker.props).props.children; };
+  const flush = () => new Promise(setImmediate);
+  const [button, modal] = render(); assert.equal(modal, false); assert.equal(calls.length, 0);
+  button.props.onClick(); await flush();
+  render()[1].props.children[2].props.onClick(); await flush();
+  const form = render()[1]; assert.equal(form.props.footer.props.disabled, true);
+  form.props.children[0].props.children[1].props.onChange({ target: { value: b } });
+  form.props.children[3].props.children[1].props.onChange({ target: { value: "wb" } });
+  render()[1].props.footer.props.onClick(); await flush();
+  assert.match(render()[1].props.children[4].props.children[0], /暂时无法连接/);
+  render()[1].props.footer.props.onClick(); await flush(); await flush();
+  assert.deepEqual(calls[0], { action: "installed-list" }); assert.deepEqual(calls[1], { action: "installed-list", cursor: a });
+  assert.deepEqual(calls[2], { action: "start", kind: "new", requestId: calls[2].requestId, workspaceId: "wb", installed: { pairingId: pair, editionId: b } });
+  assert.deepEqual(calls[3], calls[2], "retry reuses its id"); assert.deepEqual(calls[4], { action: "status", requestId: calls[2].requestId });
+  assert.deepEqual(owner.opened, ["installed-session"]);
+
+  hooks.length = 0;
+  const update = () => { index = 0; return picker.type({ sourceId: "cloud-session" }).props.children; };
+  update()[0].props.onClick(); await flush();
+  assert.equal(update()[1].props.children[3], false, "in-place role changes never offer a workspace switch");
+  update()[1].props.children[0].props.children[1].props.onChange({ target: { value: a } });
+  update()[1].props.footer.props.onClick(); await flush();
+  assert.match(update()[1].props.children[4].props.children[0], /预览与所选版本不符/);
+  assert.ok(!calls.some(x => x.action === "apply"));
+  corruptPreview = false;
+  update()[1].props.footer.props.onClick(); await flush();
+  const confirmation = update()[1]; assert.equal(confirmation.props.footer.props.children[0], "确认改用此版本");
+  assert.match(JSON.stringify(confirmation.props.children[5]), /云端角色/);
+  assert.match(JSON.stringify(confirmation.props.children[5]), /本机角色/);
+  assert.match(JSON.stringify(confirmation.props.children[5]), /原账号库的本地会话设置仍保存在原处，不会自动复制到设备库/);
+  assert.ok(!calls.some(x => x.action === "apply"));
+  const intent = calls.at(-1);
+  assert.deepEqual(intent, { action: "start", kind: "update", requestId: intent.requestId, sourceId: "cloud-session", installed: { pairingId: pair, editionId: a } });
+  confirmation.props.footer.props.onClick(); await flush();
+  assert.deepEqual(calls.at(-1), { action: "apply", requestId: intent.requestId });
+  assert.deepEqual(owner.opened, ["installed-session"], "updating the current session never navigates or creates another session");
+});
+
+// The existing harness only records JSX; explicitly invoke this one child,
+// without pretending to reconcile React Hooks or render the real GUI.
+const roleCreateElement = tree => findElement(tree, child => child.type?.name === "StarryRoleCreateButton");
+
+test("installed sidebar roles group by fixed edition and pairing, not title, source account or workspace", () => {
+  const h = roleCreationHarness();
+  const a = "a".repeat(64), b = "b".repeat(64), c = "c".repeat(64);
+  for (const [id, pair, edition, workspace] of [["l1", a,b,h.adaWorkspace], ["l2",a,b,h.bobWorkspace], ["l3",a,c,h.adaWorkspace], ["l4",c,b,h.adaWorkspace]]) {
+    h.snapshot.ids.push(id); workspace.sessionIds.push(id);
+    h.snapshot.byId[id] = { id, displayTitle: "对话", retainedBy: {}, projectionValues: { "starry.role": "Ada", "starry.role-appearance": { kind: "installed_role", pairingId: pair, id: edition } } };
+  }
+  const groups = h.groups().filter(row => row.props.group.installed);
+  assert.equal(groups.length, 3);
+  const row = groups.find(item => item.props.group.sessions.length === 2), group = row.props.group;
+  assert.equal(group.title, "Ada"); assert.match(group.source, /设备 aaaaaaaa · 版本 bbbbbbbb/);
+  assert.equal(group.identity, null, "no cloud source for menus, titles or covers");
+  assert.deepEqual(Array.from(group.sessions, s => s.id).sort(), ["l1", "l2"]);
+  const tree = row.type(row.props); assert.equal(roleCreateElement(tree), null);
+  assert.equal(findElement(tree, node => node.props?.target?.kind === "starry-role"), null);
+});
+
+test("workspace deletion preserves role keys and history while only unmounting its creation child", () => {
+  const h = roleCreationHarness();
+  const initial = h.groups();
+  const ada = initial.find(group => group.props.group.title === "Ada");
+  const bob = initial.find(group => group.props.group.title === "Bob");
+  assert.equal(ada.key, ada.props.group.key);
+  assert.equal(bob.key, bob.props.group.key);
+  const beforeCreate = roleCreateElement(ada.type(ada.props));
+  assert.deepEqual(h.permissionCalls, [], "the parent role group must not invoke the permission Hook");
+  assert.equal(beforeCreate, null, "historical cloud roles cannot create sessions");
+  h.state.workspaceSnapshot = { ...h.state.workspaceSnapshot, items: [h.bobWorkspace] };
+  const removed = h.groups();
+  const detachedAda = removed.find(group => group.key === ada.key);
+  const unchangedBob = removed.find(group => group.key === bob.key);
+  assert.ok(detachedAda, "deleted workspaces retain the same role parent key");
+  assert.equal(detachedAda.type, ada.type);
+  assert.deepEqual(Array.from(detachedAda.props.group.sessions, session => session.id), ["ada-history", "ada-old"]);
+  const detachedTree = detachedAda.type(detachedAda.props);
+  assert.equal(roleCreateElement(detachedTree), null);
+  assert.deepEqual(h.permissionCalls, [], "deleted workspace does not call permission Hook");
+  const history = findElement(detachedTree, child => child.type === "button" && child.props.className === "starry-role-title");
+  assert.equal(history.props.disabled, false);
+  assert.match(history.props.title, /工作区待修复/);
+  history.props.onClick();
+  assert.deepEqual(h.opened, ["ada-history"], "detached history still opens normally");
+  const bobTree = unchangedBob.type(unchangedBob.props);
+  const bobCreate = roleCreateElement(bobTree);
+  assert.equal(bobCreate, null);
+  findElement(bobTree, child => child.type === "button" && child.props.className === "starry-role-title").props.onClick();
+  assert.deepEqual(h.opened, ["ada-history", "bob-history"], "other roles retain usable history and creation");
+
+  const restoredWorkspace = { ...h.adaWorkspace, workspaceId: "wa-restored" };
+  h.state.workspaceSnapshot = { ...h.state.workspaceSnapshot, items: [restoredWorkspace, h.bobWorkspace] };
+  const restoredAda = h.groups().find(group => group.key === ada.key);
+  assert.ok(restoredAda, "restoring a workspace retains the role key, even if its workspace ID changes");
+  assert.equal(restoredAda.type, ada.type);
+  const restoredCreate = roleCreateElement(restoredAda.type(restoredAda.props));
+  assert.equal(restoredCreate, null, "workspace repair does not grant cloud execution");
+  assert.equal(h.snapshot.byId["ada-history"].workspaceId, "wa", "sidebar does not rewrite stored session ownership");
+});
+
+test("invalid workspace IDs, archived roles and unresolved identities never mount creation permission Hooks", () => {
+  for (const workspaceId of [undefined, null, "", 0]) {
+    const h = roleCreationHarness();
+    h.state.workspaceSnapshot.items = [{ ...h.adaWorkspace, workspaceId }, h.bobWorkspace];
+    const ada = h.groups().find(group => group.props.group.title === "Ada");
+    assert.equal(roleCreateElement(ada.type(ada.props)), null, `invalid workspace ID: ${String(workspaceId)}`);
+    assert.deepEqual(h.permissionCalls, []);
+  }
+  const h = roleCreationHarness();
+  h.state.allowed = false;
+  const ada = h.groups().find(group => group.props.group.title === "Ada");
+  const create = roleCreateElement(ada.type(ada.props));
+  assert.deepEqual(h.permissionCalls, []);
+  assert.equal(create, null);
+  h.state.workspaceSnapshot.archivedSessionIds = ["ada-history", "ada-old"];
+  const archivedAda = h.groups().find(group => group.key === ada.key);
+  const archivedTree = archivedAda.type(archivedAda.props);
+  assert.equal(roleCreateElement(archivedTree), null, "all archived source sessions hide creation before permission lookup");
+  assert.deepEqual(h.permissionCalls, []);
+  const history = findElement(archivedTree, child => child.type === "button" && child.props.className === "starry-role-title");
+  assert.equal(history.props.disabled, true);
+  history.props.onClick();
+  assert.deepEqual(h.opened, []);
+  h.state.workspaceSnapshot.archivedSessionIds = [];
+  for (const id of ["ada-history", "ada-old"]) delete h.snapshot.byId[id].projectionValues["starry.role-appearance"];
+  const unresolved = h.groups().find(group => !group.props.group.identity);
+  assert.ok(unresolved);
+  assert.equal(roleCreateElement(unresolved.type(unresolved.props)), null);
+  assert.deepEqual(h.permissionCalls, [], "unresolved roles do not request workspace creation access");
+});
+
 test("role folder expands in batches and opens creation and version management outside the sidebar", () => {
   const ids = Array.from({ length: 12 }, (_, i) => `r${i}`);
   const snapshot = { ids: [...ids, "blank"], byId: Object.fromEntries([...ids, "blank"].map((id, i) =>
@@ -1970,13 +2180,9 @@ test("role folder expands in batches and opens creation and version management o
   node.props.onToggle({ currentTarget: { open: false } });
   assert.equal(render().props.open, false);
   assert.equal(rows(render()).length, 6, "collapse resets overflow");
-  const newButton = render().props.children[0].props.children[3].props.children[0];
-  let stopped = false;
-  newButton.props.onClick({ preventDefault() {}, stopPropagation: () => { stopped = true; } });
-  assert.equal(stopped, true);
-  assert.deepEqual(calls, ["open:r0"], "creation opens the source session, without creating a new one");
-  assert.equal(ctx.selected, "starry-character");
-  const more = render().props.children[0].props.children[3].props.children[1];
+  const create = findElement(render(), child => child.type?.name === "StarryRoleCreateButton");
+  assert.equal(create, null, "historical sessions have no cloud create action");
+  const more = render().props.children[0].props.children[3].props.children[0];
   assert.equal(more.type, "contextMenu.button");
   assert.equal(more.props.target.kind, "starry-role");
   assert.equal(more.props.target.value.sessionId, "r0");
@@ -1988,29 +2194,15 @@ test("role folder expands in batches and opens creation and version management o
     "switching panels clears the conversation highlight like the native workspace");
   activePanelId = null;
   allowed = false;
-  assert.equal(render().props.children[0].props.children[3].props.children[0], false,
-    "workspace creation access controls the new conversation action");
+  const deniedCreate = findElement(render(), child => child.type?.name === "StarryRoleCreateButton");
+  assert.equal(deniedCreate, null);
 });
 
-test("web role entry waits for the host to commit before navigating", async () => {
+test("web role starts are explicitly retired before a host request or navigation", async () => {
   const calls = [];
   const role = { version: 2, title: "Ada", backendId: "https://api.starry.example", accountId: "1001",
     assetLocators: ["account:alice#character/ada"], expectedVersions: {} };
-  let workspaceAvailable = true, accepted = true;
-  const api = loadClient("https://starry.example/", new Map(), null, {
-    fetch: async (url, options) => {
-      assert.equal(url, "api/starry.role-operations");
-      assert.equal(options.method, "POST");
-      const input = JSON.parse(options.body);
-      assert.equal(input.kind, "new");
-      assert.equal(input.action, "start");
-      assert.deepEqual(input.role, role);
-      calls.push("start");
-      return !workspaceAvailable ? Response.json({ message: "无法准备角色工作区" }, { status: 500 })
-        : accepted ? Response.json({ status: "committed", sessionId: "normal-session" })
-        : Response.json({ status: "error", message: "角色库不可用" });
-    },
-  });
+  const api = loadClient("https://starry.example/", new Map(), null, { fetch: async () => { calls.push("unexpected HTTP"); } });
   const { registrations, pendingSettings } = registerClient(api);
   const page = registrations.get("main:starry").renderer();
   const frame = page.props.children.at(-1);
@@ -2034,143 +2226,150 @@ test("web role entry waits for the host to commit before navigating", async () =
   await new Promise(resolve => setImmediate(resolve));
   assert.deepEqual(calls, []);
   assert.equal(replies.at(-1).retryable, false);
-  assert.match(replies.at(-1).message, /请更新 Starry 网页/);
-  receive(event);
-  await new Promise(resolve => setImmediate(resolve));
-  assert.deepEqual(calls, ["start", "acknowledged", "open:normal-session"]);
-  assert.equal(replies.at(-1).ok, true);
-  calls.length = 0;
-  accepted = false;
-  receive({ ...event, data: { ...event.data, requestId: "request-2" } });
-  await new Promise(resolve => setImmediate(resolve));
-  assert.deepEqual(calls, ["start"]);
+  assert.match(replies.at(-1).message, /本机已安装角色/);
+  receive(event); receive(event);
+  await new Promise(setImmediate);
+  assert.deepEqual(calls, [], "old guest cannot trigger acquisition, session creation or navigation");
   assert.equal(replies.at(-1).ok, false);
-  assert.equal(replies.at(-1).message, "角色库不可用");
-  receive({ ...event, origin: "https://attacker.example" });
-  assert.deepEqual(calls, ["start"], "foreign page cannot launch a role session");
-  calls.length = 0;
-  workspaceAvailable = false;
-  receive({ ...event, data: { ...event.data, requestId: "request-3" } });
-  await new Promise(resolve => setImmediate(resolve));
-  assert.deepEqual(calls, ["start"], "failed provisioning cannot use an existing project");
-  assert.equal(replies.at(-1).message, "无法准备角色工作区");
+  const count = replies.length;
+  receive({ ...event, origin: "https://other.example" });
+  assert.equal(replies.length, count, "foreign requests are ignored");
 });
 
-test("duplicates and renderer reload reconcile the same native preparation request", async () => {
-  const stored = new Map();
-  const role = { version: 2, title: "Ada", backendId: "https://api.starry.example", accountId: "1001",
-    assetLocators: ["account:alice#character/ada"], expectedVersions: {} };
-  let opened = 0, completeStatus, committed = false;
-  const requests = [];
-  const gate = new Promise(resolve => { completeStatus = resolve; });
-  const operation = {
-    uiWorkspace: { openSession: () => { opened++; } },
-  };
-  function page() {
-    const api = loadClient("https://starry.example/", stored, null, {
-      setTimeout: callback => { callback(); return 1; },
-      fetch: async (url, options) => {
-        assert.equal(url, "api/starry.role-operations");
-        const input = JSON.parse(options.body);
-        assert.equal(input.requestId, "same-request");
-        requests.push(input.action);
-        if (input.action === "status") await gate;
-        return Response.json(committed ? { status: "committed", sessionId: "receiving" }
-          : { status: "authorizing", message: "正在准备",
-            authorizationUrl: "https://api.starry.example/oauth/authorize?state=public" });
+test("only the trusted live Web document can confirm its opaque selection, without a native dialog", async () => {
+  const hooks = new Map();
+  let scope, cursor;
+  let now = Date.now();
+  class Clock extends Date { static now() { return now; } }
+  const fetches = [];
+  const installed = "a".repeat(64), next = "b".repeat(64), pairingId = "c".repeat(64);
+  const row = id => ({ id, title: "Native " + id, projectionValues: {
+    "starry.role": "Selected", "starry.role-appearance": { kind: "installed_role", id: installed, pairingId },
+  } });
+  let byId = { one: row("one"), two: row("two"), other: row("other") };
+  byId.other.projectionValues["starry.role-appearance"].pairingId = "d".repeat(64);
+  const preferences = new Map();
+  const store = snapshot => ({ getSnapshot: snapshot, subscribe: () => () => {} });
+  const api = loadClient(null, preferences, null, {
+    Date: Clock, document: { hidden: false, querySelector: () => ({}) }, crypto: webcrypto, accessBaseline: { owner: true },
+    setTimeout: (callback, delay) => setTimeout(callback, delay).unref(),
+    fetch: async (_, options) => {
+      const command = JSON.parse(options.body);
+      fetches.push(command);
+      if (command.action === "installed-match") return Response.json({ pairingId });
+      if (command.action === "start") {
+        return Response.json({ status: "prepared", installed: true, snapshotId: next,
+          titleAtSelection: "Verified target title", priorTitle: "Verified existing title" });
+      }
+      if (command.action === "apply") throw new Error("lost write response");
+      return Response.json({ status: "committed", sessionId: "two" });
+    },
+    react: {
+      createElement: (type, props, ...children) => ({ type, props: { ...props, children } }),
+      useState(initial) {
+        const i = cursor++, owner = scope;
+        if (!(i in owner)) owner[i] = typeof initial === "function" ? initial() : initial;
+        return [owner[i], value => { owner[i] = value; }];
       },
-    });
-    const registered = registerClient(api);
-    registered.pendingSettings.find(entry => entry.services.join() === "uiWorkspace").apply(operation);
-    const frame = registered.registrations.get("main:starry").renderer().props.children.at(-1);
-    const replies = [];
-    const child = { postMessage: value => replies.push(value) };
-    frame.props.ref.current = { contentWindow: child };
-    return { api, frame, replies, send: () => api.listeners.get("message")({
-      source: child, origin: "https://starry.example", data: {
-        type: "starry.conversation.start", version: 1, roleProtocol: 1, requestId: "same-request", role,
-      },
-    }) };
-  }
-  const original = page();
-  original.send(); original.send();
-  await new Promise(resolve => setImmediate(resolve));
-  assert.deepEqual(requests, ["start", "status"]);
-  assert.equal(original.replies.at(-1).type, "starry.conversation.progress");
-  original.api.cleanups.forEach(cleanup => cleanup());
-  original.frame.props.ref.current = null;
-  committed = true;
-  completeStatus();
-  await new Promise(resolve => setImmediate(resolve));
-  assert.equal(opened, 0, "unloaded page cannot acknowledge or navigate");
-  const reloaded = page();
-  reloaded.send();
-  await new Promise(resolve => setImmediate(resolve));
-  assert.deepEqual(requests, ["start", "status", "start"], "a reload reconciles the same request with the host");
-  assert.equal(opened, 1);
-  assert.equal(reloaded.replies.at(-1).ok, true);
-});
-
-test("Cordis launcher stops when its navigation service is disposed", async () => {
-  const root = new Context();
-  const registrations = new Map();
-  const calls = [];
-  const api = loadClient("https://starry.example/", new Map(), null, {
-    fetch: async (url, options) => {
-      assert.equal(url, "api/starry.role-operations");
-      assert.deepEqual(JSON.parse(options.body).role, role);
-      calls.push("start");
-      return Response.json({ status: "committed", sessionId: "normal-session" });
+      useRef(initial) { return scope[cursor++] ||= { current: initial }; },
+      useEffect(effect) { const i = cursor++; if (!(i in scope)) scope[i] = effect(); },
     },
   });
-  const replies = [];
-  const role = { version: 2, title: "Ada", backendId: "https://api.starry.example", accountId: "1001",
-    assetLocators: ["account:alice#character/ada"], expectedVersions: {} };
-  try {
-    await root.plugin(ctx => {
-      ctx.provide("slots", testSlots(registrations));
-      ctx.provide("layout", { selectPanel() {} });
-      ctx.provide("connection", {});
-      ctx.provide("workspaces", { list: { getSnapshot: () => ({
-        phase: "ready", items: [{ workspaceId: "workspace", sessionIds: [] }],
-      }) } });
-      ctx.provide("sessions", {
-        list: { getSnapshot: () => ({ phase: "ready", ids: [], byId: {} }), subscribe: () => () => {} },
-      });
-    });
-    await root.plugin(api);
-    const frame = registrations.get("main:starry").renderer().props.children.at(-1);
-    const child = { postMessage: value => replies.push(value) };
-    frame.props.ref.current = { contentWindow: child };
-    const receive = api.listeners.get("message");
-    async function request(requestId) {
-      receive({ source: child, origin: "https://starry.example", data: {
-        type: "starry.conversation.start", version: 1, roleProtocol: 1, requestId, role,
-      } });
-      await new Promise(resolve => setImmediate(resolve));
-    }
-    await request("before-namespace");
-    assert.equal(replies.at(-1).ok, false);
-    assert.equal(replies.at(-1).message, "DSH 会话服务尚未准备好");
-    assert.deepEqual(calls, [], "do not create a session before navigation is available");
-
-    const navigation = await root.plugin(ctx => {
-      ctx.provide("uiWorkspace", { openSession: id => calls.push(`open:${id}`) });
-    });
-    await request("ready-namespace");
-    assert.equal(replies.at(-1).ok, true);
-    assert.deepEqual(calls, ["start", "open:normal-session"]);
-
-    const callsBeforeDisposal = calls.length;
-    await navigation.dispose();
-    await request("removed-namespace");
-    assert.equal(replies.at(-1).ok, false);
-    assert.equal(replies.at(-1).message, "DSH 会话服务尚未准备好");
-    assert.equal(calls.length, callsBeforeDisposal, "disposing navigation also releases the launcher");
-    assert.equal(registrations.has("main:starry"), true, "Starry page remains available");
-  } finally {
-    await root.fiber.dispose();
+  const { registrations, pendingSettings, ctx } = registerClient(api);
+  pendingSettings.find(entry => entry.services.join() === "slots,sessions,uiWorkspace,layout,workspaces").apply({
+    sessions: { list: store(() => ({ ids: Object.keys(byId), byId })) },
+    workspaces: { list: store(() => ({ items: [], archivedSessionIds: [] })) },
+    uiWorkspace: { selection: store(() => ({ sessionId: "one" })) },
+  });
+  function render(name, type, props) {
+    if (!hooks.has(name)) hooks.set(name, []);
+    scope = hooks.get(name); cursor = 0;
+    return type(props);
   }
+  const panel = () => render("panel", registrations.get("main:starry").renderer);
+  const origin = "https://dustarry.com";
+  let instance, result, preview, choices, capability;
+  function fromFrame(data, source = child, from = origin) {
+    api.listeners.get("message")({ origin: from, source, data });
+  }
+  const child = { postMessage(message) {
+    if (message.type === "starry.host.connect") {
+      instance = message.host.instanceId;
+      capability = message.host.roleUpdate;
+    }
+    if (message.type === "starry.role-update.result") result = message;
+    if (message.type === "starry.role-update.choices") choices = message;
+    if (message.type === "starry.role-update.preview") preview = message;
+    if (message.type === "starry.role-update.check") {
+      const reply = { ...message, type: "starry.role-update.live" };
+      fromFrame({ ...reply, nonce: "wrong" });
+      fromFrame(reply, {});
+      queueMicrotask(() => fromFrame(reply));
+    }
+  } };
+  const frame = findElement(panel(), node => node.type === "iframe");
+  frame.props.ref.current = { contentWindow: child };
+  frame.props.onLoad();
+  assert.equal(capability, undefined);
+  const proposalForDocument = () => ({ type: "starry.role-update.offer", version: 1, requestId: webcrypto.randomUUID(),
+    hostInstance: instance, workspaceId: "local-workspace", instanceId: "installing-host",
+    editionId: next, expiresAt: now + 120000 });
+  ctx.selected = "starry";
+  fromFrame(proposalForDocument());
+  assert.deepEqual(fetches, [], "embedding alone gives the page no session access");
+  findElement(panel(), node => node.props?.children === "允许此站点选版及显示会话标题").props.onClick();
+  findElement(panel(), node => node.type === "iframe").props.onLoad();
+  assert.equal(capability, "binding-v1");
+  const proposal = proposalForDocument();
+  ctx.selected = null;
+  fromFrame(proposal);
+  ctx.selected = "starry";
+  fromFrame(proposal, child, "https://other.example");
+  fromFrame(proposal, {});
+  fromFrame({ ...proposal, sourceId: "one" });
+  fromFrame({ ...proposal, hostInstance: "another-document" });
+  fromFrame({ ...proposal, expiresAt: now - 1 });
+  assert.deepEqual(fetches, []);
+  const tick = () => new Promise(setImmediate);
+  const step = (proposal, action, fields) => ({ type: `starry.role-update.${action}`, version: 1,
+    requestId: proposal.requestId, hostInstance: proposal.hostInstance, ...fields });
+  fromFrame(proposal);
+  await tick();
+  assert.deepEqual(Array.from(choices.choices, row => row.title), ["Native one", "Native two"]);
+  assert.ok(choices.choices.every(row => !("id" in row) && !("pairingId" in row)));
+  fromFrame(step(proposal, "select", { choice: "two" }));
+  fromFrame(step(proposal, "select", { choice: choices.choices[1].choice, sourceId: "one" }));
+  fromFrame(step(proposal, "confirm", { preview: choices.choices[1].choice }));
+  assert.equal(fetches.length, 1);
+  fromFrame(step(proposal, "select", { choice: choices.choices[1].choice }));
+  await tick();
+  assert.equal(fetches[1].sourceId, "two", "the Web cannot supply the native session");
+  assert.equal(fetches[1].webUpdate.priorEditionId, installed);
+  assert.equal(fetches[1].webUpdate.workspaceId, proposal.workspaceId);
+  assert.equal(preview.after, "Verified target title");
+  assert.equal(fetches.length, 2, "preview only");
+  const confirm = step(proposal, "confirm", { preview: preview.preview });
+  fromFrame(confirm, {});
+  fromFrame(confirm);
+  fromFrame(confirm);
+  await tick();
+  assert.deepEqual(fetches.slice(2), [{ action: "apply", requestId: fetches[1].requestId },
+    { action: "status", requestId: fetches[1].requestId }]);
+  assert.deepEqual(JSON.parse(JSON.stringify(result)), { type: "starry.role-update.result", version: 1,
+    requestId: proposal.requestId, hostInstance: instance, status: "committed" });
+  now += 2000;
+  fromFrame(proposal);
+  assert.equal(fetches.length, 4, "the same offer is not replayed");
+  const stale = proposalForDocument();
+  fromFrame(stale);
+  await tick();
+  fromFrame(step(stale, "select", { choice: choices.choices[1].choice }));
+  await tick();
+  findElement(panel(), node => node.type === "iframe").props.onLoad();
+  fromFrame(step(stale, "confirm", { preview: preview.preview }));
+  await tick();
+  assert.equal(fetches.at(-1).action, "cancel", "navigation cancels an unconfirmed preparation");
+  assert.equal(fetches.filter(command => command.action === "apply").length, 1);
 });
 
 test("desktop uses the supported native guest, while web keeps its iframe", () => {
@@ -2502,7 +2701,7 @@ test("native guest bootstraps its lease, preserves its page during OAuth, caches
   let timer, requestedOpen, released = 0, unsubscribed = false;
   const storage = new Map(), handlers = new Map(), navigated = [];
   let url = "about:blank#approved-lease", reads = 0, avatarReads = 0;
-  let avatarScript;
+  let avatarScript, mailboxScript, guestRequestScript, pendingIntents = [];
   let profile = { type: "starry.profile", version: 1, accountId: "1000",
     avatarKey: "avatar-one", username: "Alice" };
   const avatar = "data:image/png;base64,aGVsbG8=";
@@ -2516,10 +2715,12 @@ test("native guest bootstraps its lease, preserves its page during OAuth, caches
       assert.equal(script.includes('location.origin!=="https://starry.example"'), true);
       if (script.includes("__starryConversationMailbox")) {
         assert.equal(script.includes("e.source!==window||e.origin!==location.origin"), true);
-        return null;
+        mailboxScript = script;
+        return pendingIntents.splice(0);
       }
       assert.equal(script.includes("starry.host.connect"), true);
       assert.equal(script.includes('"runtime":"webview"'), true);
+      guestRequestScript = script;
       if (script.includes("starry.avatar.request")) {
         avatarScript = script;
         avatarReads++;
@@ -2543,6 +2744,8 @@ test("native guest bootstraps its lease, preserves its page during OAuth, caches
     clearInterval: id => { assert.equal(id, 1); timer = null; },
   });
   const { registrations } = registerClient(api);
+  let editionHints = 0;
+  api.listeners.set("starry.device.editions-changed", () => editionHints++);
   const component = registrations.get("main:starry").renderer().props.children.at(-1);
   active = true;
   const render = () => {
@@ -2565,8 +2768,10 @@ test("native guest bootstraps its lease, preserves its page during OAuth, caches
   timer();
   await new Promise(resolve => setImmediate(resolve));
   assert.equal(JSON.parse(storage.get("@starry/dsh-plugin/profile")).avatar, avatar);
+  pendingIntents = [{ type: "starry.device.editions-changed", version: 1 }];
   timer();
   await new Promise(resolve => setImmediate(resolve));
+  assert.equal(editionHints, 1);
   assert.equal(avatarReads, 1, "metadata refresh never fetches cached avatar bytes");
   requestedOpen("https://github.com/login/oauth/authorize?state=test");
   await new Promise(resolve => setImmediate(resolve));
@@ -2584,10 +2789,14 @@ test("native guest bootstraps its lease, preserves its page during OAuth, caches
   render();
   requestedOpen("javascript:alert(1)");
   assert.equal(new URL(url).hostname, "starry.example");
+  assert.match(guestRequestScript, /"instanceId":"approved-lease-1"/);
+  handlers.get("did-start-navigation")({ isMainFrame: true, isInPlace: false });
   url = "https://starry.example/web/auth-complete";
   profile = { ...profile, accountId: "", username: "" };
   timer();
   await new Promise(resolve => setImmediate(resolve));
+  assert.match(guestRequestScript, /"instanceId":"approved-lease-2"/,
+    "a same-origin document navigation invalidates the old guest handshake before dom-ready");
   assert.equal(storage.has("@starry/dsh-plugin/profile"), false);
   element.props.ref(null);
   cleanup();
@@ -2610,11 +2819,28 @@ test("native guest bootstraps its lease, preserves its page during OAuth, caches
     setTimeout: callback => { expire = callback; return 1; },
     clearTimeout: () => {},
   };
-  const deliver = data => {
+  const deliver = (data, source = simulatedWindow, origin = "https://starry.example") => {
     for (const listener of [...received]) {
-      listener({ source: simulatedWindow, origin: "https://starry.example", data });
+      listener({ source, origin, data });
     }
   };
+  assert.equal(runInNewContext(mailboxScript, environment).length, 0);
+  deliver({ type: "starry.device.editions-changed", version: 1 });
+  assert.equal(runInNewContext(mailboxScript, environment)[0].type, "starry.device.editions-changed");
+  const offer = { type: "starry.role-update.offer", version: 1, requestId: webcrypto.randomUUID() };
+  deliver(offer, {});
+  deliver(offer, simulatedWindow, "https://another.example");
+  assert.equal(runInNewContext(mailboxScript, environment).length, 0);
+  deliver(offer);
+  assert.equal(runInNewContext(mailboxScript, environment)[0].requestId, offer.requestId);
+  for (const action of ["select", "confirm", "retry", "cancel", "more"]) {
+    const message = { ...offer, type: `starry.role-update.${action}` };
+    deliver(message, {}, "https://another.example");
+    deliver(message);
+    const commands = runInNewContext(mailboxScript, environment);
+    assert.equal(commands.length, 1);
+    assert.equal(commands[0].type, message.type);
+  }
   const waiting = runInNewContext(avatarScript, environment);
   expire();
   assert.equal(await waiting, null);
@@ -2642,7 +2868,7 @@ test("iframe declares its host and retries failed thumbnails without crossing or
   assert.equal(sent[0].message.type, "starry.host.connect");
   assert.equal(sent[0].message.host.id, "dsh");
   assert.equal(sent[0].message.host.runtime, "iframe");
-  assert.equal(sent[0].message.host.roleProtocol, 1);
+  assert.equal(sent[0].message.host.roleProtocol, undefined);
   const receive = api.listeners.get("message");
   const metadata = { type: "starry.profile", version: 1, accountId: "1000",
     avatarKey: "avatar-one", username: "Alice" };

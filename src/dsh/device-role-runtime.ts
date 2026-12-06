@@ -1,0 +1,280 @@
+import { createHash } from "node:crypto";
+import { InjectionCoreWorker, type WorldInfoContext } from "./core-worker.js";
+import { loadInstalledRole, type InstalledRoleGraph } from "./installed-role.js";
+import { discoverEditionHost, normalizeEditionBinding, type EditionHostBinding } from "./device-host-discovery.js";
+import { EditionGrantRejected, EditionHostChanged, EditionHostUnavailable, isEditionRegistration, WorkspaceEditionReader } from "./workspace-edition-reader.js";
+import type { ResolveInjectionsRequest } from "../client/index.js";
+
+export const INSTALLED_ROLE_SCHEMA = "starry.installed-role";
+const digest = /^[a-f0-9]{64}$/;
+const operation = /^[A-Za-z0-9][A-Za-z0-9-]{0,127}$/;
+type Grant = { kind: "grant"; payload: unknown };
+type CredentialRecord = Grant | { kind: "api-key" };
+
+/** Structural subset of the DSH credentials record service (not environment fallback refs). */
+export interface DeviceCredentials {
+  readRecord(key: string): Promise<CredentialRecord | undefined>;
+  modifyRecord(key: string, modify: (prior: CredentialRecord | undefined) => Promise<Grant>): Promise<unknown>;
+  deleteRecord(key: string): Promise<unknown>;
+}
+export interface InstalledRoleReference {
+  schema: typeof INSTALLED_ROLE_SCHEMA;
+  schemaVersion: 1;
+  pairingId: string;
+  editionId: string;
+  titleAtSelection: string;
+  operationId: string;
+}
+export interface DeviceRoleStep {
+  role: InstalledRoleReference;
+  graph: InstalledRoleGraph;
+  signal: AbortSignal;
+}
+
+function object(raw: unknown): Record<string, unknown> {
+  if (raw === null || typeof raw !== "object" || Array.isArray(raw)) throw new Error("Invalid device role state");
+  return raw as Record<string, unknown>;
+}
+
+export function isInstalledRoleRecord(raw: unknown): boolean {
+  return raw !== null && typeof raw === "object" && (raw as {schema?: unknown}).schema === INSTALLED_ROLE_SCHEMA;
+}
+
+export function readInstalledRole(raw: unknown): InstalledRoleReference {
+  const record = object(raw);
+  const { schema, schemaVersion, pairingId, editionId, titleAtSelection, operationId } = record;
+  if (Object.keys(record).length !== 6 || schema !== INSTALLED_ROLE_SCHEMA || schemaVersion !== 1 ||
+      typeof pairingId !== "string" || !digest.test(pairingId) || typeof editionId !== "string" || !digest.test(editionId) ||
+      typeof titleAtSelection !== "string" || !titleAtSelection.trim() || [...titleAtSelection].length > 256 ||
+      typeof operationId !== "string" || !operation.test(operationId)) throw new Error("Invalid installed role reference");
+  return { schema, schemaVersion, pairingId, editionId, titleAtSelection, operationId };
+}
+
+function fingerprint(parts: unknown): string {
+  return createHash("sha256").update(JSON.stringify(parts)).digest("hex");
+}
+
+/** A role reference cannot contain a Host address, credential, or account identity. */
+export class DeviceRoleRuntime {
+  readonly credentialKey: string;
+  #active = new AbortController();
+  #closed = false;
+  #writes: Promise<unknown> = Promise.resolve();
+  #authorized?: { digest: string; origin: string; reader: WorkspaceEditionReader };
+  #stepRecords = new WeakMap<DeviceRoleStep, string>();
+  readonly #profileId: string;
+  readonly #credentials: DeviceCredentials;
+  readonly #core: InjectionCoreWorker;
+  readonly #discover: typeof discoverEditionHost;
+
+  constructor(profileId: string, credentials: DeviceCredentials, core = new InjectionCoreWorker(),
+    discover = discoverEditionHost) {
+    this.#profileId = profileId;
+    this.#credentials = credentials;
+    this.#core = core;
+    this.#discover = discover;
+    this.credentialKey = `starry/workspace-device-${fingerprint(profileId)}`;
+  }
+
+  private pairingId(workspaceId: string): string {
+    return fingerprint(["starry-device-pairing", this.#profileId, workspaceId]);
+  }
+
+  private signal(parent?: AbortSignal): AbortSignal {
+    if (this.#closed) throw new Error("Device role runtime is not available");
+    return parent ? AbortSignal.any([this.#active.signal, parent]) : this.#active.signal;
+  }
+
+  private serialize<T>(fn: () => Promise<T>): Promise<T> {
+    const next = this.#writes.then(fn, fn);
+    this.#writes = next.catch(() => undefined);
+    return next;
+  }
+
+  async pair(host: EditionHostBinding, ticket: string, signal?: AbortSignal): Promise<{ pairingId: string }> {
+    // Called only by an explicit owner action; each ticket is consumed once.
+    return await this.serialize(async () => {
+      const current = this.signal(signal);
+      const identity = normalizeEditionBinding(host);
+      const address = await this.#discover(identity, current);
+      const { clientId, credential, grant } = await WorkspaceEditionReader.pair(address, ticket, current);
+      const reader = new WorkspaceEditionReader(address, grant);
+      await reader.assertRead(current);
+      current.throwIfAborted();
+      await this.#credentials.modifyRecord(this.credentialKey, async () => {
+        current.throwIfAborted();
+        return { kind: "grant", payload: { schemaVersion: 1, host: identity, clientId, credential } };
+      });
+      this.credentialUpdated(this.credentialKey);
+      this.#authorized = { digest: fingerprint([identity, clientId, credential]), origin: address.origin, reader };
+      return { pairingId: this.pairingId(identity.workspaceId) };
+    });
+  }
+
+  async unpair(): Promise<void> {
+    this.credentialUpdated(this.credentialKey);
+    await this.serialize(async () => {
+      if (this.#closed) throw new Error("Device role runtime is not available");
+      await this.#credentials.deleteRecord(this.credentialKey);
+      this.credentialUpdated(this.credentialKey);
+    });
+  }
+
+  credentialUpdated(key: string): void {
+    if (key !== this.credentialKey) return;
+    this.#active.abort(new Error("Workspace Host pairing changed"));
+    this.#active = new AbortController();
+    this.#authorized = undefined;
+  }
+
+  private async credential(signal: AbortSignal, pairingId?: string) {
+    signal.throwIfAborted();
+    const entry = await this.#credentials.readRecord(this.credentialKey);
+    signal.throwIfAborted();
+    if (entry?.kind !== "grant") throw new Error("Pair a Workspace Host before using installed roles");
+    const payload = object(entry.payload);
+    if (payload.schemaVersion !== 1 || !isEditionRegistration(payload)) {
+      throw new Error("Pair the Workspace Host again to enable local read registration");
+    }
+    const { host, clientId, credential } = payload;
+    const { origin, workspaceId, instanceId, componentsDigest, workspaceRoot } = object(host);
+    if (typeof origin !== "string" || typeof workspaceId !== "string" || typeof instanceId !== "string" ||
+        typeof componentsDigest !== "string" || typeof workspaceRoot !== "string") throw new Error("Invalid Workspace pairing record");
+    const identity = normalizeEditionBinding({ origin, workspaceId, instanceId, componentsDigest, workspaceRoot });
+    const selected = this.pairingId(identity.workspaceId);
+    if (pairingId !== undefined && selected !== pairingId) throw new Error("The installed role belongs to a different paired workspace");
+    return { identity, clientId, credential, pairingId: selected, digest: fingerprint([identity, clientId, credential]) };
+  }
+
+  private async authorized(signal: AbortSignal, pairingId?: string, expectedDigest?: string) {
+    const selected = await this.credential(signal, pairingId);
+    if (expectedDigest !== undefined && expectedDigest !== selected.digest) throw new Error("Workspace Host pairing changed");
+    const cached = this.#authorized?.digest === selected.digest ? this.#authorized : undefined;
+    let connectionFailure: EditionHostUnavailable | EditionHostChanged | undefined;
+    if (cached) {
+      try {
+        await cached.reader.assertRead(signal);
+        return { ...selected, reader: cached.reader };
+      } catch (error) {
+        if (error instanceof EditionHostUnavailable || error instanceof EditionHostChanged) connectionFailure = error;
+        else if (!(error instanceof EditionGrantRejected)) throw error;
+      }
+    }
+    const reader = await this.serialize(async () => {
+      if (selected.digest !== (await this.credential(signal, selected.pairingId)).digest) {
+        throw new Error("Workspace Host pairing changed");
+      }
+      if (this.#authorized?.digest === selected.digest && this.#authorized !== cached) {
+        await this.#authorized.reader.assertRead(signal);
+        return this.#authorized.reader;
+      }
+      const address = await this.#discover(selected.identity, signal);
+      if (cached?.origin === address.origin && connectionFailure) throw connectionFailure;
+      const grant = await WorkspaceEditionReader.renew(address, selected, signal);
+      const renewed = new WorkspaceEditionReader(address, grant);
+      await renewed.assertRead(signal);
+      signal.throwIfAborted();
+      this.#authorized = { digest: selected.digest, origin: address.origin, reader: renewed };
+      return renewed;
+    });
+    return { ...selected, reader };
+  }
+
+  async list(after = "", parent?: AbortSignal) {
+    const signal = this.signal(parent);
+    const selected = await this.authorized(signal);
+    const page = await selected.reader.roles(after, signal);
+    if (selected.digest !== (await this.credential(signal, selected.pairingId)).digest) {
+      throw new Error("Workspace Host pairing changed");
+    }
+    return { ...page, pairingId: selected.pairingId };
+  }
+
+  async prepare(editionId: string, operationId: string, parent?: AbortSignal, confirmedPairing?: string): Promise<DeviceRoleStep> {
+    if (!digest.test(editionId) || !operation.test(operationId)) throw new Error("Invalid fixed role selection");
+    const signal = this.signal(parent);
+    const binding = await this.authorized(signal, confirmedPairing);
+    const graph = await loadInstalledRole(binding.reader, editionId, signal);
+    const role = readInstalledRole({ schema: INSTALLED_ROLE_SCHEMA, schemaVersion: 1,
+      pairingId: binding.pairingId, editionId, titleAtSelection: graph.title, operationId });
+    return await this.freeze(role, graph, signal, binding.digest);
+  }
+
+  async confirmReference(role: InstalledRoleReference, parent?: AbortSignal): Promise<void> {
+    role = readInstalledRole(role);
+    const signal = this.signal(parent);
+    const binding = await this.authorized(signal, role.pairingId);
+    if (binding.digest !== (await this.credential(signal, role.pairingId)).digest) throw new Error("Workspace Host pairing changed");
+  }
+
+  async referenceOwner(role: InstalledRoleReference, parent: AbortSignal): Promise<string> {
+    return (await this.credential(this.signal(parent), role.pairingId)).clientId;
+  }
+
+  async matchInstallDevice(device: { workspaceId: string; instanceId: string }, parent: AbortSignal, pairingId?: string) {
+    const selected = await this.credential(this.signal(parent), pairingId);
+    if (selected.identity.workspaceId !== device.workspaceId || selected.identity.instanceId !== device.instanceId) {
+      throw new Error("网页安装的设备与原会话配对的设备不符");
+    }
+    return { pairingId: selected.pairingId, clientId: selected.clientId };
+  }
+
+  async maintainReference(role: InstalledRoleReference, clientId: string, referenceKey: string,
+    action: "register" | "release", parent: AbortSignal): Promise<void> {
+    const signal = this.signal(parent);
+    const selected = await this.credential(signal, role.pairingId);
+    if (selected.clientId !== clientId) throw new Error("会话操作原有的本机授权登记已变更");
+    const binding = await this.authorized(signal, role.pairingId, selected.digest);
+    await binding.reader.maintainReference(binding, action, role.editionId, referenceKey, signal);
+    if ((await this.credential(signal, role.pairingId)).digest !== selected.digest) throw new Error("Workspace Host pairing changed");
+  }
+
+  async beginStep(role: InstalledRoleReference, parent?: AbortSignal): Promise<DeviceRoleStep> {
+    role = readInstalledRole(role);
+    const signal = this.signal(parent);
+    const binding = await this.authorized(signal, role.pairingId);
+    const graph = await loadInstalledRole(binding.reader, role.editionId, signal);
+    if (graph.title !== role.titleAtSelection) throw new Error("Installed role reference does not match the fixed version");
+    return await this.freeze(role, graph, signal, binding.digest);
+  }
+
+  private async freeze(role: InstalledRoleReference, graph: InstalledRoleGraph, signal: AbortSignal, credentialDigest: string) {
+    const step = { role, graph, signal };
+    this.#stepRecords.set(step, credentialDigest);
+    await this.assertStep(step);
+    return step;
+  }
+
+  async assertStep(step: DeviceRoleStep): Promise<void> {
+    step.signal.throwIfAborted();
+    const expected = this.#stepRecords.get(step);
+    if (!expected) throw new Error("Invalid installed role step");
+    await this.authorized(step.signal, step.role.pairingId, expected);
+    step.signal.throwIfAborted();
+  }
+
+  async readBackground(role: InstalledRoleReference, parent: AbortSignal): Promise<{ bytes: Uint8Array; hash: string } | null> {
+    const step = await this.beginStep(role, parent);
+    const item = step.graph.background;
+    if (!item) return null;
+    // Reuse the profile's exact pairing, not anything found in the media bytes.
+    const binding = await this.authorized(step.signal, step.role.pairingId, this.#stepRecords.get(step));
+    const bytes = await binding.reader.blob(role.editionId, item.sha, item.bytes, step.signal);
+    await this.assertStep(step);
+    return { bytes, hash: item.sha };
+  }
+
+  async resolve(step: DeviceRoleStep, request: Omit<ResolveInjectionsRequest, "assetLocators">, worldInfo?: WorldInfoContext) {
+    await this.assertStep(step);
+    const result = await this.#core.resolve(step.graph.payload, { ...request, assetLocators: step.graph.assetLocators }, worldInfo);
+    await this.assertStep(step);
+    return result;
+  }
+
+  dispose(): void {
+    this.#closed = true;
+    this.#authorized = undefined;
+    this.#active.abort(new Error("Device role runtime stopped"));
+    this.#core.reset();
+  }
+}

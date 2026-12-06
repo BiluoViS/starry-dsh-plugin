@@ -9,7 +9,7 @@ import { setTimeout as delay } from "node:timers/promises";
 import { gunzipSync } from "node:zlib";
 
 const REPOSITORY = "BiluoViS/starry-cli";
-export const CLI_RELEASE = "v1.0.1";
+export const CLI_RELEASE = "v1.1.0";
 export const CLI_SKILL_NAMES = ["starry-character", "starry-worldbook", "starry-assets", "starry-community"] as const;
 const MAX_ARCHIVE = 128 * 1024 * 1024;
 const MAX_OUTPUT = 16 * 1024 * 1024;
@@ -157,6 +157,9 @@ export async function verifyCli(binary: string, options: CliOptions = {}, requir
       data.os !== target[0] || data.arch !== target[1]) {
     throw new Error("Installed CLI is incompatible with the required V1 platform contract");
   }
+  if (data.deviceHostDiscovery !== 1) {
+    throw new Error("Upgrade Starry CLI: this package does not support verified Workspace Host discovery (V1)");
+  }
   if (requireCurrent) {
     const [, minor = 0, patch = 0] = data.version.split(".").map(Number);
     const [, minimumMinor = 0, minimumPatch = 0] = CLI_RELEASE.slice(1).split(".").map(Number);
@@ -178,7 +181,7 @@ async function readOptional(path: string): Promise<string | undefined> {
   }
 }
 
-async function discover(options: CliOptions): Promise<string | undefined> {
+export async function findInstalledCli(options: CliOptions = {}): Promise<string | undefined> {
   const env = options.env ?? process.env;
   if (env.STARRY_CLI_BIN) {
     if (!isAbsolute(env.STARRY_CLI_BIN)) throw new Error("STARRY_CLI_BIN must be absolute");
@@ -264,7 +267,7 @@ function processAlive(pid: number): boolean {
 }
 
 export async function ensureCli(options: CliOptions = {}): Promise<string> {
-  const found = await discover(options);
+  const found = await findInstalledCli(options);
   if (found) return found;
   const root = cliInstallRoot(options), lock = join(root, "install.lock");
   await mkdir(root, { recursive: true, mode: 0o700 });
@@ -283,7 +286,7 @@ export async function ensureCli(options: CliOptions = {}): Promise<string> {
   }
   const staging = join(root, `.install-${randomUUID()}`);
   try {
-    const existing = await discover(options);
+    const existing = await findInstalledCli(options);
     if (existing) return existing;
     const target = cliTarget(options), prefix = `starry-cli-${target}`, asset = `${prefix}.tar.gz`;
     const base = `https://github.com/${REPOSITORY}/releases/download/${CLI_RELEASE}`;
@@ -303,8 +306,12 @@ export async function ensureCli(options: CliOptions = {}): Promise<string> {
     await chmod(binary, 0o755);
     const manifest = JSON.parse(await readFile(join(directory, "release-manifest.json"), "utf8"));
     const version = JSON.parse((await runCli(binary, ["--version"], { env: options.env, timeoutMs: 5000 })).stdout).data;
-    if (manifest.version !== CLI_RELEASE.slice(1) || version.releaseId !== manifest.releaseId ||
-        version.sourceDigest !== manifest.source?.sourceDigest) throw new Error("CLI release provenance mismatch");
+    if (manifest.version !== CLI_RELEASE.slice(1) || manifest.releaseId !== CLI_RELEASE ||
+        version?.releaseId !== CLI_RELEASE || version.sourceDirty !== "false" || manifest.source?.dirty !== false ||
+        typeof manifest.source.baseCommit !== "string" || !/^[0-9a-f]{40}$/.test(manifest.source.baseCommit) ||
+        typeof manifest.source.sourceDigest !== "string" || !/^[0-9a-f]{64}$/.test(manifest.source.sourceDigest) ||
+        version.sourceCommit !== manifest.source.baseCommit ||
+        version.sourceDigest !== manifest.source.sourceDigest) throw new Error("CLI release provenance mismatch");
     const capabilities = JSON.parse(await readFile(join(directory, "file-capabilities.json"), "utf8"));
     if (capabilities.fileImportExport || capabilities.imagePreparation) {
       const host = target.startsWith("windows-") ? "starry-format-host.exe" : "starry-format-host";

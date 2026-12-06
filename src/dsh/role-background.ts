@@ -1,5 +1,6 @@
 import { createHash } from "node:crypto";
 import type { BindableSession } from "./inject.js";
+import { isInstalledRoleRecord, readInstalledRole, type InstalledRoleReference } from "./device-role-runtime.js";
 import { ApiError, AuthorizationRequired, type Authorization } from "./oauth.js";
 import { conversationRole, lastRoleRecord, recoveryRoleIdentity, type ConversationRole } from "./role.js";
 import { BACKGROUND_MAX_BYTES, backgroundType, type CachedBackground, type RoleBackgroundCache } from "./background-cache.js";
@@ -51,10 +52,11 @@ export async function readRoleImage(href: string, backend: string, hash: string,
 export async function serveRoleBackground(
   request: Request,
   findSession: (id: string) => BindableSession | undefined,
-  cache: RoleBackgroundCache,
-  authorize: Authorize,
-  expectedHash: (role: ConversationRole) => Promise<string | undefined>,
+  cache: RoleBackgroundCache | undefined,
+  authorize: Authorize | undefined,
+  expectedHash: ((role: ConversationRole) => Promise<string | undefined>) | undefined,
   fetchMedia: typeof fetch = fetch,
+  readDevice?: (role: InstalledRoleReference, signal: AbortSignal) => Promise<{ bytes: Uint8Array; hash: string } | null>,
 ): Promise<Response> {
   const headers: Record<string, string> = { "cache-control": "no-store", "x-content-type-options": "nosniff" };
   const empty = (status: number) => new Response(null, { status, headers });
@@ -72,6 +74,26 @@ export async function serveRoleBackground(
   };
   try {
     const record = lastRoleRecord(session);
+    if (isInstalledRoleRecord(record)) {
+      // Both the local-only and refresh requests read the same fixed Host
+      // edition. No OAuth, cloud cache, caller-provided digest or URL here.
+      const role = readInstalledRole(record);
+      const selected = JSON.stringify(role);
+      request.signal.throwIfAborted();
+      if (!readDevice) return empty(503);
+      const image = await readDevice(role, request.signal);
+      request.signal.throwIfAborted();
+      if (findSession(id) !== session) return empty(404);
+      const current = lastRoleRecord(session);
+      if (!isInstalledRoleRecord(current) || JSON.stringify(readInstalledRole(current)) !== selected) return empty(404);
+      if (image === null) return empty(204);
+      if (!(image.bytes instanceof Uint8Array) || image.bytes.byteLength === 0 || image.bytes.byteLength > BACKGROUND_MAX_BYTES ||
+          typeof image.hash !== "string" || !/^[0-9a-f]{64}$/.test(image.hash)) return empty(502);
+      const bytes = Buffer.from(image.bytes);
+      if (createHash("sha256").update(bytes).digest("hex") !== image.hash) return empty(502);
+      return deliver({ bytes, hash: image.hash, type: backgroundType(bytes) });
+    }
+    if (!cache || !authorize || !expectedHash) return empty(404);
     const recovery = recoveryRoleIdentity(record);
     if (recovery) {
       const cached = await cache.loadRecoveryBackground(recovery);

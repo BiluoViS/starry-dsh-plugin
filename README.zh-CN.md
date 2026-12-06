@@ -4,7 +4,7 @@
 <h1 align="center">Starry for DeepSeek Harness</h1>
 <p align="center"><a href="README.md">English</a> · <strong>简体中文</strong></p>
 
-在 [DeepSeek Harness](https://github.com/deepseek-ai/deepseek-harness) 中打开 [Starry](https://dustarry.com)，从角色详情发起对话。插件会为会话载入角色设定、匹配相关世界书条目，并提供角色绑定的 Skill。
+在 [DeepSeek Harness](https://github.com/deepseek-ai/deepseek-harness) 中，可从已配对资料库选择已安装的角色版本发起对话。插件会载入角色设定、匹配相关世界书条目，并提供角色绑定的 Skill。侧栏的 [Starry](https://dustarry.com) 网页用于浏览和保存资源。
 
 角色 Skill 可单独声明宿主行为增量，避免重复载入角色核心；接通可信宿主解锁源之前，条件参考文件保持关闭。
 
@@ -25,11 +25,26 @@ npm pack
 dsh plugin --profile web add "/path/to/starry-dsh-plugin-VERSION.tgz"
 ```
 
-重启 Harness，在侧栏打开 Starry 并登录。安装已打包的插件只需要 Harness，无需 Dart 工具链。
+重启 Harness。安装已打包的插件无需 Dart 工具链。侧栏的 Starry 网页仍可登录、浏览和保存资源；本机角色对话使用下面的独立配对流程。
+
+## 不打开 Starry 网页，使用本机角色
+
+macOS/Linux 需要同批兼容的 [Starry CLI](https://github.com/BiluoViS/starry-cli) 和完整 Workspace Host 分发包。已有兼容 Host 时直接选原资料库；首次配置可完全用终端，无需安装 Starry 桌面应用或登录账号。
+
+1. 用 `starry-cli device host-install --package 完整包绝对目录 --programs-sha256 官方清单摘要` 安装 Host，再用 `starry-cli device host-start --workspace 私有库绝对目录` 启动或复用。新库可以在受保护的父目录下加 `--create`；使用原库时省略。用 `device host-discover --workspace 同一目录` 确认当前运行的是所选资料库。
+2. 资料库所有者持私有管理员凭证运行 `starry-cli device local-reader-invite --workspace-root 私有库绝对目录 --credential-file 管理凭证绝对路径 --output 新邀请文件绝对路径`，无需重启服务。首次建立管理员凭证及从本地导入、冻结角色的命令见 [CLI 说明](https://github.com/BiluoViS/starry-cli/blob/main/README.zh-CN.md#纯终端-workspace-host无需云账号)；普通写入凭证不能签发邀请。
+3. 在当前 Harness profile 的授权入口选择「Starry 本机角色库 → 配对本机 Workspace（只读）」。先将私有邀请里的 `connection` 对象粘贴到连接信息框，再把 `ticket` 的值填入单独的秘密输入框。不要发送整个邀请或输入管理员凭证。票据只能使用一次，撤销或失效后由资料库所有者重新签发。
+4. 用「从本机角色新建会话」选择库里已安装的版本。已有会话从「对话配置 → 角色版本」查看或更换；原历史保留。首次选版若提示启用引用维护，资料库所有者可用 `device local-reference-authority --workspace-root 私有库绝对目录 --credential-file 管理凭证绝对路径 --client-id 提示中的登记ID --enabled=true` 批准。它只允许该登记保护自己正在用的版本，不增加通用写入权限。
+
+重启服务后保留原资料库和登记，端口变更时插件会重新定位。若提示 Host 不可用，先用 CLI 检查并启动同一目录；不要另建库。已有会话的读取不需要 Starry 网页或作者源，模型和其他工具的联网条件不变。
+
+角色无法运行时，在「对话配置 → 角色版本」点击「检查当前版本」。若版本缺件或损坏，请由资料库管理员用同一固定版的备份在原库执行 `device backup-repair`。检查不会换版、改写会话或发送消息给模型。
+
+## 开发
 
 本地联调时，将四个 Dart 仓库克隆到本仓库的同级目录，在注入服务中把 `pubspec_overrides.yaml.example` 复制为 `pubspec_overrides.yaml`。运行 `npm run build -- --source ../starry_injection_service`，再使用 `node --test "test/*.test.mjs"` 测试这份本地构建。`npm test` 和 `npm pack` 均按固定 Git 来源重新构建。
 
-更新核心时，按 compiler → entities → codec → service 的顺序发布，每一步同步更新下游依赖 ref，最后把本仓库的 `core-source.json` 更新到已发布提交。
+更新核心时，按 compiler → entities → codec → service 的顺序发布，每一步同步更新下游依赖 ref，最后把本仓库的 `core-source.json` 更新到已发布提交。`npm pack` 会核对随包 Worker 的来源，运行同一固定版的角色和世界书，并检查不完整或不匹配的版本请求被拒绝。随后在临时目录验证当前平台的固定 CLI 发行包。
 
 ## 许可证
 

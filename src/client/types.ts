@@ -10,25 +10,19 @@
  * conversation. That asymmetry is the whole design — see §3.6.
  */
 
-/** Budget the host hands to the core so it can stay inside the window. */
+/** External worldbook allowance inputs; the host enforces its final budget. */
 export interface InjectionBudget {
   /** Model context window in tokens. */
   contextWindow: number;
   /** Host's own estimate of the request before injection, in the host's own yardstick (see below). */
   currentEstimate: number;
-  /** Injection budget ratio; defaults to 0.7. */
+  /** Ratio in (0, 1]; defaults to 0.7. Allowance is max(0, floor(window * ratio) - estimate). */
   injectRatio?: number;
-  /**
-   * Characters per token. Default 4 (the DSH rule).
-   *
-   * This and the two overheads below are token-estimation constants that travel
-   * as DATA rather than being baked into the core: the core must measure with
-   * the host's yardstick, and a different host means a different yardstick.
-   */
+  /** Accepted positive integer, default 4; does not alter the endpoint's fixed entry cost. */
   charsPerToken?: number;
-  /** Structural overhead counted per content block. Default 4 (the DSH rule). */
+  /** Accepted nonnegative integer, default 4; does not alter the endpoint's fixed entry cost. */
   blockOverhead?: number;
-  /** Structural overhead counted per message. Default 4 (the DSH rule). */
+  /** Accepted nonnegative integer, default 4; does not alter the endpoint's fixed entry cost. */
   messageOverhead?: number;
 }
 
@@ -81,10 +75,9 @@ export interface ResolveInjectionsRequest {
    * Array order is NOT a book-level priority: it does not decide which book
    * survives, and it does not carve the budget up between books.
    *
-   * It is ONLY the order in which entries are flattened. That flattening order
-   * becomes each entry's `sourceOrder`, which sits second-to-last in the
-   * admission comparator (§3.5), so array order takes effect purely as a
-   * tie-break between entries that share the same `insertion_order`.
+   * It is ONLY the order in which entries are flattened. After admission, this
+   * source order breaks response placement ties between entries with equal
+   * `insertion_order`. It does not participate in the budget comparator (§3.5).
    *
    * Hard requirement on the service: flatten STRICTLY in array order. Loading
    * entries by iterating a map/set leaves `sourceOrder` unstable, so the same
@@ -113,7 +106,11 @@ export interface ResolveInjectionsRequest {
    * not persistence (CONTRACT.md §3.6).
    */
   alreadyInjected?: string[];
-  /** Versioned role exclusions: JSON arrays of book, UID and body digest (null if the old body is unknown). */
+  /**
+   * Optional post-admission exclusions, shared by HTTP and the local worker.
+   * Each string encodes a compact JSON array [book, uid, contentDigest], with
+   * null for an unknown old body. When supplied, this replaces alreadyInjected.
+   */
   alreadyInjectedContent?: string[];
   budget?: InjectionBudget;
   recall?: InjectionRecall;
@@ -154,7 +151,7 @@ export interface ResolvedEntry {
   uid: string;
   /** Model-facing entry text, ready to use verbatim. */
   content: string;
-  /** Digest of the emitted body, present for a versioned role resolve. */
+  /** Digest of the emitted body when alreadyInjectedContent is supplied. */
   contentDigest?: string;
   /** The entry's `insertion_order`, ascending (CONTRACT.md §3.5). */
   insertionOrder: number;

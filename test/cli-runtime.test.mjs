@@ -6,10 +6,11 @@ import { tmpdir } from "node:os";
 import { execFileSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import { gzipSync, gunzipSync } from "node:zlib";
-import { CLI_RELEASE, CLI_SKILL_NAMES, cliInstallRoot, cliTarget, ensureCli, extractCliArchive, runCli, verifyCli } from "../lib/dsh/cli-runtime.js";
+import { CLI_RELEASE, CLI_SKILL_NAMES, cliInstallRoot, cliTarget, ensureCli, extractCliArchive, findInstalledCli, runCli, verifyCli } from "../lib/dsh/cli-runtime.js";
 
 const version = { version: CLI_RELEASE.slice(1), os: process.platform, arch: process.arch === "x64" ? "amd64" : "arm64",
-  releaseId: "test-release", sourceDigest: "test-digest" };
+  releaseId: CLI_RELEASE, sourceDigest: "a".repeat(64), sourceCommit: "b".repeat(40), sourceDirty: "false",
+  deviceHostDiscovery: 1 };
 async function fixture(t) {
   const home = await realpath(await mkdtemp(join(tmpdir(), "starry-cli-test-")));
   t.after(() => rm(home, { recursive: true, force: true }));
@@ -45,12 +46,12 @@ else { console.log(JSON.stringify({args, config:process.env.STARRY_CLI_CONFIG ??
   }
   return path;
 }
-async function release(t, options) {
+async function release(t, options, info = version) {
   const prefix = `starry-cli-${cliTarget()}`, stage = join(options.home, "package");
   const dir = join(stage, prefix);
-  await binary(dir);
+  await binary(dir, true, info);
   await writeFile(join(dir, "release-manifest.json"), JSON.stringify({ version: version.version, releaseId: version.releaseId,
-    source: { sourceDigest: version.sourceDigest }, skills: CLI_SKILL_NAMES }));
+    source: { sourceDigest: version.sourceDigest, baseCommit: version.sourceCommit, dirty: false }, skills: CLI_SKILL_NAMES }));
   await writeFile(join(dir, "file-capabilities.json"), JSON.stringify({ fileImportExport: true, imagePreparation: true, host: "starry-format-host" }));
   await writeFile(join(dir, "starry-format-host"), "companion");
   const archive = join(options.home, "release.tar.gz");
@@ -154,6 +155,30 @@ test("checksum mismatch cannot install a CLI or update the pointer", async t => 
   const fetch = async url => new Response(url.endsWith("SHA256SUMS") ? `${"0".repeat(64)}  ${asset.prefix}.tar.gz\n` : asset.bytes);
   await assert.rejects(ensureCli({ ...options, fetch }), /checksum mismatch/);
   await assert.rejects(readFile(join(cliInstallRoot(options), "current.json")), { code: "ENOENT" });
+});
+
+test("a complete CLI with the pinned version still needs verified device discovery", async t => {
+  const options = await fixture(t);
+  const incompatible = { ...version, deviceHostDiscovery: undefined };
+  const wrong = await binary(join(options.home, "no-discovery"), true, incompatible);
+  const good = await binary(join(options.home, "with-discovery"));
+  const root = cliInstallRoot(options);
+  await mkdir(root, { recursive: true });
+  const pointer = JSON.stringify({ binary: wrong, release: CLI_RELEASE });
+  await writeFile(join(root, "current.json"), pointer);
+  assert.equal(await findInstalledCli({ ...options, env: { ...options.env, PATH: dirname(good) } }), good);
+  await assert.rejects(ensureCli({
+    ...options, env: { ...options.env, STARRY_CLI_BIN: wrong },
+    fetch: async () => assert.fail("an explicit override must not download a replacement"),
+  }), /Upgrade Starry CLI.*Workspace Host discovery/);
+  const asset = await release(t, options, incompatible);
+  await assert.rejects(ensureCli({ ...options, fetch: asset.fetch }), /Upgrade Starry CLI.*Workspace Host discovery/);
+  assert.equal(await readFile(join(root, "current.json"), "utf8"), pointer);
+  for (const forged of [{ sourceDirty: "true" }, { sourceCommit: "c".repeat(40) }]) {
+    const changed = await release(t, options, { ...version, ...forged });
+    await assert.rejects(ensureCli({ ...options, fetch: changed.fetch }), /CLI release provenance mismatch/);
+    assert.equal(await readFile(join(root, "current.json"), "utf8"), pointer);
+  }
 });
 test("upgrading a complete older V1 runtime preserves configuration and task data", async t => {
   const options = await fixture(t), asset = await release(t, options);

@@ -1,5 +1,6 @@
 import type { BindableSession } from "./inject.js";
-import { conversationRole, type ConversationRole } from "./role.js";
+import { isInstalledRoleRecord, readInstalledRole, type InstalledRoleReference } from "./device-role-runtime.js";
+import { lastRoleRecord, parseConversationRole, type ConversationRole } from "./role.js";
 import type { ConfiguredSkill } from "./native-skills.js";
 
 export const SKILL_CATALOG_ROUTE = "/api/starry.skills";
@@ -50,7 +51,8 @@ export async function listHostSessionSkills(
 }
 export interface SkillCatalogServices {
   findSession(id: string): BindableSession | undefined;
-  configured(role: ConversationRole, id: string): Promise<ConfiguredSkill[]>;
+  configured?(role: ConversationRole, id: string): Promise<ConfiguredSkill[]>;
+  configuredDevice?(role: InstalledRoleReference, id: string, signal: AbortSignal): Promise<ConfiguredSkill[]>;
   cli(id: string): Promise<ConfiguredSkill[]>;
   host(id: string, signal: AbortSignal): Promise<HostSkillSummary[]>;
 }
@@ -58,6 +60,7 @@ interface CatalogRow extends Omit<ConfiguredSkill, "source"> {
   source: "role" | "cli" | "workspace" | "general";
   effective: boolean;
   invocation?: HostSkillSummary["invocation"];
+  provider?: string;
   shadowedBy?: { source: string; provider: string; path?: string };
 }
 
@@ -72,38 +75,51 @@ export async function serveSkillCatalog(request: Request, services: SkillCatalog
   if (!session) return reply({ message: "会话不存在" }, 404);
   const warnings: string[] = [];
   const message = (error: unknown) => error instanceof Error ? error.message : String(error);
-  let role: ConversationRole | null;
-  try { role = conversationRole(session); }
-  catch (error) { return reply({ message: message(error) }, 409); }
-  const selection = JSON.stringify(role);
+  const record = lastRoleRecord(session);
+  const selection = JSON.stringify(record);
+  let role: ConversationRole | null = null, edition: InstalledRoleReference | null = null;
+  try {
+    if (isInstalledRoleRecord(record)) edition = readInstalledRole(record);
+    else if (record !== undefined && services.configured) role = parseConversationRole(record);
+  } catch (error) { return reply({ message: message(error) }, 409); }
   let configured: ConfiguredSkill[] = [], cli: ConfiguredSkill[] = [], host: HostSkillSummary[] = [];
-  try { if (role) configured = await services.configured(role, id); }
-  catch (error) { warnings.push(`角色 Skill：${message(error)}`); }
+  let roleReadable = false;
+  try {
+    if (edition) {
+      if (!services.configuredDevice) warnings.push("本机角色 Skill 目录不可用");
+      else { configured = await services.configuredDevice(edition, id, request.signal); roleReadable = true; }
+    } else if (role && services.configured) { configured = await services.configured(role, id); roleReadable = true; }
+  } catch (error) { warnings.push(edition ? "无法读取已安装角色的 Skill 目录" : `角色 Skill：${message(error)}`); }
   try { cli = await services.cli(id); }
   catch (error) { warnings.push(`CLI Skill：${message(error)}`); }
   try { host = await services.host(id, request.signal); }
   catch (error) { warnings.push(`宿主 Skill：${message(error)}`); }
   request.signal.throwIfAborted();
   try {
-    if (services.findSession(id) !== session || selection !== JSON.stringify(conversationRole(session))) {
+    if (services.findSession(id) !== session || selection !== JSON.stringify(lastRoleRecord(session))) {
       return reply({ message: "会话角色已变化，请刷新 Skill 列表" }, 409);
     }
   } catch (error) { return reply({ message: message(error) }, 409); }
+  // A stale native mount cannot disclose the role on a retired or unreadable selection.
+  if (!roleReadable) host = host.filter(item => item.source !== "starry");
   const rows: CatalogRow[] = [...configured, ...cli].map(row => {
     const winner = host.find(item => item.name === row.name);
-    const effective = row.enabled && row.mounted && Boolean(winner && winner.path === row.path
+    const effective = row.enabled && row.mounted && Boolean(winner && row.path && winner.path === row.path
       && (row.source === "role" ? winner.source === "starry" : winner.provider === "starry-cli"));
-    return { ...row, effective, invocation: effective ? winner!.invocation : undefined,
+    return { name: row.name, description: row.description, source: row.source, enabled: row.enabled, mounted: row.mounted,
+      path: row.path, reason: row.reason, activation: row.activation, effective, invocation: effective ? winner!.invocation : undefined,
       ...(winner && !effective && winner.path !== row.path ? {
         shadowedBy: { source: winner.source, provider: winner.provider, path: winner.path },
       } : {}) };
   });
   for (const item of host) {
     if (rows.some(row => row.effective && row.name === item.name)) continue;
-    rows.push({ ...item, source: /^project/.test(item.source) ? "workspace" : "general",
+    rows.push({ name: item.name, description: item.description, path: item.path, provider: item.provider,
+      source: item.source === "starry" ? "role" : /^project/.test(item.source) ? "workspace" : "general",
       enabled: true, mounted: true, effective: true, activation: undefined,
       invocation: item.invocation, shadowedBy: undefined });
   }
-  return reply({ sessionId: id, role: role ? { title: role.titleAtSelection, snapshotId: role.snapshot.id } : null,
+  return reply({ sessionId: id, role: edition ? { title: edition.titleAtSelection, editionId: edition.editionId }
+    : role ? { title: role.titleAtSelection, snapshotId: role.snapshot.id } : null,
     skills: rows, warnings });
 }

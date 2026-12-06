@@ -4,7 +4,7 @@ import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { createHash } from "node:crypto";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { join } from "node:path";
-import { prepareCoreSource, recordBuiltCoreSource } from "./core-source.mjs";
+import { prepareCoreSource, recordBuiltCoreSource, verifyPinnedSources, verifyResolvedCoreSources } from "./core-source.mjs";
 
 const root = fileURLToPath(new URL("../", import.meta.url));
 const args = process.argv.slice(2);
@@ -15,6 +15,12 @@ const { service, source } = prepareCoreSource(args[1]);
 const dart = process.env.STARRY_TEST_DART ?? "dart";
 execFileSync(dart, ["pub", "get"], { cwd: service, stdio: "inherit" });
 const serviceUrl = pathToFileURL(service + "/");
+const configUrl = new URL(".dart_tool/package_config.json", serviceUrl);
+const packages = JSON.parse(readFileSync(configUrl, "utf8")).packages;
+if (source.kind === "git") {
+  verifyPinnedSources(join(service, ".."), source.packages);
+  verifyResolvedCoreSources(configUrl, packages);
+}
 const output = join(root, "core");
 mkdirSync(output, { recursive: true });
 execFileSync(dart, [
@@ -23,8 +29,6 @@ execFileSync(dart, [
 ], { cwd: service, stdio: "inherit" });
 const digest = createHash("sha256").update(readFileSync(join(output, "injection_core.js"))).digest("hex");
 const inputs = readFileSync(join(output, "injection_core.js.deps"), "utf8").trim().split(/\r?\n/);
-const configUrl = new URL(".dart_tool/package_config.json", serviceUrl);
-const packages = JSON.parse(readFileSync(configUrl, "utf8")).packages;
 const sdkInput = inputs.find(input => input.endsWith("/lib/_internal/dart2js_platform.dill"));
 if (!sdkInput) throw new Error("Cannot locate the Dart SDK license from the compiled core inputs");
 const notices = [["Dart SDK", new URL("../../LICENSE", sdkInput)]];

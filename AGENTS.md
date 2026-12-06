@@ -4,7 +4,7 @@
 
 ## 1. 架构边界
 
-- 普通会话提交 `workspacePath`、可选 `workspaceId` 与本步可信 `model`，Gateway 按默认 profile 或工作区路径最长段前缀选择资源。角色会话由 owner-only `POST /api/starry.role-operations` 统一创建；先通过 OAuth 准备服务端可信快照，再登记工作区并持久写入 V1 `plugin:starry/role` 记录。角色会话只使用记录选定的快照与 Dart JS 核心，不回退 Gateway 或工作区默认选择。
+- 普通会话提交 `workspacePath`、可选 `workspaceId` 与本步可信 `model`，Gateway 按默认 profile 或工作区路径最长段前缀选择资源。角色会话由 owner-only `POST /api/starry.role-operations` 统一创建。安装版从已验证的本机 Workspace Host 读取固定版；确认后先登记会话对该版的保护，再持久写入 `plugin:starry/role`。配对通过宿主授权流，连接信息与一次性票据分开输入；`editionRead` 禁止读取会话、草稿或写入，引用维护由资料库所有者单独启用，范围只限本登记的引用。生产入口不注册旧 OAuth 快照/租约、网页角色启动或旧角色来源路由；旧记录只保留历史，必须显式选择已安装版本才能继续。以下旧快照缓存与账号隔离相关约束仅用于未退役测试，生产以 `CONTRACT.md` 的设备版本契约为准。角色会话只使用记录选定的来源与 Dart JS 核心，不回退 Gateway 或工作区默认选择。
 - DSH 不保存独立的 session ID → resource ID 映射，不提供默认角色配置。角色记录是会话的唯一选择来源，`starry.role` 投影仅用于侧栏展示与归类；侧栏在工作区上方展示角色入口及角色会话，点击恢复正常会话。角色会话不在工作区列表重复展示，但必须保留运行时工作区归属。无角色投影的普通会话不能按名称归到角色区。
 - 角色预设先保留 `messages[]` 的角色与位置；只有聊天历史前的 `system` 消息进入 `starry:conversation-preset`。世界书系统条目可在角色预设前后组装，深度处的 `user` 条目仅能通过 `agent/pre-step` 插入当前批次。普通 Gateway 会话保留成品卡和扁平世界书通道。
 - 角色会话可从原生「对话配置」页签（空白会话从行菜单）管理本地配置。只读实际角色记录确定作用域，以宿主回合信号冻结已应用版本。预览与实际组装共享本地 Dart worker，新增段落使用官方 `interpolate: false`。不得改写世界书历史、普通会话或输入框内部状态。
@@ -35,7 +35,7 @@ Starry CLI 是独立用户级程序，不能放入 `dshHomePath()` 或 profile �
 官方 DSH 的 pnpm 默认拦截依赖安装脚本；npm 包不得声明安装期脚本。
 运行时工具初始化与手动 `npm run install-cli` 共用 `ensureCli()`；下载固定 GitHub Release，
 核验摘要/平台/版本后安装完整目录。CLI 配置和登录不继承插件 OAuth。
-复用时核验发行清单与程序一致、四个 SKILL.md 及其直接引用的 references、
+复用时核验 V1 可信 Host 发现能力、发行清单与程序一致、四个 SKILL.md 及其直接引用的 references、
 能力文件声明的可执行格式宿主。自动发现旧于固定发行版本或残缺的包时安装完整发行；
 显式 `STARRY_CLI_BIN` 残缺时明确报错，不静默替换、不修改用户配置。
 `starry_cli` 经当前 profile 的 loader 加载宿主 `dsh-tools` peer，
@@ -54,7 +54,7 @@ references 保留；实际命令经 `starry_cli` 执行，不从角色推断 CLI
 宿主缺少必要能力时单独说明缺口、影响和替代方案，未经明确授权不修改宿主安装包。
 宿主扩展的验证不能作为插件在未修改官方宿主上已兼容的证据。
 
-Starry 网页握手声明角色协议 V1 后才提交创建意图。持久操作、空草稿复用、版本升级和会话恢复由宿主服务统一负责；授权、资源及协议错误保留具体原因。
+Starry 网页不能启动会话。DSH 所有者在宿主中授权指定站点显示会话标题并选版后，内嵌网页可在确认设备安装后通过临时选择码预览并确认原生会话换版。授权限同一 origin、当前文档和原配对，不传原生会话 ID 或凭证。持久操作、空草稿复用、版本升级和会话恢复由宿主服务统一负责；授权、资源及协议错误保留具体原因。
 
 DSH 0.2.2 的浏览器宿主支持 `sidebar.panellist` 与 `main` keyed slot。
 Starry 用同一个 `starry` 标识注册侧栏入口和主面板，追加星团、广场、我的，
@@ -119,6 +119,9 @@ Starry 用同一个 `starry` 标识注册侧栏入口和主面板，追加星团
 该读取只服务现存迁移会话，旧会话恢复后只走快照路径。
 背景展示不得绑定短期在线授权有效期；断网、超时和在线 401/403 保留已下载图片。
 新下载仍检查权限，新图完成校验和解码后替换；后台删除背景或显式退出账号清理对应缓存。
+背景与角色分组封面按首次显示、恢复可见／联网及对应业务事件刷新；不设默认轮询或自动重试循环。
+等待合并至同一资源，隐藏时取消读取，离线只保留本地读；迟到响应不得回填已退出账号或已离开的界面。
+封面使用源卡当前权限，暂时失败保帧，权威空结果或拒绝时撤下；不沿用背景离线保留规则。
 当前宿主通过 `conversation.view` 的 list slot 提供“对话 / 轨迹”同排的原生页签，
 轨迹与统计插件均以 `id`、`label`、`order` 注册；Starry 可直接使用该扩展点，无需修改安装包。
 原生页签列表读取全局注册项，不自动按角色会话筛选；角色专用入口需在插件内处理会话选择。
@@ -226,12 +229,14 @@ DSH 内，同样必须由脱离当前进程组的 helper 完成退出与重新�
 ## 5. 修改与验证
 
 默认构建按 `core-source.json` 的固定 Git 提交获取四个 Dart 包，缓存仅在
-`.dart_tool/core-sources/`。缓存必须匹配提交且没有已跟踪文件改动。
+`.dart_tool/core-sources/`。缓存必须匹配提交，仅允许明确的 Dart 生成状态；
+编译前再核对 Dart 实际解析的四个本地路径都指向这批固定提交。
 缓存内的服务覆盖文件将传递依赖指向同批固定提交的克隆；不读取外部同级仓库。
 本地联调须在本地服务启用 `pubspec_overrides.yaml`，显式运行
 `npm run build -- --source ../starry_injection_service`。测试使用最近一次构建选定的
 服务源码，VM 对照和 HTTP 联调不能混用另一份核心。本地构建后用
 `node --test "test/*.test.mjs"` 验证；`npm test` 与 `npm pack` 会重新构建固定 Git 来源。
+打包校验 Worker 清单与固定提交一致。生产 Worker 线程须从同一固定版读取角色和启用的世界书条目，拒绝子集、异版及混入账号的请求。随后在隔离临时目录用生产安装器验证当前平台的固定 CLI 发行包。
 更新来源时核对各包及下游 Git ref，按 compiler → entities → codec → service
 发布；依赖的 Git 提交必须已可公开获取。
 
@@ -275,7 +280,7 @@ npm test
 3. `agent/pre-step` 只对本步新用户文本触发；工具续跑的空 claimed 批次不重复注入。
 4. 去重身份使用 `book + uid`，不用本次命中的 `key`。
 5. 角色卡文本经过 `sanitizeCardText` 后再进入严格插值的 prompt renderer。
-6. 异常、超时、坏响应均 fail-open，并触发健康状态刷新。
+6. 普通 Gateway 的异常、超时、坏响应保持 fail-open 并刷新健康状态；已安装角色的授权/版本校验失败必须拒绝该回合，不得落到 Gateway。
 7. 配置 schema、浏览器设置卡、`cordis.patch.yml` 与文档不能重新出现旧绑定键。
 8. 所有持久化注入消息（含自动 Skill 指令）必须在发布前生成真实 UUID `id`。
    桌面回归必须把本步完整 `decision.messages` 写入实际宿主 Session 后恢复，

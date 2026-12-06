@@ -18,7 +18,7 @@ try {
   const binary = join(scratch, "starry-cli");
   await writeFile(binary, `#!/bin/sh
 if [ "$1" = "--version" ]; then
-  printf '%s\\n' '{"data":{"version":"1.0.0","releaseId":"test-release","sourceDigest":"test-source","os":"darwin","arch":"${process.arch === "arm64" ? "arm64" : "amd64"}"}}'
+  printf '%s\\n' '{"data":{"version":"1.0.0","releaseId":"test-release","sourceDigest":"test-source","deviceHostDiscovery":1,"os":"darwin","arch":"${process.arch === "arm64" ? "arm64" : "amd64"}"}}'
 elif [ "$1" = "--help" ]; then
   printf '%s\\n' 'Starry CLI'
 else

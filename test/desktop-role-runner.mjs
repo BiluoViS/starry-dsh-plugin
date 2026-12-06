@@ -1,9 +1,9 @@
 import assert from "node:assert/strict";
-import { createHash } from "node:crypto";
-import { mkdir, mkdtemp, readFile, realpath, rm, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, realpath, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
-import { pathToFileURL } from "node:url";
+import { basename, dirname, join, resolve } from "node:path";
+import { fileURLToPath, pathToFileURL } from "node:url";
+import { installDiscoveryFixture } from "./device-host-discovery-fixture.mjs";
 
 // Electron's own Node can load the actual packaged modules from app.asar.
 // Production record writes must go through the host loader.
@@ -19,29 +19,39 @@ const storageJSON = await import(host + "dsh-storage-json/lib/index.js");
 const domain = await import(host + "dsh-storage-domain/lib/index.js");
 const persistence = await import(host + "dsh-session-persistence-jsonl/lib/index.js");
 const { createUserMessage, createSystemMessage, createAssistantMessage } = await import(host + "dsh-llm/lib/index.js");
-const { renderPrompt } = await import(host + "dsh-system-prompt/lib/index.js");
 const { SessionProjectionRegistry } = await import(host + "dsh-session-projection/lib/index.js");
 const { SettingsForms } = await import(host + "dsh-settings/lib/index.js");
 const { apply, Config } = await import("../lib/dsh/index.js");
-const { promptEnvironment } = await import("../lib/dsh/conversation-config.js");
 const { inspectLastRequest } = await import("../lib/dsh/prompt-inspection.js");
-const { PluginOAuth } = await import("../lib/dsh/oauth.js");
-const { accountLibrary } = await import("../lib/dsh/catalog-reader.js");
-const { ROLE_RECORD, ROLE_PROJECTION, conversationRole, roleProjection, roleAppearanceProjection } =
+const { ROLE_RECORD, roleAppearanceProjection } =
   await import("../lib/dsh/role.js");
 
-const backend = process.argv[2];
-const withSkills = process.argv[3] === "skills";
-const faultMode = process.argv[4];
-const scratch = process.argv[5] ?? await mkdtemp(join(tmpdir(), "starry-desktop-role-"));
+const { DeviceRoleRuntime } = await import("../lib/dsh/device-role-runtime.js");
+const { selectionRecord } = await import("./role-fixtures.mjs");
+const input = [];
+for await (const chunk of process.stdin) input.push(chunk);
+const { host: address, registration, edition, replacement, installedProgram, editionTitles } = JSON.parse(Buffer.concat(input));
+const scratch = await mkdtemp(join(resolve(tmpdir()), "starry-desktop-cutover-"));
+const identity = installedProgram ? address : await installDiscoveryFixture(scratch, address);
 const root = new Context();
 root.baseUrl = pathToFileURL(join(scratch, "selected-profile") + "/").href;
-const profileId = join(scratch, "selected-profile") + "/";
-const values = new Map();
-const fetchRoutes = new Map();
-let measured = 100;
-let downloadedBackground;
-const additionalEvidence = [];
+const fetchRoutes = new Map(), live = new Map();
+const inert = () => () => {};
+const warnings = [];
+let cloudCalls = 0;
+const originalFetch = globalThis.fetch;
+globalThis.fetch = async () => { cloudCalls++; throw new Error("Cloud must not be contacted"); };
+const credentials = {
+  readRecord: async key => records.get(key),
+  modifyRecord: async () => assert.fail("unexpected grant write"),
+  deleteRecord: async () => assert.fail("unexpected grant delete"),
+  resolve: async () => { cloudCalls++; assert.fail("unexpected cloud credential lookup"); },
+};
+const records = new Map();
+const runtime = new DeviceRoleRuntime(fileURLToPath(root.baseUrl), credentials);
+records.set(runtime.credentialKey, { kind: "grant", payload: { schemaVersion: 1, host: identity, ...registration } });
+const setup = ctx => apply(ctx.extend({ logger: { info() {}, warn(line) { warnings.push(line); } } }),
+  { endpointFile: join(scratch, "no-endpoint.json"), injectRatio: 0.7, recallMaxCandidates: 0 });
 {
   const settingsRoot = new Context();
   const inherited = {};
@@ -80,7 +90,6 @@ const additionalEvidence = [];
     ], describe().revision);
     assert.deepEqual(describe().secrets, [{ path: ["apiKey"], set: false }]);
     assert.equal(describe().value.baseUrl, "");
-    additionalEvidence.push("native settings redact, retain and reset the saved Key");
   } finally {
     await settingsRoot.fiber.dispose();
   }
@@ -105,23 +114,6 @@ const additionalEvidence = [];
   assert.equal(actual.messageCount, 2, "the assistant settlement and subsequent unsent edits are excluded");
   assert.equal(inspectLastRequest(Session.create("never-sent"), "never-sent", { Session }), null);
 }
-const credentials = {
-  resolve: async ref => values.has(ref) ? { value: values.get(ref), source: "fixture" } : undefined,
-  describe: async () => ({ configured: false, writable: true }),
-  set: async (ref, value) => { values.set(ref, value); await root.parallel("credentials/updated", ref); },
-  unset: async ref => { values.delete(ref); await root.parallel("credentials/updated", ref); },
-};
-let session, agent;
-const live = new Map();
-const inert = () => () => {};
-const selection = { version: 2, title: "Ada", backendId: backend, accountId: "1001",
-  assetLocators: [accountLibrary("1001") + "#character/20000000-0000-4000-8000-000000000001"], expectedVersions: {} };
-const config = { injectRatio: 0.7, recallMaxCandidates: 0 };
-const diagnostics = [];
-const setup = ctx => apply(ctx.extend({
-  baseUrl: pathToFileURL(join(scratch, "different-plugin-directory") + "/").href,
-  logger: { info() {}, warn(message) { diagnostics.push(message); } },
-}), config);
 try {
   await mkdir(join(scratch, "workdir"), { recursive: true });
   const workdir = await realpath(join(scratch, "workdir"));
@@ -179,7 +171,8 @@ try {
     } });
     ctx.provide("dshHomePath", (...segments) => join(scratch, ...segments));
     ctx.provide("credentials", credentials);
-    ctx.provide("tokenMeter", { measure: () => ({ totalTokens: measured }) });
+    ctx.provide("authorization", { registerFlow: inert });
+    ctx.provide("tokenMeter", { measure: () => ({ totalTokens: 100 }) });
     ctx.provide("connection", { fetch: { register(route) {
       fetchRoutes.set(route.path, route);
       return () => fetchRoutes.delete(route.path);
@@ -195,480 +188,116 @@ try {
   await root.plugin(SessionQueryEngine);
   await root.plugin(SessionTitleService, { fallbackMaxWords: 12, fallbackMaxBytes: 128, maxTitleBytes: 1024 });
   await root.plugin(SessionController, {});
-  const workspace = faultMode === "resume" ? root.workspaceRegistry.list()[0]
-    : await root.workspaceRegistry.create(workdir, "Fixture workspace");
-  if (withSkills) {
-    const { SkillRegistry } = await import(host + "dsh-skill/lib/index.js");
-    await root.plugin(SkillRegistry);
-  }
-  const crash = faultMode === "resume" ? JSON.parse(await readFile(join(scratch, "crash-fixture.json"), "utf8")) : null;
-  if (crash) {
-    const profileHash = createHash("sha256").update(JSON.stringify(profileId)).digest("hex");
-    const persisted = JSON.parse(await readFile(join(scratch, "starry", profileHash, "role-operations", "native-cutover.json"), "utf8"));
-    assert.equal(persisted.phase, "committing", "the first process died before acknowledging the journal");
-  }
-  const plugin = await root.plugin(setup);
-  assert.equal(root.get("commands"), undefined, "role creation has no slash-command dependency");
+  await root.plugin((await import(host + "dsh-skill/lib/index.js")).SkillRegistry);
+  const workspace = await root.workspaceRegistry.create(workdir, "Fixture workspace");
+  await root.plugin(setup);
   const route = fetchRoutes.get("/api/starry.role-operations");
   assert.ok(route);
-  const auth = new PluginOAuth(profileId, backend, credentials);
-  await auth.authorize(async url => {
-    const ownerToken = process.env.STARRY_E2E_OWNER_TOKEN;
-    if (!ownerToken) { process.send({ authorize: url }); return; }
-    const response = await fetch(url, { redirect: "manual" });
-    assert.equal(response.status, 302);
-    const consent = new URL(response.headers.get("location"));
-    const approved = await fetch(backend + "/api/v1/integration-authorization-requests/" +
-      consent.searchParams.get("request") + "/approve", {
-      method: "POST", headers: { Authorization: "Bearer " + ownerToken, "Content-Type": "application/json" },
-      body: JSON.stringify({ consent: true, scopes: ["identity.read", "catalog.character.read", "catalog.worldbook.read",
-        "catalog.skill.read",
-        "assets.character.read", "assets.character.package.read", "assets.worldbook.read", "assets.worldbook.package.read",
-        "assets.skill.read", "assets.skill.package.read"],
-        allowedAiIdentityIds: [], expiresInDays: 1 }),
-    });
-    assert.equal(approved.status, 200, "test owner approves through the production OAuth route");
-    const envelope = await approved.json();
-    assert.equal((await fetch(envelope.data.redirectUri)).status, 200);
-  }, "1001");
-  if (crash) {
-    let status;
+  for (const path of ["/api/starry.role-source", "/api/starry.role-selection"]) assert.ok(!fetchRoutes.has(path));
+  const command = async data => {
+    const response = await route.fetch(new Request("http://localhost/api/starry.role-operations", {
+      method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(data),
+    }));
+    return { http: response.status, ...await response.json() };
+  };
+  for (const action of ["start", "versions", "disconnect"]) {
+    assert.equal((await command({ action, requestId: "obsolete", workspaceId: workspace.id })).http, 410);
+  }
+  const original = await root.sessionController.create({ workspaceId: workspace.id });
+  const resolved = await root.sessionController.resolveAgent(original.sessionId);
+  if ("error" in resolved) throw resolved.error;
+  const agent = resolved.agent, session = agent.session;
+  const old = selectionRecord();
+  appendPluginRecord(session, ROLE_RECORD, old);
+  const historic = createUserMessage({ content: [{ type: "text", text: "immutable history" }], source: { kind: "user" } });
+  session.append("user/message", historic, { surfaceOp: "append" });
+  assert.ok(await root.sessions.flush(session));
+  assert.equal(roleAppearanceProjection.apply(null, { type: ROLE_RECORD, data: old }).pendingRecovery, true);
+  const assemble = () => root.waterfall("system-prompt/assemble", {}, { agent, signal: new AbortController().signal }, async () => ({
+    sections: [{ name: "native", text: "Native" }], variables: { model: "isolated-model" },
+  }));
+  const preStep = () => root.waterfall("agent/pre-step", { agent, messages: [historic] }, async () => ({ kind: "enter", messages: [historic] }));
+  assert.deepEqual((await assemble()).sections.map(section => section.name), ["native"]);
+  assert.equal((await preStep()).kind, "reject");
+  const { role: { pairingId } } = await runtime.prepare(edition, "verify-desktop-pair");
+  const requestId = "native-cutover";
+  const awaitState = async (id = requestId) => {
     for (let attempt = 0; attempt < 500; attempt++) {
-      const response = await route.fetch(new Request("http://localhost/api/starry.role-operations", {
-        method: "POST", headers: { "content-type": "application/json" },
-        body: JSON.stringify({ action: "status", requestId: "native-cutover" }),
-      }));
-      assert.equal(response.status, 200);
-      status = await response.json();
-      if (status.status !== "preparing") break;
+      const result = await command({ action: "status", requestId: id });
+      if (result.status !== "preparing") return result;
       await new Promise(resolve => setTimeout(resolve, 10));
     }
-    assert.equal(status.status, "committed", status.message);
-    assert.equal(status.sessionId, crash.sessionId);
-    const resumed = await root.sessionController.resolveAgent(status.sessionId);
-    if ("error" in resumed) throw resumed.error;
-    assert.equal(resumed.agent.session.header.cwd, workdir);
-    assert.ok(workspace.sessionIds.includes(status.sessionId));
-    assert.deepEqual(resumed.agent.session.snapshotEvents().filter(event => event.type === ROLE_RECORD)
-      .map(event => event.data.snapshot.id), crash.snapshots);
-    const assembled = await root.waterfall("system-prompt/assemble", {}, {
-      agent: resumed.agent, signal: new AbortController().signal,
-    }, async () => ({ sections: [{ name: "host:base", text: "Host prompt" }],
-      variables: { model: "current-host-model" } }));
-    const skill = await root.skills.get("native-test", { scope: resumed.agent });
-    assert.match(renderPrompt(assembled), /PERSONA_LOCAL_ONLY/, diagnostics.join("; "));
-    assert.match(skill.content, /SKILL_FIXED_CUTOVER/);
-    process.send({ verified: ["cold boot completes persisted selection once and restores the matching Skill"] });
-    await plugin.dispose();
-    await services.dispose();
-  } else {
-  const command = async (action, requestId = "native-request") => {
-    const response = await route.fetch(new Request("http://localhost/api/starry.role-operations", {
-      method: "POST", headers: { "content-type": "application/json" },
-      body: JSON.stringify({ requestId, action, kind: "new", role: selection, workspaceId: workspace.id }),
-    }));
-    const result = await response.json();
-    assert.equal(response.status, 200, result.message);
-    return result;
+    assert.fail(warnings.join("; "));
   };
-  let finished;
-  const ready = new Promise(resolve => { finished = resolve; });
-  // Wait on progress from the API transport rather than polling an external service.
-  const fetcher = globalThis.fetch;
-  globalThis.fetch = async (...args) => {
-    const response = await fetcher(...args);
-    if (String(args[0]).endsWith("/role-snapshots") || response.status >= 400) setImmediate(finished);
-    return response;
-  };
-  assert.equal((await command("start")).status, "preparing");
-  await ready;
-  // Commit deliberately waits until the owned prepare has published its immutable snapshot.
-  let status;
-  for (let attempt = 0; attempt < 500; attempt++) {
-    status = await command("status");
-    if (status.status !== "preparing") break;
-    await new Promise(resolve => setTimeout(resolve, 10));
-  }
-  assert.equal(status.status, "committed", status.message);
-  assert.equal((await command("start")).sessionId, status.sessionId);
-  const resolved = await root.sessionController.resolveAgent(status.sessionId);
-  if ("error" in resolved) throw resolved.error;
-  agent = resolved.agent;
-  session = agent.session;
-  assert.equal(session.header.cwd, workdir);
+  const next = { kind: "update", sourceId: session.id, installed: { editionId: edition, pairingId }, requestId };
+  assert.equal((await command({ action: "start", ...next })).http, 200);
+  const review = await awaitState();
+  assert.equal(review.status, "prepared", JSON.stringify(review));
+  assert.equal(review.snapshotId, edition);
+  assert.equal(session.snapshotEvents().filter(event => event.type === ROLE_RECORD).length, 1);
+  assert.equal((await command({ action: "apply", requestId })).http, 200);
+  const complete = await awaitState();
+  assert.equal(complete.status, "committed", JSON.stringify(complete));
+  assert.equal(complete.sessionId, session.id);
   assert.deepEqual(workspace.sessionIds, [session.id]);
-  assert.ok(!root.workspaceRegistry.archivedSessionIds.includes(session.id));
-  assert.equal(root.sessionTitle.get(session)?.title, "Ada");
-  const saved = await root.sessionPersistence.open(session.id, "read");
-  try {
-    assert.ok((await saved.read()).events.some(event => event.type === ROLE_RECORD));
-  } finally { await saved.close(); }
-  const records = session.snapshotEvents().filter(event => event.type === ROLE_RECORD);
-  assert.equal(records.length, 1);
-  assert.equal(records[0].ignorable, true, "record uses the actual host's plugin grammar");
-  const role = conversationRole(session);
-  assert.equal(role.snapshot.profileId, profileId, "cache is scoped by boot profile, not package baseUrl");
-  const selectionRoute = fetchRoutes.get("/api/starry.role-selection");
-  assert.ok(selectionRoute, "the host installs the role reader with real connection/session services");
-  const eventCount = session.snapshotEvents().length;
-  const credentialsResolve = credentials.resolve;
-  try {
-    credentials.resolve = async () => assert.fail("Reading selection must not resolve OAuth credentials");
-    const selected = await selectionRoute.fetch(new Request(
-      `http://localhost/api/starry.role-selection?session=${session.id}`));
-    assert.equal(selected.status, 200);
-    const view = await selected.json();
-    assert.equal(view.snapshot.id, role.snapshot.id);
-    assert.equal(view.role.backendId, selection.backendId);
-    assert.deepEqual(view.role.assetLocators, [selection.assetLocators[0]]);
-    assert.equal(session.snapshotEvents().length, eventCount, "reading cannot append a chat execution event");
-  } finally {
-    credentials.resolve = credentialsResolve;
-  }
-  if (!process.env.STARRY_E2E_OWNER_TOKEN) {
-    const view = fetchRoutes.get("/api/starry.role-background");
-    assert.ok(view, "the desktop session and connection services install the background route");
-    const response = await view.fetch(new Request(`http://localhost/api/starry.role-background?session=${session.id}`));
-    assert.equal(response.status, 200);
-    assert.equal(response.headers.get("content-type"), "image/png");
-    downloadedBackground = Buffer.from(await response.arrayBuffer());
-    assert.ok(downloadedBackground.byteLength > 0);
-    const cover = fetchRoutes.get("/api/starry.role-source");
-    const source = await cover.fetch(new Request(`http://localhost/api/starry.role-source?session=${session.id}`));
-    assert.equal(source.status, 200);
-    assert.equal(decodeURIComponent(source.headers.get("x-starry-role-title")), "Ada");
-    assert.equal(source.headers.get("content-type"), "image/png");
-    assert.deepEqual(Buffer.from(await source.arrayBuffer()), downloadedBackground);
-    assert.equal((await cover.fetch(new Request("http://localhost/api/starry.role-source?session=missing"))).status, 404);
-    assert.deepEqual(conversationRole(session), role);
-    additionalEvidence.push("source cover is authorized and separate from session selection");
-    const originalResolve = credentials.resolve, originalFetch = globalThis.fetch;
-    try {
-      credentials.resolve = async () => assert.fail("Local background display must not resolve OAuth credentials");
-      globalThis.fetch = async () => assert.fail("Local background display must not contact a remote service");
-      const cached = await view.fetch(new Request(
-        `http://localhost/api/starry.role-background?session=${session.id}&cache=1`));
-      assert.equal(cached.status, 200);
-      assert.ok(downloadedBackground.equals(Buffer.from(await cached.arrayBuffer())));
-    } finally {
-      credentials.resolve = originalResolve;
-      globalThis.fetch = originalFetch;
+  assert.equal(session.header.cwd, workdir);
+  if (replacement) {
+    const nextRequest = installedProgram ? "web-reselection" : "native-reselection";
+    const start = { action: "start", kind: "update", sourceId: session.id,
+      installed: { editionId: replacement, pairingId }, requestId: nextRequest };
+    if (installedProgram) {
+      start.webUpdate = { workspaceId: address.workspaceId, instanceId: address.instanceId, priorEditionId: edition };
+      const match = { action: "installed-match", workspaceId: address.workspaceId, instanceId: address.instanceId };
+      assert.deepEqual(await command(match), { http: 200, pairingId });
+      assert.equal((await command({ ...match, instanceId: "other-device" })).http, 409);
+      await command({ ...start, requestId: "other-installation-device",
+        webUpdate: { ...start.webUpdate, instanceId: "other-device" } });
+      assert.match((await awaitState("other-installation-device")).message, /网页安装的设备与原会话配对的设备不符/);
+    }
+    assert.equal((await command(start)).http, 200);
+    const preview = await awaitState(nextRequest);
+    assert.equal(preview.status, "prepared", JSON.stringify(preview));
+    assert.equal(preview.snapshotId, replacement);
+    assert.equal(session.snapshotEvents().filter(event => event.type === ROLE_RECORD).length, 2);
+    if (editionTitles) {
+      assert.notEqual(editionTitles.prior, editionTitles.next);
+      const priorPrompt = JSON.stringify((await assemble()).sections);
+      assert.ok(priorPrompt.includes(editionTitles.prior) && !priorPrompt.includes(editionTitles.next));
+    }
+    assert.equal((await command({ action: "apply", requestId: nextRequest })).http, 200);
+    assert.deepEqual(await awaitState(nextRequest), { http: 200, status: "committed", sessionId: session.id });
+    if (editionTitles) {
+      // A prepared model step from the old binding must be rejected.
+      assert.equal((await preStep()).kind, "reject");
     }
   }
-  const nativeSections = [{ name: "host:base", text: "Host prompt" }, { name: "host:workspace", text: "Workspace prompt" }];
-  const assembly = (signal, owner = agent) => root.waterfall("system-prompt/assemble", {}, { agent: owner, signal }, async () => ({
-    sections: [...nativeSections], variables: { model: "current-host-model" },
-  }));
-  const first = await assembly();
-  assert.deepEqual(first.sections.map(section => section.name), ["host:base", "host:workspace", "starry:conversation-preset"]);
-  const firstPresetText = first.sections.find(section => section.name === "starry:conversation-preset").text;
-  assert.match(firstPresetText, /PERSONA_LOCAL_ONLY/);
-  assert.match(firstPresetText, /全局契约、优先级路由与沟通媒介边界/);
-  assert.match(firstPresetText, /角色扮演 Skill：读完才能演/);
-  assert.equal(first.sections.some(section => section.name === "starry:character-card" || section.name === "starry:user-persona"), false);
-  const configRoute = fetchRoutes.get("/api/starry.conversation-config");
-  assert.ok(configRoute);
-  const configUrl = `http://localhost/api/starry.conversation-config?session=${session.id}`;
-  const localConfigView = await (await configRoute.fetch(new Request(configUrl))).json();
-  assert.ok(localConfigView.sessionRevision, "the new role session has a persisted preset snapshot");
-  assert.deepEqual(localConfigView.applied.preset, localConfigView.builtInPresets[0].value);
-  assert.equal(localConfigView.applied.preset.name, "自然聊天");
-  assert.deepEqual(localConfigView.native.sections, nativeSections);
-  assert.equal(localConfigView.variables.find(entry => entry.name === "char.description").value, "PERSONA_LOCAL_ONLY");
-  assert.equal(localConfigView.variables.find(entry => entry.name === "snapshot_version").value, "5");
-  const localConfig = { persona: { name: "第一人设", description: "{{user}} 的本地人设" },
-    preset: { name: "本地预设", blocks: [{ name: "演绎",
-      text: "{{char}} 与 {{user}}。{{char.description}}/{{input}}/{{chat_id}}/{{snapshot_version}}/{{time}}。{{unknown-dsh-macro}}"
-        + "\n历史：{{last_message}}/{{last_user_message}}/{{last_char_message}}/{{message_count}}", enabled: true }] },
-    rules: [], variables: [], replies: [] };
-  const applyConfig = async revision => {
-    const response = await configRoute.fetch(new Request(configUrl, {
-      method: "POST", headers: { "content-type": "application/json" },
-      body: JSON.stringify({ action: "apply", selection: localConfigView.selection, revision, value: localConfig }),
-    }));
-    assert.equal(response.status, 200);
-    return await response.json();
-  };
-  const configured = await applyConfig(localConfigView.sessionRevision);
-  const authorizedFetch = globalThis.fetch;
+  const stored = await root.sessionPersistence.open(session.id, "read");
   try {
-    globalThis.fetch = async () => assert.fail("configuration preview must use the local role snapshot");
-    const response = await configRoute.fetch(new Request(configUrl, {
-      method: "POST", headers: { "content-type": "application/json" },
-      body: JSON.stringify({ action: "preview", selection: localConfigView.selection }),
-    }));
-    assert.equal(response.status, 200);
-    assert.equal((await response.json()).user, "第一人设");
-  } finally { globalThis.fetch = authorizedFetch; }
-  const historySession = Session.create(session.id, session.snapshotEvents());
-  const historyAgent = { ...agent, session: historySession };
-  const historyUser = text => createUserMessage({ content: [{ type: "text", text }], source: { kind: "user" } });
-  historySession.append("user/message", historyUser("SURVIVING_USER"), { surfaceOp: "append" });
-  const survivingReply = historySession.append("assistant/message", { turn: 1, step: 1, stream: [], message: createAssistantMessage({
-    content: [{ type: "text", text: "SURVIVING_ASSISTANT" }], source: { provider: "fixture", model: "fixture" },
-  }) }, { surfaceOp: "append" });
-  const shadowedUser = historySession.append("user/message", historyUser("SHADOWED_USER"), { surfaceOp: "append" });
-  const shadowedReply = historySession.append("assistant/message", { turn: 1, step: 1, stream: [], message: createAssistantMessage({
-    content: [{ type: "text", text: "SHADOWED_ASSISTANT" }], source: { provider: "fixture", model: "fixture" },
-  }) }, { surfaceOp: "append" });
-  historySession.append("system/message", { turn: 1, step: 1, message: createSystemMessage("HOST_CHECKPOINT") },
-    { surfaceOp: { op: "replace", startSeq: shadowedUser.seq, endSeq: shadowedReply.seq },
-      sourceEventSeqs: [shadowedUser.seq, shadowedReply.seq] });
-  assert.match(JSON.stringify(historySession.snapshotEvents()), /SHADOWED_USER/);
-  assert.deepEqual(promptEnvironment(historySession, session.id, new Date(survivingReply.time + 120000)).chat, {
-    chat_id: session.id, message_count: 2, idle_duration: 2, last_message: "SURVIVING_ASSISTANT",
-    last_user_message: "SURVIVING_USER", last_char_message: "SURVIVING_ASSISTANT",
-  });
-  root.emit("agent/inbox/claimed", { agent: historyAgent, turn: 1,
-    message: createUserMessage({ content: [{ type: "text", text: "输入变量验收" }], source: { kind: "user" } }) });
-  const turn = new AbortController().signal;
-  const rendered = renderPrompt(await assembly(turn, historyAgent));
-  assert.match(rendered, /第一人设 的本地人设/);
-  assert.equal(rendered.split("第一人设 的本地人设").length - 1, 1, "persona has exactly one preset-owned slot");
-  assert.match(rendered, /\{\{unknown-dsh-macro\}\}/, "literal plugin sections bypass official strict interpolation");
-  assert.ok(rendered.includes(`PERSONA_LOCAL_ONLY/输入变量验收/${session.id}/5/`));
-  assert.match(rendered, /历史：SURVIVING_ASSISTANT\/SURVIVING_USER\/SURVIVING_ASSISTANT\/2/);
-  assert.doesNotMatch(rendered, /SHADOWED_USER|SHADOWED_ASSISTANT|HOST_CHECKPOINT/);
-  additionalEvidence.push("native surface replacement does not leak into Dart preset variables");
-  localConfig.persona.name = "下一轮人设";
-  await applyConfig(configured.sessionRevision);
-  assert.match(renderPrompt(await assembly(turn, historyAgent)), /第一人设/);
-  assert.match(renderPrompt(await assembly(new AbortController().signal, historyAgent)), /下一轮人设/);
-  const repairSession = Session.create("starry-repair-session");
-  appendPluginRecord(repairSession, ROLE_RECORD, {
-    version: 1, title: "Unprepared", assetLocators: ["local#character/old"],
-  });
-  assert.throws(() => conversationRole(repairSession), /快照未认证/);
-  const projectionRoot = new Context();
-  await projectionRoot.plugin(SessionProjectionRegistry);
-  await projectionRoot.sessionProjections.register(roleProjection);
-  await projectionRoot.sessionProjections.register(roleAppearanceProjection);
-  const unavailable = projectionRoot.sessionProjections.restore(
-    {}, repairSession.snapshotEvents(), 0, repairSession.header, repairSession.inheritedEventCount,
-  );
-  assert.match(unavailable.snapshot.values[ROLE_PROJECTION], /重新准备/);
-  assert.equal(unavailable.snapshot.values["starry.role-appearance"], null);
-  appendPluginRecord(repairSession, ROLE_RECORD, role);
-  const repairedProjection = projectionRoot.sessionProjections.restore(
-    {}, repairSession.snapshotEvents(), 0, repairSession.header, repairSession.inheritedEventCount,
-  );
-  assert.equal(repairedProjection.snapshot.values[ROLE_PROJECTION], role.titleAtSelection);
-  assert.deepEqual(repairedProjection.snapshot.values["starry.role-appearance"], {
-    id: "20000000-0000-4000-8000-000000000001", library: accountLibrary("1001"), backendId: backend, accountId: "1001",
-  });
-  assert.deepEqual(conversationRole(repairSession), role);
-  await projectionRoot.fiber.dispose();
-  const userMessage = text => createUserMessage({ content: [{ type: "text", text }], source: { kind: "user" } });
-  session.append("user/message", userMessage("prior-history-key"), { surfaceOp: "append" });
-  session.append("user/message", createUserMessage({ content: [{ type: "text", text: "injected-only-key" }],
-    source: { kind: "runtime-context" } }), { surfaceOp: "append" });
-  const claim = (messages, turn) => {
-    for (const message of messages) root.emit("agent/inbox/claimed", { agent, turn, message });
-  };
-  const claimed = [createUserMessage({
-    content: [{ type: "text", text: "星河 PRIVATE_CHAT" }], source: { kind: "user" },
-  })];
-  const loreTurn = new AbortController().signal;
-  claim(claimed, 2);
-  const lorePrompt = renderPrompt(await assembly(loreTurn));
-  assert.match(lorePrompt, /Host prompt[\s\S]*WORLD_SYSTEM_BEFORE[\s\S]*PERSONA_LOCAL_ONLY[\s\S]*WORLD_SYSTEM_AFTER/,
-    diagnostics.join("; "));
-  assert.doesNotMatch(lorePrompt, /WORLD_(UNSUPPORTED_ASSISTANT|WRONG_SYNTHETIC|INVALID_DEPTH)/);
-  measured = 10000;
-  config.injectRatio = 0;
-  const preStep = messages => root.waterfall("agent/pre-step", { agent, messages }, async () => ({
-    kind: "enter", messages: [...messages],
-  }));
-  const decision = await preStep(claimed);
-  assert.equal(decision.messages.length, withSkills ? 3 : 2,
-    `both seams share the assembly budget despite later meter changes: ${diagnostics.join("; ")}`);
-  if (withSkills) {
-    assert.match(JSON.stringify(decision.messages), /SKILL_FIXED_LOCAL_ONLY/);
-    assert.equal((await root.skills.list({ scope: agent })).length, 1);
-    assert.equal((await root.skills.list({ scope: { id: "ordinary" } })).length, 0);
+    const { events } = await stored.read();
+    const records = events.filter(event => event.type === ROLE_RECORD);
+    assert.deepEqual(records.map(event => event.data.schema),
+      [old.schema, "starry.installed-role", ...(replacement ? ["starry.installed-role"] : [])]);
+    assert.equal(records.at(-1).data.editionId, replacement ?? edition);
+    assert.match(JSON.stringify(events), /immutable history/);
+    assert.ok(!JSON.stringify(events).includes(registration.credential));
+  } finally { await stored.close(); }
+  await root.parallel("agent/inbox/claimed", { agent, message: historic, turn: 1 });
+  const nextPrompt = JSON.stringify((await assemble()).sections);
+  assert.ok(nextPrompt.includes(installedProgram ? "Fixed capacity fixture" : "Fixed luminous captain"), warnings.join("; "));
+  if (replacement && editionTitles) {
+    assert.ok(nextPrompt.includes(editionTitles.next) && !nextPrompt.includes(editionTitles.prior));
   }
-  const lore = decision.messages.find(item => item.source?.kind === "starry");
-  assert.match(lore.content[0].text, /WORLD_LOCAL_ONLY/);
-  assert.equal(lore.source.kind, "starry");
-  assert.equal(decision.messages.at(-2), lore, "depth one is immediately before the real user message");
-  const observed = await (await configRoute.fetch(new Request(configUrl))).json();
-  assert.deepEqual(observed.unplacedLore.map(item => [item.uid, item.placement.role, item.placement.depth]),
-    [["assistant", "assistant", 0], ["negative", "user", -1]]);
-  for (const message of decision.messages) session.append("user/message", message, { surfaceOp: "append" });
-  assert.match(JSON.stringify(session.deriveMessages()), /WORLD_LOCAL_ONLY/, "injection survives the host's real log projection");
-  const restored = Session.create(session.id, session.snapshotEvents());
-  assert.deepEqual(conversationRole(restored), role);
-  assert.deepEqual(restored.deriveMessages(), session.deriveMessages(), "all injected messages survive full session restore");
-  restored.append("system/message", { turn: 2, step: 1, message: createSystemMessage(lorePrompt) }, { surfaceOp: "append" });
-  assert.match(Session.create(restored.id, restored.snapshotEvents()).deriveMessages().find(item => item.role === "system").content[0].text,
-    /WORLD_SYSTEM_BEFORE[\s\S]*WORLD_SYSTEM_AFTER/);
-  if (withSkills) {
-    const skillMessages = restored.deriveMessages().filter(message => message.source.kind === "skill-invocation");
-    assert.equal(skillMessages.length, 1);
-    assert.match(skillMessages[0].id, /^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/);
-  }
-  config.injectRatio = 0.7;
-  measured = 100;
-  assert.match(renderPrompt(await assembly(loreTurn)), /WORLD_SYSTEM_BEFORE/, "same-turn tool continuation retains system lore");
-  assert.equal((await preStep([])).messages.length, 0, "tool continuation adds no worldbook events");
-  const repeated = [userMessage("星河 PRIVATE_CHAT")];
-  claim(repeated, 3);
-  await assembly(new AbortController().signal);
-  assert.equal((await preStep(repeated)).messages.length, withSkills ? 2 : 1, "restored book/uid identity prevents duplicates");
-  if (downloadedBackground && withSkills) {
-    await root.sessions.flush(session);
-    const oldBoundary = session.snapshotEvents().at(-1).seq;
-    const historyAtCut = session.deriveMessages();
-    const changed = new Promise(resolve => process.once("message", resolve));
-    process.send({ version: "7" });
-    assert.deepEqual(await changed, { version: "7" });
-    const operation = async body => {
-      const response = await route.fetch(new Request("http://localhost/api/starry.role-operations", {
-        method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(body),
-      }));
-      const result = await response.json();
-      assert.equal(response.status, 200, result.message);
-      return result;
-    };
-    const requestId = "native-cutover";
-    const settle = async () => {
-      for (let attempt = 0; attempt < 500; attempt++) {
-        const result = await operation({ action: "status", requestId });
-        if (result.status !== "preparing") return result;
-        await new Promise(resolve => setTimeout(resolve, 10));
-      }
-      assert.fail("native cutover did not settle");
-    };
-    await operation({ action: "start", requestId, kind: "update", sourceId: session.id });
-    const preview = await settle();
-    assert.equal(preview.status, "prepared", preview.message);
-    assert.equal(preview.books[0].after.version, "7");
-    assert.equal(preview.books[0].name, "World");
-    assert.equal(preview.skills[0].name, "Native test");
-    assert.ok(preview.localConfig.includes("用户人设「下一轮人设」"));
-    assert.equal(conversationRole(session).snapshot.id, role.snapshot.id);
-    assert.match((await root.skills.get("native-test", { scope: agent })).content, /SKILL_FIXED_LOCAL_ONLY/);
-    agent.status = "running";
-    await operation({ action: "apply", requestId });
-    const waiting = await operation({ action: "status", requestId });
-    assert.equal(waiting.status, "preparing");
-    assert.equal(conversationRole(session).snapshot.id, role.snapshot.id);
-    assert.match((await root.skills.get("native-test", { scope: agent })).content, /SKILL_FIXED_LOCAL_ONLY/);
-    if (faultMode === "crash") {
-      await writeFile(join(scratch, "crash-fixture.json"), JSON.stringify({
-        sessionId: session.id, snapshots: [role.snapshot.id, preview.snapshotId],
-      }), { mode: 0o600 });
-      const flush = root.sessions.flush.bind(root.sessions);
-      root.sessions.flush = async target => {
-        const result = await flush(target);
-        if (target.id === session.id && conversationRole(target).operationId === requestId) {
-          assert.ok(result);
-          process.kill(process.pid, "SIGKILL");
-        }
-        return result;
-      };
-    }
-    agent.status = "idle";
-    assert.equal((await settle()).status, "committed");
-    assert.equal(conversationRole(session).snapshot.id, preview.snapshotId);
-    const reader = await root.sessionPersistence.open(session.id, "read");
-    try {
-      const persisted = await reader.read();
-      assert.deepEqual(persisted.events.filter(event => event.type === ROLE_RECORD).map(event => event.data.snapshot.id),
-        [role.snapshot.id, preview.snapshotId]);
-    } finally { await reader.close(); }
-    assert.match(renderPrompt(await assembly(new AbortController().signal)), /下一轮人设/);
-    assert.match((await root.skills.get("native-test", { scope: agent })).content, /SKILL_FIXED_CUTOVER/);
-    root.sessionProjections.snapshot(session);
-    const fork = await root.sessionController.fork({ sessionId: session.id, atSeq: oldBoundary });
-    const child = root.sessions.get(fork.sessionId);
-    assert.equal(child.header.cwd, workdir);
-    assert.ok(workspace.sessionIds.includes(child.id));
-    assert.deepEqual(child.deriveMessages(), historyAtCut);
-    assert.deepEqual(conversationRole(child), role);
-    assert.equal(child.inheritedEventCount, oldBoundary + 1);
-    additionalEvidence.push("native fork preserves the history, workspace and snapshot at its cut");
-    const background = await fetchRoutes.get("/api/starry.role-background").fetch(new Request(
-      `http://localhost/api/starry.role-background?session=${session.id}`));
-    assert.equal(background.status, 200);
-    assert.ok(downloadedBackground.equals(Buffer.from(await background.arrayBuffer())));
-    additionalEvidence.push("native preview, durable cutover, preserved config and updated Skill");
-  }
-  await plugin.dispose();
-  assert.equal(fetchRoutes.has("/api/starry.role-operations"), false);
-  const verifiedOffline = [];
-  if (downloadedBackground) {
-    const actualNow = Date.now;
-    let days = 7;
-    const setOutage = async offline => {
-      const acknowledged = new Promise(resolve => process.once("message", resolve));
-      process.send({ offline });
-      assert.deepEqual(await acknowledged, { offline });
-    };
-    Date.now = () => actualNow() + days * 86400_000;
-    await setOutage(true);
-    // Recreate the plugin and verify that the live session and disk caches
-    // remain valid. `restored` above also proves detached event replay.
-    const reloadedPlugin = await root.plugin(setup);
-    const originalResolve = credentials.resolve, originalFetch = globalThis.fetch;
-    let readingCache = true;
-    try {
-      credentials.resolve = async () => assert.fail("Reloaded background cache must work without OAuth");
-      globalThis.fetch = async (...args) => {
-        assert.equal(readingCache, false, "Reloaded background cache must work without any remote call");
-        return originalFetch(...args);
-      };
-      const response = await fetchRoutes.get("/api/starry.role-background").fetch(new Request(
-        `http://localhost/api/starry.role-background?session=${session.id}&cache=1`));
-      assert.equal(response.status, 200);
-      assert.ok(downloadedBackground.equals(Buffer.from(await response.arrayBuffer())),
-        "a new plugin/controller restores disk bytes through the actual host route");
-      readingCache = false;
-      credentials.resolve = originalResolve;
-      globalThis.fetch = originalFetch;
-      const offlineTurns = ["星河", "星河 黄昏"];
-      for (const [index, text] of offlineTurns.entries()) {
-        const messages = [userMessage(text)];
-        claim(messages, index + 4);
-        const header = await assembly(new AbortController().signal);
-        assert.equal(header.sections[0].name, "host:base");
-        assert.match(renderPrompt(header), /PERSONA_LOCAL_ONLY/, diagnostics.join("; "));
-        assert.match(renderPrompt(header), /下一轮人设/);
-        const decision = await preStep(messages);
-        const lore = decision.messages.filter(item => item.source.kind === "starry");
-        assert.equal(lore.length, index, "existing lore stays deduplicated; second turn adds one new entry");
-        if (index) {
-          assert.match(lore[0].content[0].text, /WORLD_NEW_ON_SECOND_TURN/);
-          assert.equal(decision.messages.at(-1), lore[0], "depth zero is after the last real user message");
-        }
-        for (const message of decision.messages) session.append("user/message", message, { surfaceOp: "append" });
-      }
-      const status = async () => (await (await fetchRoutes.get("/api/starry.role-selection").fetch(new Request(
-        `http://localhost/api/starry.role-selection?session=${session.id}`))).json()).status;
-      assert.equal((await status()).state, "offline");
-      days = 9;
-      assert.doesNotMatch(renderPrompt(await assembly(new AbortController().signal)), /PERSONA_LOCAL_ONLY/);
-      assert.match((await status()).message, /离线授权已到期/);
-      verifiedOffline.push("day-seven, two real host seams after reload, no duplicate injection, expired lease");
-    } finally {
-      credentials.resolve = originalResolve;
-      globalThis.fetch = originalFetch;
-      await reloadedPlugin.dispose();
-      Date.now = actualNow;
-      await setOutage(false);
-    }
-  }
-  const untouched = await assembly();
-  assert.deepEqual(untouched.sections, nativeSections, "unloading leaves only the host sections");
-  const report = { verified: ["native owner operation and session services", "profile identity", "credential events",
-    "actual plugin record", "session replay", "two local seams", "frozen budget", "tool continuation",
-    "deduplication", "unload", ...additionalEvidence, ...verifiedOffline] };
-  if (process.send) process.send(report);
-  else console.log(JSON.stringify(report));
-  await auth.disconnect("1001");
-  await services.dispose();
-  }
+  assert.equal((await preStep()).kind, "enter", warnings.join("; "));
+  assert.equal(cloudCalls, 0);
+  console.log(JSON.stringify({ sessionId: session.id, edition: replacement ?? edition, cloudCalls,
+    checks: "verified desktop history-only, explicit device cutover and native session persistence",
+    ...(replacement && installedProgram ? { exact_web_install_device_checked: true,
+      preview_without_native_write: true, committed_same_session_after_explicit_apply: true } : {}),
+    ...(replacement && editionTitles ? { next_turn_uses_new_edition: true, old_prepared_step_rejected: true } : {}) }));
 } finally {
+  runtime.dispose();
+  globalThis.fetch = originalFetch;
   await root.fiber.dispose();
-  if (!faultMode) await rm(scratch, { recursive: true, force: true });
+  if (dirname(scratch) !== resolve(tmpdir()) || !/^starry-desktop-cutover-[A-Za-z0-9]{6}$/.test(basename(scratch))) throw new Error("unexpected scratch");
+  await rm(scratch, { recursive: true, force: true });
 }

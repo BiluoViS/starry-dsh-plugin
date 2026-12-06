@@ -23,11 +23,10 @@ function validPlacement(value: WorldInfoPlacement | undefined): boolean {
     (value.outlet === undefined || (value.position === "outlet" && typeof value.outlet === "string"));
 }
 
-export interface SnapshotPayload {
+export type SnapshotPayload = {
   schemaVersion: 1;
-  accountId: string;
   assets: { locator: string; content: Record<string, unknown> }[];
-}
+} & ({ accountId: string; editionId?: never } | { editionId: string; accountId?: never });
 
 export interface LocalPromptResult {
   texts: string[];

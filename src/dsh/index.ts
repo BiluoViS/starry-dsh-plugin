@@ -50,16 +50,13 @@ import type {
   ResolvedCard,
 } from "../client/index.js";
 import type { BindableSession } from "./inject.js";
-import { conversationRole, lastRoleRecord, recoveryRoleIdentity, roleAppearanceProjection, roleProjection } from "./role.js";
+import { lastRoleRecord, roleAppearanceProjection, roleProjection, ROLE_RECORD } from "./role.js";
 import { ROLE_BACKGROUND_ROUTE, serveRoleBackground } from "./role-background.js";
-import { ROLE_SELECTION_ROUTE, serveRoleSelection } from "./role-selection.js";
-import { RoleCommands } from "./role-commands.js";
-import { ROLE_OPERATIONS_ROUTE, ROLE_SOURCE_ROUTE, RoleOperations, type RoleOperationHost } from "./role-operations.js";
-import { accountLibrary, CatalogReader } from "./catalog-reader.js";
+import { ROLE_OPERATIONS_ROUTE, RoleOperations, type RoleOperationHost } from "./role-operations.js";
 import { CONVERSATION_CONFIG_ROUTE, ConversationConfig } from "./conversation-config.js";
 import { inspectLastRequest, type HostReplay } from "./prompt-inspection.js";
-import type { Credentials } from "./oauth.js";
-import type { FrozenRoleStep } from "./local-runtime.js";
+import { DeviceRoleRuntime, isInstalledRoleRecord, readInstalledRole, type DeviceCredentials, type DeviceRoleStep, type InstalledRoleReference } from "./device-role-runtime.js";
+import { registerWorkspacePairingAuthorization, type WorkspaceAuthorizationHost } from "./device-pairing-flow.js";
 import type { SnapshotResolveResult } from "./core-worker.js";
 import { NativeSkills } from "./native-skills.js";
 import { WebReleaseCache } from "./web-release.js";
@@ -281,14 +278,11 @@ export const Config = z.object({
       Object.assign(schema.meta, { volatile: true });
       return [key, schema];
     })),
-  oauthClientId: z.string().default("starry-dsh"),
   endpointFile: z.string().default(""),
   timeoutMs: z.number().min(50).max(5000).default(DEFAULT_TIMEOUT_MS),
 });
 
 export interface Config extends StoredStarrySettings {
-  /** Injection budget ratio (CONTRACT.md §3.5, §9). Default 0.7. */
-  oauthClientId?: string;
   /** Override discovery-file path (defaults per platform). */
   endpointFile?: string;
   /** Manual base URL fallback when no discovery file exists. */
@@ -658,10 +652,15 @@ export function apply(ctx: Context, config: Config) {
   };
 
   let conversationConfig: ConversationConfig | undefined;
-  let roleCommands: RoleCommands | undefined;
+  let deviceRuntime: DeviceRoleRuntime | undefined;
+  let commitDeviceRole: ((session: BindableSession, id: string, role: InstalledRoleReference, signal: AbortSignal, guard: () => void) => Promise<void>) | undefined;
   let roleOperations: RoleOperations | undefined;
+  const requireDeviceRuntime = () => {
+    if (!deviceRuntime) throw new Error("本机角色服务尚未就绪");
+    return deviceRuntime;
+  };
   const recoverRoleOperations = () => {
-    if (roleCommands && roleOperations) void roleOperations.recover().catch(error =>
+    if (deviceRuntime && roleOperations) void roleOperations.recover().catch(error =>
       adapter.logger.warn(`starry: role recovery: ${message(error)}`));
   };
   void ctx.inject(["connection", "dshHomePath", "sessionController", "sessionQuery", "agents", "sessions", "workspaceRegistry"],
@@ -675,16 +674,23 @@ export function apply(ctx: Context, config: Config) {
           path: string; methods: string[]; requestBody: "buffered"; fetch(request: Request): Promise<Response>;
         }): () => void } };
       };
-      const operations = new RoleOperations(services.dshHomePath(), fileURLToPath(profileUrl), services, () => {
-        if (!roleCommands) throw new Error("角色授权服务尚未就绪");
-        return roleCommands;
-      }, error => adapter.logger.warn(`starry: role draft cleanup: ${message(error)}`), undefined,
-      (role, id) => conversationConfig?.retainedFields(role, id) ?? []);
+      const operations = new RoleOperations(services.dshHomePath(), fileURLToPath(profileUrl), services, undefined, error => adapter.logger.warn(`starry: role draft cleanup: ${message(error)}`), undefined, undefined, {
+        list: (after, signal) => requireDeviceRuntime().list(after, signal),
+        check: async (role, signal) => { await requireDeviceRuntime().beginStep(role, signal); },
+        prepare: async (selection, id, signal) => (await requireDeviceRuntime().prepare(selection.editionId, id, signal, selection.pairingId)).role,
+        confirm: (role, signal) => requireDeviceRuntime().confirmReference(role, signal),
+        referenceOwner: (role, signal) => requireDeviceRuntime().referenceOwner(role, signal),
+        matchInstallDevice: (device, signal, pairing) => requireDeviceRuntime().matchInstallDevice(device, signal, pairing),
+        maintainReference: (role, client, key, action, signal) =>
+          requireDeviceRuntime().maintainReference(role, client, key, action, signal),
+        commit: async (agent, role, signal, guard) => {
+          if (!commitDeviceRole) throw new Error("本机角色会话记录器尚未就绪");
+          await commitDeviceRole(agent.session, agent.id, role, signal, guard);
+        },
+      });
       roleOperations = operations;
       operationCtx.effect(() => services.connection.fetch.register({ path: ROLE_OPERATIONS_ROUTE,
         methods: ["POST"], requestBody: "buffered", fetch: request => operations.serve(request) }));
-      operationCtx.effect(() => services.connection.fetch.register({ path: ROLE_SOURCE_ROUTE,
-        methods: ["GET"], requestBody: "buffered", fetch: request => operations.source(request) }));
       operationCtx.effect(() => () => {
         operations.dispose();
         if (roleOperations === operations) roleOperations = undefined;
@@ -738,21 +744,13 @@ export function apply(ctx: Context, config: Config) {
       fetch: request => {
         const store = conversationConfig;
         if (!store) return Promise.resolve(Response.json({ message: "本地对话配置不可用" }, { status: 503 }));
-        return store.serve(request, id => sessions.get(id), async (role, signal, sourceId) => {
-          if (!roleCommands) throw new Error("角色授权服务未就绪");
-          const runtime = roleCommands.runtime(role.snapshot.backendId);
-          if (runtime.auth.profileId !== role.snapshot.profileId) throw new Error("角色会话不属于当前 DSH 配置");
-          const locator = sourceId ? `${accountLibrary(role.snapshot.accountId)}#character/${sourceId}`
-            : role.assetLocators.find(item => item.includes("#character/"))!;
-          if (sourceId === null) {
-            const graph = await runtime.configuredGraph(role);
-            const content = graph.payload.assets.find(asset => asset.locator === locator)?.content;
-            const name = content?.name;
-            if (typeof name !== "string" || !name.trim()) throw new Error("本地角色快照缺少名称");
-            return { ...content, name, __snapshotVersion: graph.versions[locator] };
-          }
-          const authorization = await runtime.auth.operation(role.snapshot.accountId, signal);
-          return await new CatalogReader(authorization.request, authorization.signal).personaSource(locator);
+        return store.serve(request, id => {
+          const session = sessions.get(id);
+          return session && isInstalledRoleRecord(lastRoleRecord(session)) ? session : undefined;
+        }, async (role, signal, sourceId) => {
+          if (role.schema !== "starry.installed-role" || sourceId !== null) throw new Error("请先选择本机已安装角色");
+          const step = await requireDeviceRuntime().beginStep(role, signal);
+          return { ...step.graph.payload.assets[0]!.content, __snapshotVersion: role.editionId };
         }, () => adapter.logger.warn("starry: 本地对话配置操作失败"), async (session, id) => {
           if (!replayHost) throw new Error("当前宿主回放服务不可用");
           return inspectLastRequest(session, id, await replayHost());
@@ -762,25 +760,21 @@ export function apply(ctx: Context, config: Config) {
     mediaCtx.effect(() => connection.fetch.register({
       path: ROLE_BACKGROUND_ROUTE, methods: ["GET"], requestBody: "buffered",
       fetch: request => {
-        const commands = roleCommands;
-        if (!commands) return Promise.resolve(new Response(null, { status: 503 }));
-        return serveRoleBackground(request, id => sessions.get(id), commands.backgrounds,
-          (backend, account, signal) => commands.runtime(backend).auth.operation(account, signal),
-          async role => (await commands.runtime(role.identity.backendId).configuredGraph(role)).backgroundHash);
+        const runtime = deviceRuntime;
+        return serveRoleBackground(request, id => sessions.get(id), undefined, undefined, undefined,
+          undefined, runtime ? (role, signal) => runtime.readBackground(role, signal) : undefined);
       },
-    }));
-    mediaCtx.effect(() => connection.fetch.register({
-      path: ROLE_SELECTION_ROUTE, methods: ["GET"], requestBody: "buffered",
-      fetch: request => Promise.resolve(serveRoleSelection(request, id => sessions.get(id),
-        role => roleCommands?.runtime(role.snapshot.backendId).roleAvailability(role))),
     }));
     mediaCtx.effect(() => connection.fetch.register({
       path: SKILL_CATALOG_ROUTE, methods: ["GET"], requestBody: "buffered",
       fetch: request => serveSkillCatalog(request, {
         findSession: id => sessions.get(id),
-        configured: async (role, id) => {
-          if (!roleCommands || !nativeSkills) throw new Error("角色 Skill 服务尚未就绪");
-          return await nativeSkills.configuredRole(role, roleCommands.runtime(role.snapshot.backendId), findAgent?.(id));
+        configuredDevice: async (role, id, signal) => {
+          const runtime = requireDeviceRuntime();
+          const step = await runtime.beginStep(role, signal);
+          await runtime.assertStep(step);
+          if (!nativeSkills) throw new Error("本机 Skill 服务尚未就绪");
+          return nativeSkills.configuredDevice(step, findAgent?.(id));
         },
         cli: async id => {
           if (!nativeSkills) throw new Error("Skill 服务尚未就绪");
@@ -827,8 +821,7 @@ export function apply(ctx: Context, config: Config) {
     } } }).loader;
     const bridge = new NativeSkills(skillsCtx as ConstructorParameters<typeof NativeSkills>[0],
       specifier => loader.internal.import(specifier, profileUrl, {}),
-      (name, agent) => Boolean(toolLookup?.(name, agent)),
-      agent => conversationRole((agent as AgentLike).session));
+      (name, agent) => Boolean(toolLookup?.(name, agent)), () => null);
     nativeSkills = bridge;
     if (cliBinary) void bridge.registerCli(cliBinary).catch(error =>
       adapter.logger.warn(`starry: CLI Skills unavailable: ${message(error)}`));
@@ -840,61 +833,44 @@ export function apply(ctx: Context, config: Config) {
   (ctx.on as AdapterCtx["on"])("agent/disposed", ({ agent }: { agent: object }) => {
     void nativeSkills?.remove(agent).catch(error => adapter.logger.warn(`starry: Skill cleanup: ${message(error)}`));
   });
-  (ctx.on as AdapterCtx["on"])("agent/created", async ({ agent }: { agent: AgentLike }) => {
-    try {
-      const role = conversationRole(agent.session);
-      if (!role || !roleCommands || !nativeSkills) return;
-      const runtime = roleCommands.runtime(role.snapshot.backendId);
-      await nativeSkills.mount(agent, await runtime.beginStep(role), runtime);
-    } catch (error) {
-      adapter.logger.warn(`starry: restored Skill catalog unavailable: ${message(error)}`);
-    }
-  });
-  void ctx.inject(["credentials", "dshHomePath", "loader"], (roleCtx) => {
-    const scoped = roleCtx as unknown as {
-      credentials: Credentials;
-      dshHomePath: (...segments: string[]) => string;
-      loader: { internal?: {
-        import(specifier: string, parentURL: string, attributes: Record<string, string>): Promise<{
-          appendPluginRecord(session: BindableSession, type: string, data: unknown): void;
-        }>;
-      } };
-    };
-    // The boot root's config directory is the real selected profile. Never infer it from this linked package.
+  void ctx.inject(["credentials", "authorization", "loader"], pairingCtx => {
     const root = ctx as unknown as { root?: { baseUrl?: string }; baseUrl?: string };
-    const profileUrl = root.root?.baseUrl ?? root.baseUrl;
-    if (!profileUrl || !profileUrl.startsWith("file:")) {
-      adapter.logger.warn("starry: DSH profile identity unavailable; role preparation disabled");
-      return;
-    }
-    const controller = new RoleCommands(scoped.dshHomePath(), fileURLToPath(profileUrl), scoped.credentials,
-      config.oauthClientId ?? "starry-dsh", async (session, type, data, guard, after) => {
-        const importer = scoped.loader.internal;
-        if (!importer) throw new Error("DSH 会话模块加载器不可用");
-        const { appendPluginRecord } = await importer.import("@deepseek-ai/dsh-session", profileUrl, {});
-        guard?.();
-        appendPluginRecord(session, type, data);
-        after?.();
-      }, (role, id) => {
-        try { conversationConfig?.initialize(role, id); }
-        catch { adapter.logger.warn("starry: 无法为新角色会话保存默认预设"); }
-      }, async (agent, step, runtime) => {
-        if (nativeSkills) return await nativeSkills.stage(agent, step, runtime);
-        const enabled = step.graph.skills.filter(skill => skill.enabled);
-        const reason = "DSH 原生 Skill 服务尚未启用";
-        if (enabled.some(skill => skill.required)) throw new Error(reason);
-        return { unavailable: enabled.map(skill => ({ id: skill.id,
-          name: String(skill.skill_snapshot.display_name ?? skill.skill_id), reason })),
-          activate: async () => {}, dispose: async () => {} };
-      });
-    roleCommands = controller;
-    recoverRoleOperations();
-    roleCtx.effect(() => () => {
-      controller.dispose();
-      if (roleCommands === controller) roleCommands = undefined;
+    const profile = root.root?.baseUrl ?? root.baseUrl;
+    if (!profile?.startsWith("file:")) return;
+    const { credentials, authorization, loader } = pairingCtx as unknown as {
+      credentials: DeviceCredentials; authorization: WorkspaceAuthorizationHost;
+      loader: { internal?: { import(specifier: string, parent: string, attributes: object): Promise<{
+        appendPluginRecord(session: BindableSession, type: string, data: unknown): void;
+      }> } };
+    };
+    if (typeof credentials.readRecord !== "function" || typeof credentials.modifyRecord !== "function" ||
+        typeof credentials.deleteRecord !== "function") return;
+    const runtime = new DeviceRoleRuntime(fileURLToPath(profile), credentials);
+    deviceRuntime = runtime;
+    commitDeviceRole = async (session, id, role, signal, guard) => {
+      const importer = loader.internal;
+      const store = conversationConfig;
+      if (!importer || !store) throw new Error("本机角色会话服务尚未就绪");
+      const step = await runtime.beginStep(role, signal);
+      const { appendPluginRecord } = await importer.import("@deepseek-ai/dsh-session", profile, {});
+      await runtime.assertStep(step);
+      if (deviceRuntime !== runtime) throw new Error("本机角色服务已变更");
+      guard();
+      store.initialize(role, id);
+      guard();
+      appendPluginRecord(session, ROLE_RECORD, role);
+    };
+    (pairingCtx.on as AdapterCtx["on"])("credentials/record-updated", (key: string) => runtime.credentialUpdated(key));
+    pairingCtx.effect(() => registerWorkspacePairingAuthorization(authorization, runtime));
+    pairingCtx.effect(() => () => {
+      if (deviceRuntime === runtime) {
+        deviceRuntime = undefined;
+        commitDeviceRole = undefined;
+      }
+      runtime.dispose();
     });
+    recoverRoleOperations();
   });
-  (ctx.on as AdapterCtx["on"])("credentials/updated", (ref: string) => roleCommands?.credentialUpdated(ref));
 
   /**
    * Report one classified failure, or null when the outcome was a usable plan.
@@ -964,8 +940,9 @@ export function apply(ctx: Context, config: Config) {
   // following pre-step seam. It is deleted in that seam's finally block, so it
   // never becomes a previous-step fallback or a second authority.
   const stepModels = new WeakMap<AgentLike, string>();
-  const roleSteps = new WeakMap<AgentLike, { selection: string; frozen?: FrozenRoleStep;
-    claimed: Parameters<typeof worldInfoHistory>[1]; lore?: SnapshotResolveResult }>();
+  const deviceSteps = new WeakMap<AgentLike, { runtime: DeviceRoleRuntime; frozen: DeviceRoleStep;
+    selection: string; claimed: Parameters<typeof worldInfoHistory>[1]; lore?: SnapshotResolveResult;
+    skillService?: NativeSkills; mountedAlways: number }>();
   const turnConfigs = new WeakMap<AbortSignal, { owner: AgentLike; selection: string;
     state: ReturnType<ConversationConfig["runtime"]> | null;
     compiled?: Awaited<ReturnType<ConversationConfig["compile"]>>;
@@ -996,7 +973,7 @@ export function apply(ctx: Context, config: Config) {
       if (agent === undefined || result === undefined || result === null) return result;
       const claimed = submittedInputs.get(agent)?.messages ?? [];
       submittedInputs.delete(agent);
-      roleSteps.delete(agent);
+      deviceSteps.delete(agent);
       stepModels.delete(agent);
       if (!Array.isArray(result.sections)) return result;
       conversationConfig?.observeNative(agent.session, result);
@@ -1008,75 +985,62 @@ export function apply(ctx: Context, config: Config) {
       // default or reusing a previous request's context.
       if (model.length === 0) return result;
       stepModels.set(agent, model);
-      // Session records choose prepared roles; otherwise the Gateway chooses
-      // workspace resources. Neither route may fall back into the other.
-      const role = conversationRole(agent.session);
-      if (role !== null) {
-        const active = source();
-        const step: NonNullable<ReturnType<typeof roleSteps.get>> = { selection: JSON.stringify(role), claimed };
-        roleSteps.set(agent, step);
+      // A device reference is a separate authorization plane. If it cannot be
+      // reopened, pre-step rejects the turn rather than using Gateway/OAuth.
+      const record = lastRoleRecord(agent.session);
+      if (isInstalledRoleRecord(record)) {
+        const role = readInstalledRole(record);
+        const runtime = deviceRuntime;
         const store = conversationConfig;
+        if (!runtime || !store) throw new Error("本机角色服务未就绪");
         const signal = context.signal instanceof AbortSignal ? context.signal : undefined;
+        const selection = JSON.stringify(role);
+        const assertSelected = () => {
+          if (deviceRuntime !== runtime || JSON.stringify(readInstalledRole(lastRoleRecord(agent.session))) !== selection) {
+            throw new Error("会话的本机角色已变化");
+          }
+        };
+        const frozen = await runtime.beginStep(role, signal);
+        assertSelected();
         let turn = signal ? turnConfigs.get(signal) : undefined;
-        if (store && (!turn || turn.owner !== agent || turn.selection !== step.selection)) {
-          turn = { owner: agent, selection: step.selection, state: null };
+        if (!turn || turn.owner !== agent || turn.selection !== selection) {
+          turn = { owner: agent, selection, state: store.runtime(role, agent.id, agent.session) };
           if (signal) turnConfigs.set(signal, turn);
-          try { turn.state = store.runtime(role, agent.id, agent.session); }
-          catch { adapter.logger.warn("starry: 无法读取本次会话配置"); }
-          const submitted = claimed.map(flattenText).join("\n");
-          if (turn.state && submitted) turn.state.environment.chat.input = submitted;
+          if (claimed.length) turn.state!.environment.chat.input = claimed.map(flattenText).join("\n");
         }
-        if (!roleCommands) throw new Error("DSH 插件授权服务尚未准备好");
-        const runtime = roleCommands.runtime(role.snapshot.backendId);
-        const frozen = await runtime.beginStep(role);
-        if ((frozen.graph.skills ?? []).some(skill => skill.enabled)) {
-          if (!nativeSkills && frozen.graph.skills.some(skill => skill.enabled && skill.required)) {
-            throw new Error("DSH 原生 Skill 服务尚未启用");
-          }
-          await nativeSkills?.mount(agent, frozen, runtime);
-        } else {
-          await nativeSkills?.remove(agent);
+        if (!turn.state) throw new Error("本机角色预设不可用");
+        const character = frozen.graph.payload.assets[0]!.content;
+        const compiled = turn.compiled ??= await store.compile(turn.state.config, turn.state.defaults, character,
+          { ...turn.state.environment, chat: { ...turn.state.environment.chat, snapshot_version: role.editionId } }, false);
+        if (claimed.length) {
+          if (!agent.session.deriveMessages) throw new Error("宿主未提供会话回放");
+          const active = source();
+          const budget = buildBudget(adapter, agent, active.injectRatio);
+          const recall = recallFields(active);
+          turn.lore = await runtime.resolve(frozen, { model, probe: claimed.map(flattenText).join("\n"),
+            alreadyInjectedContent: [...scanInjectedKeys(agent.session, true)],
+            ...(budget ? { budget } : {}), ...(recall ? { recall } : {}),
+          }, { history: worldInfoHistory(agent.session.deriveMessages(), claimed), appendableDepth: claimed.length,
+            personaDescription: compiled.description });
         }
-        if (!store || !turn?.state) throw new Error("角色预设配置不可用");
-        const locator = role.assetLocators.find(item => item.includes("#character/"))!;
-        const content = frozen.graph.payload.assets.find(asset => asset.locator === locator)?.content;
-        if (!content) throw new Error("角色快照缺少字段");
-        const configured = turn.compiled ??= await store.compile(turn.state.config, turn.state.defaults, content,
-          { ...turn.state.environment, chat: { ...turn.state.environment.chat,
-            snapshot_version: frozen.graph.versions[locator]! } }, false);
-        if (configured.warnings.length) adapter.logger.warn(`starry: 对话配置有 ${configured.warnings.length} 条展开或正则提示`);
-        if (claimed.length > 0) {
-          delete turn.lore;
-          try {
-            if (!agent.session.deriveMessages) throw new Error("宿主未提供会话回放");
-            const budget = buildBudget(adapter, agent, active.injectRatio);
-            const recall = recallFields(active);
-            turn.lore = await runtime.resolve(frozen, {
-              model, probe: claimed.map(flattenText).join("\n"),
-              alreadyInjectedContent: [...scanInjectedKeys(agent.session, true)],
-              ...(budget ? { budget } : {}), ...(recall ? { recall } : {}),
-            }, {
-              history: worldInfoHistory(agent.session.deriveMessages(), claimed),
-              appendableDepth: claimed.length,
-              personaDescription: configured.description,
-            });
-          } catch (error) {
-            adapter.logger.warn(`starry: local worldbook resolve failed: ${message(error)}`);
-          }
-        }
-        runtime.assertStep(frozen);
-        signal?.throwIfAborted();
-        if (JSON.stringify(conversationRole(agent.session)) !== step.selection) return result;
-        step.frozen = frozen;
-        step.lore = turn.lore;
-        if (claimed.length) store.observeLore(agent.session, step.selection, step.lore?.unplaced ?? []);
-        const lore = (position: "before" | "after") => step.lore?.entries
-          .filter(entry => entry.placement?.role === "system" && entry.placement.position === position)
-          .map(wrapEntryText) ?? [];
-        const text = [...lore("before"), configured.systemText, ...lore("after")].filter(value => value.trim()).join("\n\n");
+        const enabled = frozen.graph.skills.filter(skill => skill.enabled);
+        const skillService = enabled.length ? nativeSkills : undefined;
+        if (enabled.some(skill => skill.required) && !skillService) throw new Error("必要的本机 Skill 未就绪");
+        const mounted = skillService ? await skillService.mountDevice(agent, frozen, runtime, assertSelected) : [];
+        if (!skillService) await nativeSkills?.remove(agent);
+        await runtime.assertStep(frozen);
+        assertSelected();
+        if (skillService && skillService !== nativeSkills) throw new Error("本机 Skill 服务已改变");
+        deviceSteps.set(agent, { runtime, frozen, selection, claimed, lore: turn.lore, skillService, mountedAlways: mounted.length });
+        if (claimed.length) store.observeLore(agent.session, selection, turn.lore?.unplaced ?? []);
+        const loreText = (position: "before" | "after") => turn.lore?.entries
+          .filter(entry => entry.placement?.role === "system" && entry.placement.position === position).map(wrapEntryText) ?? [];
+        const text = [...loreText("before"), compiled.systemText, ...loreText("after")].filter(value => value.trim()).join("\n\n");
         if (text) result.sections.push({ name: "starry:conversation-preset", text, interpolate: false });
         return result;
       }
+      // Every previous or malformed role record is history-only, not a Gateway session.
+      if (record !== undefined) return result;
       const card = await fetchCardForWorkspace(agent, model);
       if (card === null) return result;
       // MUST sanitise: section text goes through strict `{{variable}}`
@@ -1089,7 +1053,8 @@ export function apply(ctx: Context, config: Config) {
       if (text.trim()) result.sections.push({ name: "starry:character-card", text, interpolate: false });
       return result;
     } catch (error) {
-      if (agent !== undefined && roleSteps.has(agent)) {
+      if (agent !== undefined && isInstalledRoleRecord(lastRoleRecord(agent.session))) {
+        deviceSteps.delete(agent);
         await nativeSkills?.remove(agent).catch(() => undefined);
       }
       adapter.logger.warn(`starry: card section threw: ${message(error)}; system prompt unchanged`);
@@ -1111,8 +1076,37 @@ export function apply(ctx: Context, config: Config) {
       try {
         if (decision?.kind !== "enter" || !Array.isArray(decision.messages)) return decision;
         if (agent === undefined) return decision;
-        // Awaiting an explicit version choice is a product state, not an injection failure.
-        if (recoveryRoleIdentity(lastRoleRecord(agent.session))) return { kind: "reject" };
+        const record = lastRoleRecord(agent.session);
+        const device = deviceSteps.get(agent);
+        if (device || isInstalledRoleRecord(record)) {
+          try {
+            if (!device || device.runtime !== deviceRuntime || JSON.stringify(readInstalledRole(record)) !== device.selection) {
+              throw new Error("已安装角色当前不可用");
+            }
+            await device.runtime.assertStep(device.frozen);
+            if (device.skillService && device.skillService !== nativeSkills) throw new Error("本机 Skill 服务已改变");
+            if (!device.claimed.length) return decision;
+            const instructions = await device.skillService?.renderAlways(agent) ?? [];
+            if (instructions.length !== device.mountedAlways) throw new Error("已安装角色的 Skill 已变化");
+            await device.runtime.assertStep(device.frozen);
+            if (JSON.stringify(readInstalledRole(lastRoleRecord(agent.session))) !== device.selection) {
+              throw new Error("会话的已安装角色已变化");
+            }
+            const withSkills = [...instructions.map(skill => ({ id: crypto.randomUUID(), role: "user",
+              content: [{ type: "text", text: skill.text }], source: { kind: "skill-invocation", name: skill.name, form: "instructions" },
+            })), ...decision.messages];
+            const appended = appendRoleLore(withSkills, device.claimed, device.lore?.entries ?? [], device.frozen.role.editionId);
+            if (appended.unplaced.length) conversationConfig?.observeLore(agent.session, device.selection,
+              [...(device.lore?.unplaced ?? []), ...appended.unplaced]);
+            return { ...decision, messages: appended.messages };
+          } catch (error) {
+            await nativeSkills?.remove(agent).catch(() => undefined);
+            adapter.logger.warn(`starry: 本机角色回合已拒绝：${message(error)}`);
+            return { kind: "reject" };
+          }
+        }
+        // History and drafts remain readable, but legacy or malformed roles cannot run.
+        if (record !== undefined) return { kind: "reject" };
         const model = stepModels.get(agent);
         // The only trusted producer is this step's prompt assembly. Never guess
         // a default and never fall back to session.requestContext(), which is
@@ -1123,38 +1117,7 @@ export function apply(ctx: Context, config: Config) {
         // claimed batch is empty. Nothing new was said there, and constant
         // entries are already in the history, so there is nothing to inject.
         if (claimed.length === 0) return decision;
-        if (roleSteps.get(agent)?.frozen && nativeSkills) {
-          const frozen = roleSteps.get(agent)!.frozen!;
-          const runtime = roleCommands?.runtime(frozen.role.snapshot.backendId);
-          if (!runtime) return decision;
-          runtime.assertStep(frozen);
-          const instructions = await nativeSkills.renderAlways(agent);
-          runtime.assertStep(frozen);
-          decision.messages = [...instructions.map(skill => ({
-            id: crypto.randomUUID(),
-            role: "user", content: [{ type: "text", text: skill.text }],
-            source: { kind: "skill-invocation", name: skill.name, form: "instructions" },
-          })), ...decision.messages];
-        }
-
-        // Same as the card seam: no host-side binding decision. Skipping the
-        // call when the host believes nothing is bound would mean a binding
-        // configured in the app never takes effect until the host is restarted.
-
-        const role = conversationRole(agent.session);
-        const frozenStep = roleSteps.get(agent);
-        if (role !== null || frozenStep !== undefined) {
-          if (!roleCommands || !frozenStep?.frozen || JSON.stringify(role) !== frozenStep.selection) {
-            throw new Error("角色或授权已变化，本步不注入世界书");
-          }
-          if (!frozenStep.lore || frozenStep.claimed.length === 0) return decision;
-          roleCommands.runtime(frozenStep.frozen.role.snapshot.backendId).assertStep(frozenStep.frozen);
-          const appended = appendRoleLore(decision.messages, frozenStep.claimed,
-            frozenStep.lore.entries, frozenStep.frozen.role.snapshot.id);
-          if (appended.unplaced.length) conversationConfig?.observeLore(agent.session, frozenStep.selection,
-            [...(frozenStep.lore.unplaced ?? []), ...appended.unplaced]);
-          return { kind: "enter", messages: appended.messages };
-        }
+        // The Gateway still selects resources for ordinary workspaces.
         const probe = claimed.map(flattenText).join("\n").trim();
         if (probe.length === 0) return decision;
         const active = source();
@@ -1208,7 +1171,7 @@ export function apply(ctx: Context, config: Config) {
     } finally {
       if (agent !== undefined) {
         stepModels.delete(agent);
-        roleSteps.delete(agent);
+        deviceSteps.delete(agent);
       }
     }
   });

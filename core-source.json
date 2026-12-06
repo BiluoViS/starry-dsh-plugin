@@ -3,19 +3,19 @@
   "packages": {
     "starry_prompt_compiler": {
       "url": "https://github.com/BiluoViS/starry_prompt_compiler.git",
-      "ref": "81e9d0903d10fecf4eeb5d5ac42b8e248b7f52c7"
+      "ref": "97e108f3efd6f48bb880e06902f31bff9480dc79"
     },
     "starry_domain_entities": {
       "url": "https://github.com/BiluoViS/starry_domain_entities.git",
-      "ref": "b53c4f1b31e2136cbd3dba78f37052a6173a3f60"
+      "ref": "c136a70e4f405032d4268a50a843cb4e5cf1e41d"
     },
     "starry_character_card_codec": {
       "url": "https://github.com/BiluoViS/starry_character_card_codec.git",
-      "ref": "08806561ab1d38ca3f7ec1b09495db0bb5641079"
+      "ref": "52c0ea8e19f30f5abf3fa391b5e16a1118abd78f"
     },
     "starry_injection_service": {
       "url": "https://github.com/BiluoViS/starry_injection_service.git",
-      "ref": "3b2c64fa9a8e1cc017371ed59ada516159fd37e6"
+      "ref": "0b0324ece688212dc42e04b9ba2deb7de624b78c"
     }
   }
 }
