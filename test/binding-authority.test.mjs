@@ -53,7 +53,7 @@ test("no resolve request body names a card or worldbook id", () => {
   }
 });
 
-test("Gateway receives workspace only; role seams use the session snapshot locally", () => {
+test("Gateway receives workspace only; installed roles use the fixed local edition and old roles reject",  () => {
   const bodies = requestBodies();
   assert.ok(bodies.length >= 1, "expected at least one resolveInjections call");
   for (const body of bodies) {
@@ -77,10 +77,12 @@ test("Gateway receives workspace only; role seams use the session snapshot local
       `fields is assigned from something other than the workspace: ${value}`,
     );
   }
-  assert.match(code, /const role = conversationRole\(agent.session\)/);
-  assert.match(code, /await runtime\.beginStep\(role\)/);
-  assert.match(code, /step\.frozen = frozen/);
-  assert.match(code, /JSON\.stringify\(role\) !== frozenStep\.selection/);
+  assert.match(code, /const role = readInstalledRole\(record\)/);
+  assert.match(code, /await runtime\.beginStep\(role, signal\)/);
+  assert.match(code, /deviceSteps\.set\(agent, \{ runtime, frozen, selection/);
+  assert.match(code, /JSON\.stringify\(readInstalledRole\(record\)\) !== device\.selection/);
+  assert.match(code, /if \(record !== undefined\) return \{ kind: "reject" \}/);
+  assert.doesNotMatch(code, /new RoleCommands|oauthClientId/);
   for (const body of bodies) assert.equal(/assetLocators|snapshot|worldInfoHistory/.test(body), false);
 });
 

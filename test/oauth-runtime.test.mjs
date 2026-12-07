@@ -2,8 +2,6 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import { createServer } from "node:http";
 import { createHash, generateKeyPairSync, sign } from "node:crypto";
-import { spawn } from "node:child_process";
-import { existsSync } from "node:fs";
 import { access, mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -797,65 +795,4 @@ test("logout racing a committed provider write removes token and pointer before 
   assert.equal(credentials.values.size, 0);
   assert.equal(state.revoked, true);
   await assert.rejects(runtime.prepare({ backendId: state.origin }), /重新授权/);
-});
-
-const desktopElectron = "/Applications/DeepSeek Harness.app/Contents/MacOS/DeepSeek Harness";
-async function runDesktopRoleFixture(t, state, ...args) {
-  const child = spawn(desktopElectron,
-    [new URL("./desktop-role-runner.mjs", import.meta.url).pathname, state.origin, "skills", ...args], {
-      env: { ...process.env, ELECTRON_RUN_AS_NODE: "1" }, stdio: ["ignore", "pipe", "pipe", "ipc"],
-    });
-  let output = "", verified;
-  child.stdout.on("data", data => { output += data; });
-  child.stderr.on("data", data => { output += data; });
-  child.on("message", message => {
-    if (message.authorize) void state.open(message.authorize).catch(error => {
-      output += error.stack;
-      child.kill();
-    });
-    if (typeof message.offline === "boolean") {
-      state.unavailable = message.offline;
-      child.send({ offline: message.offline });
-    }
-    if (message.version) { state.version = message.version; child.send({ version: message.version }); }
-    if (message.verified) verified = message.verified;
-  });
-  t.after(() => { if (child.exitCode === null) child.kill(); });
-  const exit = await new Promise((resolve, reject) => {
-    child.on("error", reject);
-    child.on("exit", (code, signal) => resolve({ code, signal }));
-  });
-  return { ...exit, output, verified };
-}
-
-test("installed desktop runs the owner route with native session services and local seams", {
-  skip: !existsSync(desktopElectron), timeout: 45000,
-}, async t => {
-  const state = await fixture(t);
-  state.desktopOffline = true;
-  const { code, output, verified } = await runDesktopRoleFixture(t, state);
-  assert.equal(code, 0, output);
-  assert.ok(verified.includes("native settings redact, retain and reset the saved Key"));
-  assert.ok(verified.includes("native surface replacement does not leak into Dart preset variables"));
-  assert.ok(verified.includes("source cover is authorized and separate from session selection"));
-  assert.ok(verified.includes("native fork preserves the history, workspace and snapshot at its cut"));
-  assert.ok(verified.includes("native preview, durable cutover, preserved config and updated Skill"));
-  assert.ok(verified.includes("day-seven, two real host seams after reload, no duplicate injection, expired lease"));
-  assert.equal(state.requests.filter(req => /\/role-snapshots\/[a-f0-9]{64}$/.test(req.path)).length, 2);
-  assert.equal(state.requests.filter(request => request.path === "/fixture/background").length, 3);
-  assert.ok(state.requests.every(request => !/PRIVATE_CHAT|prior-history-key|alreadyInjected/.test(JSON.stringify(request))));
-});
-
-test("installed desktop recovers a role cutover after process death between log and journal commits", {
-  skip: !existsSync(desktopElectron), timeout: 45000,
-}, async t => {
-  const state = await fixture(t);
-  state.desktopOffline = true;
-  const scratch = await mkdtemp(join(tmpdir(), "starry-desktop-crash-"));
-  t.after(() => rm(scratch, { recursive: true, force: true }));
-  const stopped = await runDesktopRoleFixture(t, state, "crash", scratch);
-  assert.equal(stopped.signal, "SIGKILL", stopped.output);
-  const resumed = await runDesktopRoleFixture(t, state, "resume", scratch);
-  assert.equal(resumed.code, 0, resumed.output);
-  assert.deepEqual(resumed.verified, ["cold boot completes persisted selection once and restores the matching Skill"]);
 });

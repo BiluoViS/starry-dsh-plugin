@@ -227,7 +227,7 @@ export const roleAppearanceProjection = {
       const identity = recoveryRoleIdentity(event.data);
       if (identity) return { id: identity.characterId, library: accountLibrary(identity.accountId),
         backendId: identity.backendId, accountId: identity.accountId, pendingRecovery: true };
-      return roleCharacter(parseConversationRole(event.data));
+      return { ...roleCharacter(parseConversationRole(event.data)), pendingRecovery: true };
     }
     catch { return null; }
   },

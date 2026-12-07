@@ -3,8 +3,9 @@ import { closeSync, fsyncSync, mkdirSync, openSync, readFileSync, renameSync, rm
 import { dirname, join } from "node:path";
 import { InjectionCoreWorker, isPromptRole, type PresetMessage, type PromptRole, type UnplacedEntry } from "./core-worker.js";
 import { flattenText, USER_PLACEHOLDER_VALUE, type BindableSession } from "./inject.js";
-import { conversationRole, type ConversationRole } from "./role.js";
+import { conversationRole, lastRoleRecord, type ConversationRole } from "./role.js";
 import type { inspectLastRequest } from "./prompt-inspection.js";
+import { INSTALLED_ROLE_SCHEMA, isInstalledRoleRecord, readInstalledRole, type InstalledRoleReference } from "./device-role-runtime.js";
 
 export const CONVERSATION_CONFIG_ROUTE = "/api/starry.conversation-config";
 const MAX_BODY = 384 * 1024;
@@ -218,6 +219,8 @@ function write(path: string, value: unknown): void {
   } catch (error) { rmSync(temporary, { force: true }); throw error; }
 }
 
+type DialogueRole = ConversationRole | InstalledRoleReference;
+
 export class ConversationConfig {
   private readonly core = new InjectionCoreWorker(650);
   private readonly native = new WeakMap<BindableSession, { time: number; sections: { name: string; text: string }[] }>();
@@ -233,19 +236,22 @@ export class ConversationConfig {
 
   constructor(private readonly home: string, private readonly profileId: string) {}
 
-  private directory(role: ConversationRole): string {
+  private directory(role: DialogueRole): string {
+    if (role.schema === INSTALLED_ROLE_SCHEMA) {
+      return join(this.home, "starry", "conversation-config", hash(JSON.stringify(["device", this.profileId, role.pairingId])));
+    }
     const { profileId, backendId, accountId } = role.snapshot;
     if (profileId !== this.profileId) throw new ChangedConfig("角色会话不属于当前 DSH 配置");
     return join(this.home, "starry", "conversation-config", hash(JSON.stringify([profileId, backendId, accountId])));
   }
 
-  private paths(role: ConversationRole, id: string) {
+  private paths(role: DialogueRole, id: string) {
     requireValue(sessionId(id));
     const directory = this.directory(role);
     return { library: join(directory, "library.json"), session: join(directory, "sessions", `${hash(id)}.json`) };
   }
 
-  view(role: ConversationRole, id: string) {
+  view(role: DialogueRole, id: string) {
     const paths = this.paths(role, id);
     const local = read(paths.library, library);
     const session = read(paths.session, empty);
@@ -260,13 +266,13 @@ export class ConversationConfig {
       scope: hash(this.directory(role)), selection: hash(JSON.stringify(role)) };
   }
 
-  runtime(role: ConversationRole, id: string, session?: BindableSession) {
+  runtime(role: DialogueRole, id: string, session?: BindableSession) {
     const paths = this.paths(role, id);
     return { config: applied(read(paths.session, empty).value), defaults: variables(read(paths.library, library).value.defaults),
       environment: session ? promptEnvironment(session, id) : { now: new Date().toISOString(), chat: { chat_id: id } } };
   }
 
-  retainedFields(role: ConversationRole, id: string): string[] {
+  retainedFields(role: DialogueRole, id: string): string[] {
     const { config, defaults } = this.runtime(role, id);
     return [
       ...(config.preset ? [`预设「${config.preset.name}」`] : []),
@@ -277,14 +283,14 @@ export class ConversationConfig {
     ];
   }
 
-  initialize(role: ConversationRole, id: string): void {
+  initialize(role: DialogueRole, id: string): void {
     const paths = this.paths(role, id);
     if (read(paths.session, empty).revision !== null) return;
     const starter = starterOverride(read(paths.library, library).value.starter);
     write(paths.session, { ...empty(), preset: starter ?? defaultRolePreset() });
   }
 
-  update(role: ConversationRole, id: string, body: Record<string, unknown>) {
+  update(role: DialogueRole, id: string, body: Record<string, unknown>) {
     const paths = this.paths(role, id);
     if (body.action === "apply") {
       if (body.revision !== read(paths.session, empty).revision) throw new ChangedConfig("配置已在另一窗口更新，请保留草稿并重新读取");
@@ -385,7 +391,7 @@ export class ConversationConfig {
   }
 
   async serve(request: Request, find: (id: string) => BindableSession | undefined,
-    card: (role: ConversationRole, signal: AbortSignal, sourceId: string | null) => Promise<Record<string, unknown>>,
+    card: (role: DialogueRole, signal: AbortSignal, sourceId: string | null) => Promise<Record<string, unknown>>,
     warn: () => void = () => undefined,
     inspect?: (session: BindableSession, id: string) => Promise<ReturnType<typeof inspectLastRequest>>): Promise<Response> {
     const reply = (value: object, status = 200) => Response.json(value, {
@@ -394,13 +400,17 @@ export class ConversationConfig {
     const id = new URL(request.url).searchParams.get("session");
     if (!id || !sessionId(id)) return reply({ message: "会话标识无效" }, 400);
     try {
+      const selectedRole = (session: BindableSession): DialogueRole | null => {
+        const record = lastRoleRecord(session);
+        return isInstalledRoleRecord(record) ? readInstalledRole(record) : conversationRole(session);
+      };
       const session = find(id);
-      const role = session ? conversationRole(session) : null;
+      const role = session ? selectedRole(session) : null;
       if (!role) return reply({ message: "此会话未关联 Starry 角色" }, 404);
       const selected = JSON.stringify(role);
       const check = () => {
         const current = find(id);
-        if (current !== session || !current || JSON.stringify(conversationRole(current)) !== selected) {
+        if (current !== session || !current || JSON.stringify(selectedRole(current)) !== selected) {
           throw new ChangedConfig("角色会话已变化，请重新打开配置");
         }
         request.signal.throwIfAborted();
