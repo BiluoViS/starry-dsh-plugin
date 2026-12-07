@@ -1,6 +1,6 @@
 {
   "name": "@starry/dsh-plugin",
-  "version": "0.1.1-dev",
+  "version": "1.0.0",
   "license": "Apache-2.0",
   "type": "module",
   "description": "Starry webpage panel and middleware for DeepSeek Harness: browse Starry and inject character cards and worldbook entries through the host's durable channels",
