@@ -1,0 +1,309 @@
+import { createHash } from "node:crypto";
+import { request } from "node:http";
+
+const digest = /^[a-f0-9]{64}(?![\s\S])/;
+const componentHeader = "x-starry-workspace-components";
+const json = "application/json";
+const octets = "application/octet-stream";
+const root = "/api/workspace/v1/";
+export const editionRoleByteLimit = 32 << 20;
+
+export interface EditionHostIdentity {
+  origin: string;
+  workspaceId: string;
+  instanceId: string;
+  componentsDigest: string;
+}
+
+export interface EditionRegistration {
+  clientId: string;
+  credential: string;
+}
+
+export function isEditionClientId(value: unknown): value is string {
+  return typeof value === "string" && /^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}(?![\s\S])/.test(value);
+}
+
+export function isEditionRegistration(value: Record<string, unknown>): value is Record<string, unknown> & EditionRegistration {
+  return isEditionClientId(value.clientId) &&
+    typeof value.credential === "string" && /^[A-Za-z0-9_-]{43}(?![\s\S])/.test(value.credential);
+}
+
+export class EditionGrantRejected extends Error {
+  constructor() { super("Workspace Host rejected the edition read grant"); }
+}
+
+export class EditionHostUnavailable extends Error {
+  constructor() { super("无法连接本机资料库。请启动原 Workspace Host，再重试。"); }
+}
+
+export class EditionHostChanged extends Error {
+  constructor() { super("Workspace Host identity does not match pairing"); }
+}
+
+class EditionProjectionRejected extends Error {
+  constructor() { super("本机固定版无法组装为角色。请在原资料库核对角色版本。"); }
+}
+
+function sha(bytes: Uint8Array | string): string {
+  return createHash("sha256").update(bytes).digest("hex");
+}
+
+function object(value: unknown): Record<string, unknown> {
+  if (typeof value !== "object" || !value || Array.isArray(value)) throw new Error("Invalid Workspace Host response");
+  return value as Record<string, unknown>;
+}
+
+function decodeObject(bytes: Buffer): Record<string, unknown> {
+  try { return object(JSON.parse(new TextDecoder("utf-8", { fatal: true }).decode(bytes))); }
+  catch { throw new Error("Invalid Workspace Host response"); }
+}
+
+function canonical(value: unknown): string {
+  if (Array.isArray(value)) return `[${value.map(canonical).join(",")}]`;
+  if (value && typeof value === "object") {
+    const fields = object(value);
+    return `{${Object.keys(fields).sort().map(key => `${JSON.stringify(key)}:${canonical(fields[key])}`).join(",")}}`;
+  }
+  return JSON.stringify(value).replace(/[<>&\u2028\u2029]/gu, c => `\\u${c.charCodeAt(0).toString(16).padStart(4, "0")}`);
+}
+
+function validSecret(value: unknown): value is string {
+  return typeof value === "string" && /^[!-~]{1,256}$/.test(value);
+}
+
+export function normalizeEditionHost(host: EditionHostIdentity): Readonly<EditionHostIdentity> {
+  // Require literal spelling; URL parsing alone accepts hexadecimal and integer aliases.
+  const endpoint = typeof host.origin === "string" && /^http:\/\/(127\.0\.0\.1|\[::1\]):([1-9][0-9]{0,4})\/?$/.exec(host.origin);
+  const id = /^[A-Za-z0-9][A-Za-z0-9-]{0,127}$/;
+  if (!endpoint || Number(endpoint[2]) > 65535 || typeof host.workspaceId !== "string" || !id.test(host.workspaceId) ||
+      typeof host.instanceId !== "string" || !id.test(host.instanceId) || typeof host.componentsDigest !== "string" || !digest.test(host.componentsDigest)) {
+    throw new Error("An explicit literal loopback Workspace Host identity is required");
+  }
+  return Object.freeze({ origin: host.origin.replace(/\/$/, ""), workspaceId: host.workspaceId,
+    instanceId: host.instanceId, componentsDigest: host.componentsDigest });
+}
+
+/** Pairing is provided by the owner; grants are never in URLs or caller input to individual reads. */
+export class WorkspaceEditionReader {
+  readonly #host: Readonly<EditionHostIdentity>;
+  readonly #grant: string;
+
+  constructor(host: EditionHostIdentity, grant: string) {
+    this.#host = normalizeEditionHost(host);
+    if (!validSecret(grant)) throw new Error("An explicit Workspace read grant is required");
+    this.#grant = grant;
+  }
+
+  static async pair(host: EditionHostIdentity, ticket: string, signal?: AbortSignal): Promise<EditionRegistration & { grant: string }> {
+    const expected = normalizeEditionHost(host);
+    if (!validSecret(ticket)) throw new Error("Invalid Workspace pairing ticket");
+    await this.#identify(expected, signal);
+    const body = JSON.stringify({ ticket, workspace_id: expected.workspaceId,
+      instance_id: expected.instanceId, scope: "editionRead" });
+    const bytes = await this.#request(expected, "local-clients/pair", json, 64 << 10, signal, undefined, body);
+    const response = this.#verifiedIdentity(expected, bytes);
+    const grant = this.#readGrant(response);
+    const registration = { clientId: response.client_id, credential: response.credential };
+    if (!isEditionRegistration(registration)) {
+      throw new Error("Workspace Host did not issue a durable read registration");
+    }
+    return { ...registration, grant };
+  }
+
+  static async renew(host: EditionHostIdentity, registration: EditionRegistration, signal: AbortSignal): Promise<string> {
+    const expected = normalizeEditionHost(host);
+    await this.#identify(expected, signal);
+    const body = JSON.stringify({ client_id: registration.clientId, credential: registration.credential,
+      workspace_id: expected.workspaceId, instance_id: expected.instanceId });
+    const bytes = await this.#request(expected, "local-clients/renew", json, 64 << 10, signal, undefined, body, {
+      401: "本机角色库登记已失效，请向原资料库所有者申请新邀请并在 Harness 重新配对。",
+    });
+    const response = this.#verifiedIdentity(expected, bytes);
+    if (response.client_id !== registration.clientId) throw new Error("Workspace Host returned a different registration");
+    return this.#readGrant(response);
+  }
+
+  static #readGrant(response: Record<string, unknown>): string {
+    if (!Array.isArray(response.scopes) || response.scopes.length !== 1 || response.scopes[0] !== "editionRead" || !validSecret(response.grant)) {
+      throw new Error("Workspace Host did not issue a read-only pairing");
+    }
+    return response.grant;
+  }
+
+  static #verifiedIdentity(host: EditionHostIdentity, bytes: Buffer): Record<string, unknown> {
+    const identity = decodeObject(bytes);
+    if (identity.protocol !== "starry-workspace" || identity.version !== 1 ||
+        identity.workspace_id !== host.workspaceId || identity.instance_id !== host.instanceId ||
+        sha(canonical(object(identity.components))) !== host.componentsDigest) {
+      throw new EditionHostChanged();
+    }
+    return identity;
+  }
+
+  static async #identify(host: EditionHostIdentity, signal?: AbortSignal): Promise<void> {
+    try {
+      this.#verifiedIdentity(host, await this.#request(host, "identity", json, 64 << 10, signal));
+    } catch (error) {
+      if (signal?.aborted || error instanceof EditionHostUnavailable) throw error;
+      throw new EditionHostChanged();
+    }
+  }
+
+  async identify(signal?: AbortSignal): Promise<void> {
+    await WorkspaceEditionReader.#identify(this.#host, signal);
+  }
+
+  async assertRead(signal?: AbortSignal): Promise<void> {
+    await this.identify(signal);
+    const response = await WorkspaceEditionReader.#request(this.#host, "library/editions/authorization", json, 64 << 10,
+      signal, this.#grant, undefined, { 401: new EditionGrantRejected() });
+    if (decodeObject(response).authorized !== true) throw new Error("Workspace Host did not authorize edition reads");
+  }
+
+  async maintainReference(registration: EditionRegistration, action: "register" | "release", editionId: string,
+    referenceKey: string, signal: AbortSignal): Promise<void> {
+    if (!digest.test(editionId) || !/^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}(?![\s\S])/.test(referenceKey)) {
+      throw new Error("本机会话引用无效");
+    }
+    const host = this.#host;
+    await this.identify(signal);
+    const body = JSON.stringify({ client_id: registration.clientId, credential: registration.credential,
+      workspace_id: host.workspaceId, instance_id: host.instanceId, action, edition_id: editionId, reference_key: referenceKey });
+    const response = decodeObject(await WorkspaceEditionReader.#request(host, "local-clients/edition-reference", json, 64 << 10,
+      signal, undefined, body, {
+        401: "本机角色库登记已失效，请重新配对",
+        403: `本机角色库尚未授权维护会话引用。请由资料库所有者为登记 ${registration.clientId} 开启引用维护，然后重试。`,
+        404: "本机角色版本或引用服务不可用，请核对所选版本和 Workspace Host",
+      }));
+    if (response.edition_id !== editionId ||
+        (action === "register" ? response.kind !== "external" || response.reference_key !== referenceKey ||
+          response.client_key !== `dsh-local:${registration.clientId}` : response.released !== true)) {
+      throw new Error("Workspace Host 未确认本机会话引用");
+    }
+  }
+
+  async roles(after = "", signal?: AbortSignal): Promise<{ roles: { id: string; title: string }[]; next: string }> {
+    if (after && !digest.test(after)) throw new Error("Invalid installed role cursor");
+    await this.identify(signal);
+    const query = `kind=character&limit=25${after ? `&after=${after}` : ""}`;
+    const bytes = await WorkspaceEditionReader.#request(this.#host, `library/editions?${query}`, json, 128 << 10, signal, this.#grant);
+    const result = decodeObject(bytes);
+    const next = result.next_cursor;
+    if (!Array.isArray(result.items) || result.items.length > 25 || typeof next !== "string" ||
+        (next && (!digest.test(next) || next <= after))) throw new Error("Invalid installed role page");
+    let previous = after;
+    const roles = [];
+    for (const raw of result.items) {
+      const item = object(raw);
+      if (item.committed !== true || "status" in item || typeof item.last_check !== "string" ||
+          !["ready", "damaged", "unknown"].includes(item.last_check) ||
+          item.resource_type !== "character" || typeof item.edition_id !== "string" || !digest.test(item.edition_id) ||
+          item.edition_id <= previous || typeof item.title !== "string" || [...item.title].length > 256) {
+        throw new Error("Invalid installed role row");
+      }
+      previous = item.edition_id;
+      // Selecting a row still loads and verifies the edition. The index cannot
+      // assert that the current DSH consumer can run this payload graph.
+      if (item.last_check === "ready") roles.push({ id: item.edition_id, title: item.title });
+    }
+    if (next && (!result.items.length || next !== previous)) throw new Error("Invalid installed role cursor");
+    return { roles, next };
+  }
+
+  async role(edition: string, signal?: AbortSignal): Promise<Record<string, unknown>> {
+    if (!digest.test(edition)) throw new Error("Invalid edition digest");
+    await this.identify(signal);
+    const path = `library/editions/${edition}`;
+    try {
+      return decodeObject(await WorkspaceEditionReader.#request(this.#host,
+        `${path}/role`, json, editionRoleByteLimit, signal, this.#grant, undefined, {
+          400: new EditionProjectionRejected(),
+          404: new EditionProjectionRejected(),
+          413: "The saved edition exceeds the DSH role byte limit (32 MiB). 请选择符合容量的已安装版本。",
+        }));
+    } catch (error) {
+      if (!(error instanceof EditionProjectionRejected)) throw error;
+      let status: Record<string, unknown> | undefined;
+      try {
+        // Only an exact status from the original library can distinguish a
+        // bad graph from capacity-independent projection or transport errors.
+        await this.identify(signal);
+        status = decodeObject(await WorkspaceEditionReader.#request(this.#host,
+          path, json, 16 << 10, signal, this.#grant));
+      } catch (statusError) {
+        if (signal?.aborted || statusError instanceof EditionHostUnavailable ||
+            statusError instanceof EditionHostChanged) throw statusError;
+      }
+      if (status?.edition_id === edition) {
+        if (status.status === "missing") throw new Error("原资料库没有此固定版。请在原库安装同一版本，或在「对话配置 → 角色版本」明确选择另一个已安装版本。");
+        if (status.status === "pending") throw new Error("原资料库尚未完成此版本的安装。请等待安装提交后重试。");
+        if (status.status === "damaged") throw new Error("此固定版在原资料库中缺件或损坏。请由库管理员用同一版本的备份执行 `starry-cli device backup-repair`，再重试。");
+      }
+      throw error;
+    }
+  }
+
+  async blob(edition: string, hash: string, length: number, signal?: AbortSignal): Promise<Buffer> {
+    if (!digest.test(edition) || !digest.test(hash) || !Number.isSafeInteger(length) || length < 1 || length > 128 << 20) {
+      throw new Error("Invalid edition object address");
+    }
+    return await this.#checked(`library/editions/${edition}/blobs/${hash}`, hash, length, length, signal);
+  }
+
+  async #checked(path: string, expected: string, length: number, limit: number, signal?: AbortSignal): Promise<Buffer> {
+    await this.identify(signal);
+    const bytes = await WorkspaceEditionReader.#request(this.#host, path, octets, limit, signal, this.#grant);
+    if (bytes.length !== length || sha(bytes) !== expected) {
+      throw new Error("Workspace edition bytes failed verification");
+    }
+    return bytes;
+  }
+
+  static #request(host: EditionHostIdentity, path: string, contentType: string, limit: number,
+    signal?: AbortSignal, grant?: string, body?: string, errors?: Record<number, string | Error>): Promise<Buffer> {
+    return new Promise((resolve, reject) => {
+      const deadline = AbortSignal.timeout(30_000);
+      const abort = signal ? AbortSignal.any([deadline, signal]) : deadline;
+      const req = request(`${host.origin}${root}${path}`, {
+        method: body === undefined ? "GET" : "POST", agent: false, signal: abort,
+        headers: { accept: contentType, [componentHeader]: host.componentsDigest,
+          ...(grant === undefined ? {} : { authorization: `Bearer ${grant}` }),
+          ...(body === undefined ? {} : { "content-type": json, "content-length": Buffer.byteLength(body) }) },
+      }, res => {
+        const length = res.headers["content-length"];
+        if (res.statusCode !== 200 || res.headers[componentHeader] !== host.componentsDigest ||
+            res.headers["content-type"]?.split(";", 1)[0] !== contentType || res.headers["content-encoding"] ||
+            (length !== undefined && (!/^[0-9]+$/.test(length) || Number(length) > limit))) {
+          const message = res.statusCode === undefined || res.headers[componentHeader] !== host.componentsDigest
+            ? undefined : errors?.[res.statusCode];
+          reject(message instanceof Error ? message :
+            new Error(message ?? "Workspace Host rejected request or sent an invalid response"));
+          res.destroy();
+          return;
+        }
+        let size = 0;
+        const chunks: Buffer[] = [];
+        res.on("data", (chunk: Buffer) => {
+          size += chunk.length;
+          if (size > limit) {
+            reject(new Error("Workspace Host response exceeds its byte bound"));
+            res.destroy();
+            return;
+          }
+          chunks.push(chunk);
+        });
+        res.on("error", () => reject(new Error("Workspace Host response interrupted")));
+        res.on("end", () => {
+          if (!res.complete || (length !== undefined && size !== Number(length))) {
+            reject(new Error("Workspace Host response incomplete"));
+            return;
+          }
+          resolve(Buffer.concat(chunks, size));
+        });
+      });
+      req.on("error", () => reject(abort.aborted ? abort.reason : new EditionHostUnavailable()));
+      req.end(body);
+    });
+  }
+}
