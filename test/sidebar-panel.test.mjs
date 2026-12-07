@@ -2236,6 +2236,142 @@ test("web role starts are explicitly retired before a host request or navigation
   assert.equal(replies.length, count, "foreign requests are ignored");
 });
 
+test("only the trusted live Web document can confirm its opaque selection, without a native dialog", async () => {
+  const hooks = new Map();
+  let scope, cursor;
+  let now = Date.now();
+  class Clock extends Date { static now() { return now; } }
+  const fetches = [];
+  const installed = "a".repeat(64), next = "b".repeat(64), pairingId = "c".repeat(64);
+  const row = id => ({ id, title: "Native " + id, projectionValues: {
+    "starry.role": "Selected", "starry.role-appearance": { kind: "installed_role", id: installed, pairingId },
+  } });
+  let byId = { one: row("one"), two: row("two"), other: row("other") };
+  byId.other.projectionValues["starry.role-appearance"].pairingId = "d".repeat(64);
+  const preferences = new Map();
+  const store = snapshot => ({ getSnapshot: snapshot, subscribe: () => () => {} });
+  const api = loadClient(null, preferences, null, {
+    Date: Clock, document: { hidden: false, querySelector: () => ({}) }, crypto: webcrypto, accessBaseline: { owner: true },
+    setTimeout: (callback, delay) => setTimeout(callback, delay).unref(),
+    fetch: async (_, options) => {
+      const command = JSON.parse(options.body);
+      fetches.push(command);
+      if (command.action === "installed-match") return Response.json({ pairingId });
+      if (command.action === "start") {
+        return Response.json({ status: "prepared", installed: true, snapshotId: next,
+          titleAtSelection: "Verified target title", priorTitle: "Verified existing title" });
+      }
+      if (command.action === "apply") throw new Error("lost write response");
+      return Response.json({ status: "committed", sessionId: "two" });
+    },
+    react: {
+      createElement: (type, props, ...children) => ({ type, props: { ...props, children } }),
+      useState(initial) {
+        const i = cursor++, owner = scope;
+        if (!(i in owner)) owner[i] = typeof initial === "function" ? initial() : initial;
+        return [owner[i], value => { owner[i] = value; }];
+      },
+      useRef(initial) { return scope[cursor++] ||= { current: initial }; },
+      useEffect(effect) { const i = cursor++; if (!(i in scope)) scope[i] = effect(); },
+    },
+  });
+  const { registrations, pendingSettings, ctx } = registerClient(api);
+  pendingSettings.find(entry => entry.services.join() === "slots,sessions,uiWorkspace,layout,workspaces").apply({
+    sessions: { list: store(() => ({ ids: Object.keys(byId), byId })) },
+    workspaces: { list: store(() => ({ items: [], archivedSessionIds: [] })) },
+    uiWorkspace: { selection: store(() => ({ sessionId: "one" })) },
+  });
+  function render(name, type, props) {
+    if (!hooks.has(name)) hooks.set(name, []);
+    scope = hooks.get(name); cursor = 0;
+    return type(props);
+  }
+  const panel = () => render("panel", registrations.get("main:starry").renderer);
+  const origin = "https://dustarry.com";
+  let instance, result, preview, choices, capability;
+  function fromFrame(data, source = child, from = origin) {
+    api.listeners.get("message")({ origin: from, source, data });
+  }
+  const child = { postMessage(message) {
+    if (message.type === "starry.host.connect") {
+      instance = message.host.instanceId;
+      capability = message.host.roleUpdate;
+    }
+    if (message.type === "starry.role-update.result") result = message;
+    if (message.type === "starry.role-update.choices") choices = message;
+    if (message.type === "starry.role-update.preview") preview = message;
+    if (message.type === "starry.role-update.check") {
+      const reply = { ...message, type: "starry.role-update.live" };
+      fromFrame({ ...reply, nonce: "wrong" });
+      fromFrame(reply, {});
+      queueMicrotask(() => fromFrame(reply));
+    }
+  } };
+  const frame = findElement(panel(), node => node.type === "iframe");
+  frame.props.ref.current = { contentWindow: child };
+  frame.props.onLoad();
+  assert.equal(capability, undefined);
+  const proposalForDocument = () => ({ type: "starry.role-update.offer", version: 1, requestId: webcrypto.randomUUID(),
+    hostInstance: instance, workspaceId: "local-workspace", instanceId: "installing-host",
+    editionId: next, expiresAt: now + 120000 });
+  ctx.selected = "starry";
+  fromFrame(proposalForDocument());
+  assert.deepEqual(fetches, [], "embedding alone gives the page no session access");
+  findElement(panel(), node => node.props?.children === "允许此站点选版及显示会话标题").props.onClick();
+  findElement(panel(), node => node.type === "iframe").props.onLoad();
+  assert.equal(capability, "binding-v1");
+  const proposal = proposalForDocument();
+  ctx.selected = null;
+  fromFrame(proposal);
+  ctx.selected = "starry";
+  fromFrame(proposal, child, "https://other.example");
+  fromFrame(proposal, {});
+  fromFrame({ ...proposal, sourceId: "one" });
+  fromFrame({ ...proposal, hostInstance: "another-document" });
+  fromFrame({ ...proposal, expiresAt: now - 1 });
+  assert.deepEqual(fetches, []);
+  const tick = () => new Promise(setImmediate);
+  const step = (proposal, action, fields) => ({ type: `starry.role-update.${action}`, version: 1,
+    requestId: proposal.requestId, hostInstance: proposal.hostInstance, ...fields });
+  fromFrame(proposal);
+  await tick();
+  assert.deepEqual(Array.from(choices.choices, row => row.title), ["Native one", "Native two"]);
+  assert.ok(choices.choices.every(row => !("id" in row) && !("pairingId" in row)));
+  fromFrame(step(proposal, "select", { choice: "two" }));
+  fromFrame(step(proposal, "select", { choice: choices.choices[1].choice, sourceId: "one" }));
+  fromFrame(step(proposal, "confirm", { preview: choices.choices[1].choice }));
+  assert.equal(fetches.length, 1);
+  fromFrame(step(proposal, "select", { choice: choices.choices[1].choice }));
+  await tick();
+  assert.equal(fetches[1].sourceId, "two", "the Web cannot supply the native session");
+  assert.equal(fetches[1].webUpdate.priorEditionId, installed);
+  assert.equal(fetches[1].webUpdate.workspaceId, proposal.workspaceId);
+  assert.equal(preview.after, "Verified target title");
+  assert.equal(fetches.length, 2, "preview only");
+  const confirm = step(proposal, "confirm", { preview: preview.preview });
+  fromFrame(confirm, {});
+  fromFrame(confirm);
+  fromFrame(confirm);
+  await tick();
+  assert.deepEqual(fetches.slice(2), [{ action: "apply", requestId: fetches[1].requestId },
+    { action: "status", requestId: fetches[1].requestId }]);
+  assert.deepEqual(JSON.parse(JSON.stringify(result)), { type: "starry.role-update.result", version: 1,
+    requestId: proposal.requestId, hostInstance: instance, status: "committed" });
+  now += 2000;
+  fromFrame(proposal);
+  assert.equal(fetches.length, 4, "the same offer is not replayed");
+  const stale = proposalForDocument();
+  fromFrame(stale);
+  await tick();
+  fromFrame(step(stale, "select", { choice: choices.choices[1].choice }));
+  await tick();
+  findElement(panel(), node => node.type === "iframe").props.onLoad();
+  fromFrame(step(stale, "confirm", { preview: preview.preview }));
+  await tick();
+  assert.equal(fetches.at(-1).action, "cancel", "navigation cancels an unconfirmed preparation");
+  assert.equal(fetches.filter(command => command.action === "apply").length, 1);
+});
+
 test("desktop uses the supported native guest, while web keeps its iframe", () => {
   const api = loadClient("https://starry.example/", new Map(), {
     protocolVersion: 1,
@@ -2653,10 +2789,14 @@ test("native guest bootstraps its lease, preserves its page during OAuth, caches
   render();
   requestedOpen("javascript:alert(1)");
   assert.equal(new URL(url).hostname, "starry.example");
+  assert.match(guestRequestScript, /"instanceId":"approved-lease-1"/);
+  handlers.get("did-start-navigation")({ isMainFrame: true, isInPlace: false });
   url = "https://starry.example/web/auth-complete";
   profile = { ...profile, accountId: "", username: "" };
   timer();
   await new Promise(resolve => setImmediate(resolve));
+  assert.match(guestRequestScript, /"instanceId":"approved-lease-2"/,
+    "a same-origin document navigation invalidates the old guest handshake before dom-ready");
   assert.equal(storage.has("@starry/dsh-plugin/profile"), false);
   element.props.ref(null);
   cleanup();
@@ -2687,6 +2827,20 @@ test("native guest bootstraps its lease, preserves its page during OAuth, caches
   assert.equal(runInNewContext(mailboxScript, environment).length, 0);
   deliver({ type: "starry.device.editions-changed", version: 1 });
   assert.equal(runInNewContext(mailboxScript, environment)[0].type, "starry.device.editions-changed");
+  const offer = { type: "starry.role-update.offer", version: 1, requestId: webcrypto.randomUUID() };
+  deliver(offer, {});
+  deliver(offer, simulatedWindow, "https://another.example");
+  assert.equal(runInNewContext(mailboxScript, environment).length, 0);
+  deliver(offer);
+  assert.equal(runInNewContext(mailboxScript, environment)[0].requestId, offer.requestId);
+  for (const action of ["select", "confirm", "retry", "cancel", "more"]) {
+    const message = { ...offer, type: `starry.role-update.${action}` };
+    deliver(message, {}, "https://another.example");
+    deliver(message);
+    const commands = runInNewContext(mailboxScript, environment);
+    assert.equal(commands.length, 1);
+    assert.equal(commands[0].type, message.type);
+  }
   const waiting = runInNewContext(avatarScript, environment);
   expire();
   assert.equal(await waiting, null);
