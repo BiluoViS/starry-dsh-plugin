@@ -115,13 +115,13 @@ Content-Type: application/json      # 仅 resolve 需要；health / bindings 无
 }
 ```
 
-**注意这里没有 `messages`。** 全量历史不上线：历史内部的相对位置由宿主的会话日志拥有，引擎不需要看见对话就能完成「选择 + 排序 + 预算裁剪」。
+**HTTP 不接收结构化历史或快照。** HTTP 只解析公开字段；额外的 `messages`、`history`、`snapshot`、`request`、`worldInfo`、`localPrompt`、`localPreset` 不参与解析结果。快照资源、按消息分隔的扫描上下文与本地预设编译输入只走私有 worker；相应的 `placement` 和 `unplaced` 不在 HTTP 响应中。私有历史由宿主拥有，不随正常 Gateway 请求发送。
 
 - 字段全部可选。`characterCardId` 空/缺失 → 不返回角色卡；`worldbookIds` 空/缺失 → 不返回世界书条目；两者都空 = 空计划（`{card: null, entries: []}`），服务**不读任何资产**。
 - `characterCardId` / `worldbookIds` 中任一 id 未知 → **404**，服务**不得**回落到默认卡或默认世界书。静默替换会让「绑错了」看起来像「绑对了但没触发」。
 - `worldbookIds` **只接受复数数组**，没有单值字段（见 §2.1）。
   - **数组顺序不构成书级优先级**：它不决定整本世界书的取舍，也不参与分预算 —— 没有「按书切预算」这回事。
-  - 它**仅**是条目的摊平顺序：该顺序落到每个条目的 `sourceOrder` 上，而 `sourceOrder` 在准入比较器里排在倒数第二（见 §3.5），所以数组顺序只在条目 `insertion_order` 相同时作为 tie-break 生效。
+  - 它**仅**是条目的摊平顺序：准入后的响应在条目 `insertion_order` 相同时按该顺序排列。预算竞争由 `tier`、`budgetPriority` 与稳定运行身份等准入键决定，不使用摊平位置（见 §3.5）。
   - **服务侧硬约束**：必须严格按数组顺序确定性摊平。若用 map/set 迭代加载条目，`sourceOrder` 就会不稳定，同一组输入产出不同的注入顺序，而且不会报错 —— fail-open（§7）会把这种漂移静默掩盖掉。
 - `probe`：**本步新到的用户文本**，默认是关键词匹配的唯一扫描对象。缺省视为空串（此时只有常驻条目参与）。
   - **默认只扫 probe，不扫角色卡文本** —— 这一条是有代价的经验：Dart 匹配器把「空扫描源列表」理解为「扫全部来源」，所以若把角色卡描述预填进匹配上下文，卡里出现过的每个关键词都会在每一轮命中。曾在一组真实世界书资产上实测，一句「你好」拉进了 20 条条目。
@@ -129,6 +129,7 @@ Content-Type: application/json      # 仅 resolve 需要；health / bindings 无
 - `alreadyInjected`：已注入条目的去重排除集，元素形态 `"<book>:<uid>"`。**用 `uid`（条目身份）而不是 `key`（本次命中的关键词）** —— 同一条目被不同关键词命中会产生不同的 key，用 key 去重会重复注入同一条目。
   - Workspace/locator 形态的 `book` 是完整库限定 locator（例如 `local#worldbook/book-a` 或 `account#<hash>#worldbook/book-a`），两个库中同 ID 的世界书必须各自匹配和去重。显式 ID/文件适配器仍返回其请求的 book ID；`card:embedded` 保持原值。
   - 宿主把响应的 `book` 当不透明字符串保存并原样回传，不拆分、去库名或按 ID 归并。旧会话中已经保存的裸 ID token 不与新的 locator token 合并：它无法证明来自哪个库，升级后的下一次命中可能重新注入一次，之后按完整身份去重。
+- `alreadyInjectedContent`：可选的正文版本去重集，也是私有 worker 使用的字段。每个元素是紧凑 JSON 数组 `[book, uid, contentDigest]` **编码得到的字符串**；旧正文未知时摘要为 `null`，只排除同 book / uid。有此字段时（包括空数组）替代 `alreadyInjected`；每条仍返回的条目带 `contentDigest`。两种去重都发生在匹配和预算准入之后，不改变绑定、资料库访问权限或准入集合；被去重的条目不让出额度。
 - `budget` 可选 [two-way]：见 §3.5。缺失（其他宿主）→ 核心宽松处理，不裁注入。
 
 **请求体形态错误（类型不符、非 JSON、非对象、缺 body）→ 400，不是 500。** 空 body 也是 400 而不是「空请求」：200 + 空计划会和「什么都没绑」完全无法区分，把调用方的 bug 伪装成一个看起来合理的成功。
@@ -199,10 +200,10 @@ Starry 桌面网页会话的跨重启恢复是独立授权，不使用角色读�
 
 - **选择**：常驻条目无条件参与；其余按 `keys` / `secondaryKeys` / `selectiveLogic` 对扫描源做匹配（`caseSensitive`、`matchWholeWords` 均生效），另有一条恒开的词法召回通道兜底中文（见 §3.7）。
 - **级联（递归扫描）**：匹配器每轮会把命中条目的**正文**追加进扫描文本再匹配一遍，由**书级** `recursive_scanning` 开关控制，默认关闭（canonical 与 SillyTavern 一致）。世界书正文的相互引用可能扩大召回集合；是否启用应按明确预期验证。多本书绑定时取最宽松的深度；四个条目级递归开关见 §3.8。
-- **排序**：见 §3.5 的完整排序键链。
-- **裁剪**：见 §3.5 的预算准入。
+- **准入排序与响应顺序**：两者独立，见 §3.5。
+- **裁剪**：见 §3.5 的整条预算准入。
 
-**服务层不得自己实现匹配、排序或裁剪。** 这三件事只能来自 `starry_prompt_compiler`；服务层只做「按请求顺序摊平 → 调核心 → 应用去重 → 组装响应」。理由是实证的：旧的 Node mock 用 JS 重写了一套纯子串匹配，与 Dart 侧的 `matchWholeWords` / `selectiveLogic` 静默漂移 —— 同一份世界书两边命中结果不同，而 fail-open 会把不一致吞掉。
+**服务层不得自己实现匹配、预算优先级或裁剪。** 这些规则来自 `starry_prompt_compiler`；服务层按请求顺序摊平、调用核心，再对已准入条目恢复响应顺序、应用去重并组装响应。响应排序不改变准入集合。
 
 **服务层也不得读取 SillyTavern 方言字段做判断**（`key` / `order` / `weight` / `match*`）。所有外部格式一律先经 `starry_character_card_codec` 翻译成 Starry canonical，方向是「让 SillyTavern 转成 Starry」，不是「让 Starry 兼容 SillyTavern」。
 
@@ -227,41 +228,43 @@ Starry 桌面网页会话的跨重启恢复是独立授权，不使用角色读�
 
 ## 3.5 预算与裁剪
 
-**背景**：DSH 的压缩决策（pre-step 检查，`thresholdRatio=0.8` × contextWindow）只看 session 内容。旧的 `llm/stream` 改写路径上注入发生在 waterfall、不进 DSH 估算，所以注入曾是 DSH 的盲区：不会触发压缩，但真实占用 wire 上下文，可能把请求推出窗口导致 provider 溢出。
-
-> **现行架构下这个盲区消失**：注入内容作为会话事件进日志，`tokenMeter` 看得见、DSH 压缩原生接管。核心仍按下面的规则守注入预算（这是「一次注入多少」的准入闸门，与「会话整体何时压缩」是两件事），但它不再是唯一防线。
+核心负责「本次准入哪些世界书条目」，DSH 负责最终请求计费与会话压缩。注入经宿主的系统提示与持久消息通道进入上下文；单次注入额度与会话整体压缩策略分开计算。
 
 **budget 语义**：
-- `contextWindow`：模型上下文窗口（插件从 DSH 拿）
-- `currentEstimate`：DSH 对当前请求的估算（`ctx.tokenMeter.measure`，含 system+tools）
-- `injectRatio`：注入预算比例（插件配置，默认 0.7；用户可调）
-- `charsPerToken` / `blockOverhead` / `messageOverhead`：可选，token 估算常数；缺失时取 DSH 现规则默认值 `4 / 4 / 4`
+- `contextWindow`：宿主提供的模型上下文窗口。
+- `currentEstimate`：宿主提供的注入前请求估算；DSH 适配器读取 `ctx.tokenMeter.measure` 的 `totalTokens`。
+- `injectRatio`：注入预算比例，默认 `0.7`。HTTP 请求接受 `(0, 1]`。
+- `charsPerToken` / `blockOverhead` / `messageOverhead`：请求可携带的数值字段，默认 `4 / 4 / 4`；当前外部端点仍使用下面的固定计费口径，这些字段不改变条目成本。
+- DSH 适配器缺少可信窗口或估算时省略 `budget`；服务未收到预算时不施加这份注入子额度。
 
-**核心规则**：
+**外部注入份额**：
 ```
-可注入额度 = min(0.8 × contextWindow, injectRatio × contextWindow) − currentEstimate − 安全余量(5%)
-注入后估算 ≤ 额度上限；超了先按粗粒度顺序裁：世界书条目 → 角色卡段落 → 不注入
-（世界书条目内部按下面的完整排序键决定先后）
-```
-
-**世界书条目的准入 / 裁剪排序键（完整链）** —— Dart 核心 `world_info_budget_admission.dart` 的 `_compareWorldInfoBudgetPriority`：
-
-```
-mandatory → ignoreBudget → tier → injectionOrder → sourceOrder → id
+可注入额度 = max(0, floor(contextWindow × injectRatio) − currentEstimate)
+条目成本 = ceil(content.trim().length / 4) + 4
 ```
 
-- 前四级决定「谁更该留下」；**末两级（`sourceOrder` → `id`）才是多本世界书实际先后的决定者** —— 前面各级全部打平时，先后完全由 `sourceOrder` 定，再由 `id` 兜底保证全序（不留不确定性）。
-- `sourceOrder` 由 `prompt_execution_planner.dart` 赋值为 `1200 + 条目在摊平列表中的下标`；摊平顺序 = 服务按 `worldbookIds` 数组顺序加载条目的顺序（见 §2 的硬约束）。
-- `injectionOrder` 即条目的 `insertion_order`，**升序**生效（`world_info_matcher.dart` 有测试 `results sorted ascending by insertionOrder`）。
-- `tier` 三档 `low / normal / high`（另有 `mandatory`）：由 codec 入站层从 SillyTavern 的 `weight` 翻译而来（`>100` → high、`==100` → normal、`<100` → low），落在 canonical `extensions.budgetPolicy.tier`。无该来源的条目回落 `ignoreBudget ? high : normal` 二分。
-- **不要声称与 SillyTavern 一致**：Dart 核心里 `entryOrder`（承接 ST 的 `order` 展示序）与 `groupWeight` **不被任何比较器读取**，真正生效的是升序的 `insertionOrder`；而 ST 的 `order` 是降序。二者的换算在 codec 入站层完成（`insertion_order = -order`），照搬 ST 的直觉去读 canonical 会得出相反的先后。
-- token 估算口径**由请求体给定，不写死在核心里**：`budget.charsPerToken` / `budget.blockOverhead` / `budget.messageOverhead`，缺失时取 DSH 现规则默认值 `chars/4 + 每块 4 + 每消息 4`。核心必须与宿主的 token 口径一致 —— 换宿主就要换口径，所以这三个常数是**数据**而不是实现里的字面量。核心按此口径复刻，裁剪即权威，无需事后检查、无需重发。
-- 裁剪是**正常输出**（`trimmed: true/false` 只作日志），不是错误。
-- 偏差穿透尾部风险：provider 报溢出 → DSH 自带恢复路径（pruner → compact → retry）兜底，插件不掺和。
+`length` 按 Dart 字符串的 UTF-16 code units 计数。正文保持原文与空白，不执行宏或正则，不把标题计入条目成本。服务把可注入额度作为 `percent: 1`、`capTokens: availableTokens` 的世界书子额度，不再叠加窗口上限比例或安全折扣。公开客户端函数 `availableInjectionTokens` 计算同一额度；DSH 生产接缝透传预算输入，不调用该函数二次扣减。
+
+额度只决定本次世界书条目的整条保留或整条拒绝，不裁短正文，不按预算裁剪角色卡段落。`ignoreBudget` 绕过这份注入子额度；`mandatory` 是分配等级，不是保证保留，放不下时仍可整条拒绝。拒绝条目是正常结果，响应没有 `trimmed` 字段。
+
+**准入排序**由 Dart 核心 `WorldInfoBudgetAdmissionService.admitCandidates` 的 `_compareCompiledPriority` 决定。外部端点明确选择 `injectionAllowance`：
+
+```
+ignoreBudget 优先 → tier（mandatory / high / normal / low）
+→ budgetPriority 降序 → unitId 升序
+```
+
+- `budgetPriority` 与位置独立；同等级同优先级的预算平手按稳定 `unitId` 决定，不按请求书顺序、源位置、关键词发现顺序或 `insertionOrder` 决定。
+- 运行身份由宿主书 ID 和条目 UID 确定；响应仍使用原 `book` / `uid`。不能把摘要字典序解释成作者展示优先级。
+- 准入后，服务的 `_inInjectionOrder` 按 `injectionOrder` 升序、源摊平位置升序恢复响应顺序。源位置是请求书顺序及书内条目顺序；此排序只改变展示，不重新分配额度。
+- `tier` 来自 canonical `extensions.budgetPolicy.tier`；未提供有效等级时按 `ignoreBudget ? high : normal` 取值。SillyTavern 的字段映射由 codec 完成，canonical 位置与预算优先级不能互相替代。
+- Starry 完整模型链使用 `requiredContext`：required retention 额外优先，必选超限报错，`ignoreBudget` 只绕过世界书子额度、仍计入全局预算。外部份额模式不比较 required retention，不能用于替代完整模型链。
+
+**最终模型预算由执行宿主检查。** 单次注入份额不是会话总预算、输出预留或压缩阈值；宿主仍须计入角色卡、系统提示、工具、历史与其他上下文。Starry 完整模型链和外部端点的责任边界见主仓 `docs/contracts/domain-prompt-runtime-v1.md`。
 
 ## 3.6 注入位置与深度位
 
-**语义收窄，必须明说**：历史内部的相对位置由宿主的会话日志拥有，本端点不把条目插到历史中间任意深度。条目之间的先后顺序仍由引擎的排序键决定（= 宿主的追加顺序）。
+**语义收窄，必须明说**：历史内部的相对位置由宿主的会话日志拥有，本端点不把条目插到历史中间任意深度。已准入条目之间的先后按 §3.5 的响应排序决定，宿主按此顺序追加；预算优先级不决定追加顺序。
 
 > **不要误读为「Starry 不支持深度注入」**。深度位是 Starry canonical 的一等概念：`docs/prompt_session_field_mapping_matrix.md` §5 把 `depth` / `position` / `role` 全部列为 **P1 runtime**，§9 要求 P1 runtime 字段强类型、可持久化、可同步；导入层会完整保留 `depth`，`WorldbookEntry` / `WorldInfoEntry` 也都带该字段。
 >
@@ -287,7 +290,7 @@ mandatory → ignoreBudget → tier → injectionOrder → sourceOrder → id
 
 这类条目**根本不进候选**，所以再怎么调排序键都看不到它 —— 必须改召回。
 
-**机制**：CJK 按相邻二字 bigram 切、ASCII 按词切并小写化，标准 Okapi BM25（`k1=1.2`、`b=0.75`）打分。选 bigram 而非词典分词是为守住 compiler 的 no-I/O / 无依赖约束，且 bigram 对「陆离的父亲 ⊃ 父亲」这类子串关系天然友好。不用 BM25+/BM25F：长文档惩罚与字段权重已由 §3.5 的 `tier` / `insertionOrder` 表达，重复建模会与排序键链打架。IDF 语料 = **本次请求摊平后的条目集合**，不跨请求缓存，故 §6 的逐字节确定性不受影响。
+**机制**：CJK 按相邻二字 bigram 切、ASCII 按词切并小写化，标准 Okapi BM25（`k1=1.2`、`b=0.75`）打分。选 bigram 而非词典分词是为守住 compiler 的 no-I/O / 无依赖约束，且 bigram 对「陆离的父亲 ⊃ 父亲」这类子串关系天然友好。召回分数用于候选资格；候选进入预算竞争后，取舍按 §3.5 的 `tier`、`budgetPriority` 等准入键决定，`insertionOrder` 只决定呈现位置。IDF 语料 = **本次请求摊平后的条目集合**，不跨请求缓存，故 §6 的逐字节确定性不受影响。
 
 **与硬触发并行，不替代**：作者显式写下的 key 精确命中的语义不变（命中即 `keyword`，不会被改判成召回）；召回只在硬触发轮次结束、常驻补齐之前**追加**候选，之后照走 `selectiveLogic`、§3.5 排序键链与预算准入。
 
@@ -319,7 +322,7 @@ BM25 分数**跨 query 不可比**，任何能挡住 4.228 的阈值同时会挡
 | 台被拆了吗 → 键 `台` | 命中 ✅ | **不命中** | **不命中** |
 | 风切台是什么 → 同条目长键 | 命中 ✅ | **硬触发失效**，仅召回兜回 | 命中 ✅ |
 
-三者都是取舍而非修复：`matchWholeWords` 的 CJK 分支实为「key 须被标点或字符串边界包围」，中文句中几乎不成立，且该标志是**条目级**，会连带打断同条目的长键；删 key 则直接丢正常用法（bigram 下 `台被/被拆` 与 `风切/切台` 无共享 token，召回也兜不住）。**现状选择保留误召回**：其代价是多注入一条低 `order` 设定（预算紧时先被裁），而另两条造成漏召回——用户问了却没有上下文，更糟。⚠️ 该结论随资产库增长需复评：误召回会占用预算配额，挤出本应注入的条目。
+三者都是取舍而非修复：`matchWholeWords` 的 CJK 分支实为「key 须被标点或字符串边界包围」，中文句中几乎不成立，且该标志是**条目级**，会连带打断同条目的长键；删 key 则直接丢正常用法（bigram 下 `台被/被拆` 与 `风切/切台` 无共享 token，召回也兜不住）。**现状选择保留误召回**：其代价是多注入一条设定（预算紧时由其 `tier` 和 `budgetPriority` 等准入键决定取舍），而另两条造成漏召回——用户问了却没有上下文，更糟。⚠️ 该结论随资产库增长需复评：误召回会占用预算配额，挤出本应注入的条目。
 
 因为只有作者知道 `台` 该不该命中 `台灯`，入站层**只告警不修改**（`starry_character_card_codec` 对纯 CJK 单字 key 产生 `Note:` 级告警，指明条目并说明 `matchWholeWords` 的连带代价）。阈值取 1 字：2 字键（`队长`）实测无误召回，扩到 2 只会产生噪声。
 
@@ -444,11 +447,11 @@ app 侧记录授权清单（pluginId ↔ 时间），UI 可查、可一键撤销
   - 段落顺序：`systemPrompt`（裸文本，无标题）→ `你将扮演「name」。` → 角色描述 / 性格 / 场景 / 对话示例 / 角色提示 → **重要指令**（`post_history_instructions`，恒在最后）。
   - **空字段不产生裸标题**：一个只有 `【场景】` 却没有正文的段落，在模型读来是「请自行编一个场景」。
   - `{{char}}` / `{{user}}` 等占位符**原样保留**，由宿主适配层消毒（见 §8）。服务侧再处理一遍会造成重复替换并可能破坏卡文本。
-- `entries` 恒为数组（可以为空），顺序即注入顺序，由 §3.5 的排序键链决定。
+- `entries` 恒为数组（可以为空）；已准入条目的响应顺序即注入顺序，按 §3.5 的 `injectionOrder` 和源摊平位置排列，不是预算优先级顺序。
 - `uid` 是条目在本书内的身份，与 `book` 一起构成去重 token。**恒为字符串**，即使看起来像数字（`"3"`）——手写世界书用的是 `"intro-a"` 这类 slug，所以身份是自由文本，宿主必须按文本比较，不得解析成数字（否则不同条目会被并成一个）。
   - **必须稳定**：同一条目在同一份资产的多次解析里必须得到同一个 `uid`。这不是洁癖——`uid` 是去重身份，一个每次解析都变的 `uid` 会让同一条目每轮都"看起来是新的"，于是**永久重复注入**。ST V2 的 `character_book` 条目**根本没有 `uid` 字段**（对象形式的世界书则以 map key 作 uid），所以缺省是常态而非边缘情况；入站层按「map key → 位置下标」补齐，且不覆盖已有 `uid`、不与已占用的 `uid` 撞号。
   - 补号用**位置**而不是内容哈希：改一条正文不应改变它的身份，否则等于让它重新注入一次。同理，导入侧补号**不能用随机 UUID**：外部资产会被反复解析，每次换一个新身份等于绕过去重。随机 UUID 只用于「app 内新建 / 复制条目」这一种没有源身份可保留的场景。
-- 卡内嵌世界书（ST 的 `character_book`）的 `book` 值恒为 `card:embedded`。它随卡隐式绑定，宿主永远不会在 `worldbookIds` 里点名它；漏加载会静默丢掉作者认为与角色不可分割的那部分设定。它排在 `worldbookIds` 之前，因此平手时优先于共享书。
+- 卡内嵌世界书（ST 的 `character_book`）的 `book` 值恒为 `card:embedded`。它随卡隐式绑定，宿主永远不会在 `worldbookIds` 里点名它；漏加载会静默丢掉作者认为与角色不可分割的那部分设定。它在摊平列表中排在 `worldbookIds` 之前，因此已准入条目的 `insertionOrder` 相同时在响应中领先共享书；这不赋予额外预算优先级。
 - `key` 是**本次命中的关键词，可以缺省** —— 常驻条目没有命中任何关键词，故不带该字段。它是展示用信息，**永远不是身份**；去重一律用 `uid`（同一条目下一轮可能由另一个关键词命中）。
 - `insertionOrder` 是条目的 canonical `insertion_order`，**升序**生效，**可以为负**（ST 的 `order` 在入站层取反）。
 - `outcome` 为 `"noBinding" | "resolved"`，回答「为什么是空的」。`entries` 为空有两种完全不同的成因：**该工作区什么都没绑**（配置状态，值得在诊断行里说出来），或**绑了但本轮没有条目命中**（正常运作）。缺少该字段时宿主报「无注入」说不清是哪一种 —— 一个从未配置过的绑定看起来和一个正常工作的一模一样，而宿主正是唯一能把这句话说给用户听的一侧。`card` 为 `null` 且 `entries` 为空时尤其需要它。宿主**不得**据此分支注入逻辑：它只用于状态展示与诊断，注入与否仍只看 `card` / `entries`。

@@ -41,7 +41,7 @@ import { builtCoreSource } from "../scripts/core-source.mjs";
 import { writeHttpSeamAssets } from "./http-seam-assets.mjs";
 
 import { apply } from "../lib/dsh/index.js";
-import { RESOLVE_INJECTIONS_PATH } from "../lib/client/index.js";
+import { availableInjectionTokens, resolveInjections, RESOLVE_INJECTIONS_PATH } from "../lib/client/index.js";
 
 const PORT = 44905;
 const API_KEY = "k-93-seams";
@@ -586,4 +586,21 @@ test("an explicitly pending legacy role cannot continue as an ordinary model tur
   const messages = [userMessage("继续")];
   const decision = await seams.get("agent/pre-step")({ agent, messages }, async () => ({ kind: "enter", messages }));
   assert.deepEqual(decision, { kind: "reject" });
+});
+
+test("public allowance agrees with real HTTP exact-fit admission", async () => {
+  const options = { baseUrl: `http://127.0.0.1:${PORT}`, apiKey: API_KEY, timeoutMs: 10_000 };
+  const request = { worldbookIds: ["atlas-observatory"], probe: "" };
+  const baseline = await resolveInjections(request, options);
+  assert.ok(baseline && "entries" in baseline, JSON.stringify(baseline));
+  assert.equal(baseline.entries.length, 1);
+  const entry = baseline.entries[0];
+  const cost = Math.ceil(entry.content.trim().length / 4) + 4;
+  for (const remaining of [cost, cost - 1, 0]) {
+    const budget = { contextWindow: 1000, currentEstimate: 900 - remaining, injectRatio: 0.9 };
+    assert.equal(availableInjectionTokens(budget.contextWindow, budget.currentEstimate, budget.injectRatio), remaining);
+    const result = await resolveInjections({ ...request, budget }, options);
+    assert.ok(result && "entries" in result, JSON.stringify(result));
+    assert.deepEqual(result.entries, remaining === cost ? [entry] : []);
+  }
 });
