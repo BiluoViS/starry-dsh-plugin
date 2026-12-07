@@ -1,7 +1,7 @@
 import { execFileSync } from "node:child_process";
 import { createHash } from "node:crypto";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
-import { join, resolve } from "node:path";
+import { existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, renameSync, rmSync, writeFileSync } from "node:fs";
+import { basename, dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 
 const root = fileURLToPath(new URL("../", import.meta.url));
@@ -30,14 +30,39 @@ function git(args, cwd) {
   return execFileSync("git", args, { cwd, encoding: "utf8", stdio: ["ignore", "pipe", "inherit"] }).trim();
 }
 
-function verifySources(directory, packages) {
+export function verifyPinnedSources(directory, packages) {
+  const canonical = realpathSync(directory);
   for (const [name, source] of Object.entries(packages)) {
-    const packageDir = join(directory, name);
-    if (git(["rev-parse", "HEAD"], packageDir) !== source.ref) {
+    const packageDir = join(canonical, name);
+    if (realpathSync(packageDir) !== packageDir ||
+        realpathSync(git(["rev-parse", "--show-toplevel"], packageDir)) !== packageDir ||
+        git(["rev-parse", "HEAD"], packageDir) !== source.ref) {
       throw new Error(`Cached ${name} does not match its pinned Git commit`);
     }
-    if (git(["status", "--porcelain", "--untracked-files=no"], packageDir)) {
-      throw new Error(`Cached ${name} has modified tracked files; remove this core cache before rebuilding`);
+    const changes = git(["status", "--porcelain=v1", "-z", "--untracked-files=all",
+      "--ignored=matching"], packageDir).split("\0").filter(Boolean);
+    const generated = new Set([".dart_tool/", "pubspec.lock",
+      ...(name === "starry_injection_service" ? ["pubspec_overrides.yaml"] : [])]);
+    for (const change of changes) {
+      const path = change.slice(3);
+      const kind = change.slice(0, 2);
+      if ((kind !== "??" && kind !== "!!") || !generated.has(path) ||
+          lstatSync(join(packageDir, path.replace(/\/$/, ""))).isSymbolicLink()) {
+        throw new Error(`Cached ${name} contains files outside the pinned source and generated dependency state; remove this core cache before rebuilding`);
+      }
+    }
+  }
+}
+
+export function verifyResolvedCoreSources(configUrl, packages) {
+  const service = dirname(dirname(fileURLToPath(configUrl)));
+  for (const name of packageNames) {
+    const [pkg, extra] = packages.filter(row => row.name === name);
+    const actual = pkg && fileURLToPath(new URL(pkg.rootUri, configUrl));
+    const expected = join(dirname(service), name);
+    if (!actual || extra || basename(service) !== "starry_injection_service" ||
+        realpathSync(actual) !== realpathSync(expected) || pkg.packageUri !== "lib/") {
+      throw new Error(`Dart resolved ${name} outside the pinned core source graph`);
     }
   }
 }
@@ -66,13 +91,13 @@ export function prepareCoreSource(localSource) {
         git(["fetch", "--quiet", "--depth=1", source.url, source.ref], packageDir);
         git(["checkout", "--quiet", "--detach", "FETCH_HEAD"], packageDir);
       }
-      verifySources(staging, packages);
+      verifyPinnedSources(staging, packages);
       renameSync(staging, directory);
     } finally {
       rmSync(staging, { recursive: true, force: true });
     }
   }
-  verifySources(directory, packages);
+  verifyPinnedSources(directory, packages);
   const service = join(directory, "starry_injection_service");
   const overrides = "dependency_overrides:\n" + packageNames
     .filter(name => name !== "starry_injection_service")

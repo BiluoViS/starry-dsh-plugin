@@ -226,7 +226,8 @@ DSH 内，同样必须由脱离当前进程组的 helper 完成退出与重新�
 ## 5. 修改与验证
 
 默认构建按 `core-source.json` 的固定 Git 提交获取四个 Dart 包，缓存仅在
-`.dart_tool/core-sources/`。缓存必须匹配提交且没有已跟踪文件改动。
+`.dart_tool/core-sources/`。缓存必须匹配提交，仅允许明确的 Dart 生成状态；
+编译前再核对 Dart 实际解析的四个本地路径都指向这批固定提交。
 缓存内的服务覆盖文件将传递依赖指向同批固定提交的克隆；不读取外部同级仓库。
 本地联调须在本地服务启用 `pubspec_overrides.yaml`，显式运行
 `npm run build -- --source ../starry_injection_service`。测试使用最近一次构建选定的
@@ -235,6 +236,7 @@ DSH 内，同样必须由脱离当前进程组的 helper 完成退出与重新�
 更新来源时核对各包及下游 Git ref，按 compiler → entities → codec → service
 发布；依赖的 Git 提交必须已可公开获取。
 
+打包校验 Worker 清单与固定提交一致。生产 Worker 线程须从同一固定版读取角色和启用的世界书条目，拒绝子集、异版及混入账号的请求。
 ```bash
 npm run build
 npm run lint
