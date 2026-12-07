@@ -1,6 +1,8 @@
 import type { Context } from "@deepseek-ai/cordis";
 import { dirname, join } from "node:path";
 import { readFile } from "node:fs/promises";
+import { DeviceSkillFiles } from "./device-skill-files.js";
+import type { DeviceRoleStep, DeviceRoleRuntime } from "./device-role-runtime.js";
 import type { FrozenRoleStep, LocalRoleRuntime } from "./local-runtime.js";
 import { hostedSkillPaths, textList, type BoundSkill } from "./skill-package.js";
 import type { ConversationRole } from "./role.js";
@@ -39,13 +41,25 @@ interface SkillContext extends Context {
   }): () => void };
 }
 
+interface SkillMountSource {
+  id: string;
+  skills: BoundSkill[];
+  signal: AbortSignal;
+  directory(skill: BoundSkill): string | Promise<string>;
+  assertFrozen(): void | Promise<void>;
+  assertSelected(): void;
+  authorize(): Promise<void>;
+  disposeFiles?(): Promise<void>;
+}
+
 export type HostImporter = (specifier: string) => Promise<any>;
 
 /** Adapt fixed packages into the host registry; parsing, discovery and calls remain native DSH behavior. */
 export class NativeSkills {
-  private mounts = new Map<object, { id: string; role: ConversationRole; scope: { dispose(): Promise<void> };
-    always: Definition[]; definitions: Definition[]; toolState: string; unavailable: UnavailableRoleSkill[] }>();
+  private mounts = new Map<object, { id: string; beforeRender(): Promise<void>; scope: { dispose(): Promise<void> };
+    always: Definition[]; definitions: Definition[]; byBinding: Map<string, Definition>; toolState: string; unavailable: UnavailableRoleSkill[] }>();
   private pending = new Map<object, Promise<Definition[]>>();
+  private readonly generation = new WeakMap<object, number>();
   private disposed = false;
   private modules: Promise<any[]> | undefined;
   private cliDisposer: (() => void) | undefined;
@@ -172,6 +186,21 @@ export class NativeSkills {
     }
   }
 
+  configuredDevice(step: DeviceRoleStep, agent?: object): ConfiguredSkill[] {
+    const active = agent && this.mounts.get(agent);
+    const mount = active && active.id === `device:${step.role.pairingId}:${step.role.editionId}` ? active : undefined;
+    return step.graph.skills.map(skill => {
+      const missing = agent && skill.enabled ? this.missingTools(skill, agent) : [];
+      const definition = skill.enabled && !missing.length ? mount?.byBinding.get(skill.id) : undefined;
+      const unavailable = mount?.unavailable.find(item => item.id === skill.id);
+      return { name: definition?.name ?? String(skill.skill_snapshot.display_name ?? skill.skill_id),
+        description: definition?.description ?? skill.purpose, source: "role", activation: skill.activation,
+        enabled: skill.enabled, mounted: Boolean(definition), ...(definition ? { path: definition.path } : {
+          reason: !skill.enabled ? "绑定已停用" : unavailable?.reason ?? (missing.length ? `缺少工具：${missing.join("、")}` : "尚未挂载"),
+        }) };
+    });
+  }
+
   async mount(agent: object, step: FrozenRoleStep, runtime: LocalRoleRuntime): Promise<Definition[]> {
     runtime.assertStep(step);
     const previous = this.mounts.get(agent);
@@ -197,6 +226,36 @@ export class NativeSkills {
     return staged.always;
   }
 
+  /** Mount only verified bytes from this agent's selected fixed device edition. */
+  async mountDevice(agent: object, step: DeviceRoleStep, runtime: DeviceRoleRuntime,
+    assertSelected: () => void): Promise<Definition[]> {
+    const generation = this.generation.get(agent) ?? 0;
+    const assertCurrent = () => {
+      step.signal.throwIfAborted();
+      if (this.disposed || (this.generation.get(agent) ?? 0) !== generation) throw new Error("Skill 挂载已经取消");
+      assertSelected();
+    };
+    const check = async () => { await runtime.assertStep(step); assertCurrent(); };
+    const previous = this.pending.get(agent);
+    const mount = async () => {
+      if (previous) await previous.catch(() => undefined);
+      await check();
+      const files = new DeviceSkillFiles();
+      const staged = await this.stageSource(agent, {
+        id: `device:${step.role.pairingId}:${step.role.editionId}`, skills: step.graph.skills,
+        signal: step.signal, directory: skill => files.directory(skill), disposeFiles: () => files.dispose(),
+        assertFrozen: check, assertSelected: assertCurrent,
+        authorize: async () => { await runtime.beginStep(step.role, step.signal); await check(); },
+      });
+      try { await check(); await staged.activate(); return staged.always; }
+      finally { await staged.dispose(); }
+    };
+    const task = mount();
+    this.pending.set(agent, task);
+    try { return await task; }
+    finally { if (this.pending.get(agent) === task) this.pending.delete(agent); }
+  }
+
   /** Parse and register the next catalog while the old selection still owns invocation. */
   async stage(agent: object, step: FrozenRoleStep, runtime: LocalRoleRuntime): Promise<{
     always: Definition[];
@@ -204,8 +263,16 @@ export class NativeSkills {
     activate(): Promise<void>;
     dispose(): Promise<void>;
   }> {
-    runtime.assertStep(step);
-    const bindings = (step.graph.skills ?? []).filter(skill => skill.enabled);
+    return this.stageSource(agent, {
+      id: step.role.snapshot.id, skills: step.graph.skills, signal: step.authorization.signal,
+      directory: skill => runtime.skillDirectory(step, skill.id), assertFrozen: () => runtime.assertStep(step),
+      assertSelected: () => this.assertSelected(agent, step.role), authorize: async () => { await runtime.beginStep(step.role); },
+    });
+  }
+
+  private async stageSource(agent: object, source: SkillMountSource) {
+    await source.assertFrozen();
+    const bindings = (source.skills ?? []).filter(skill => skill.enabled);
     const reportCleanup = (error: unknown) => this.ctx.logger.warn(`starry: Skill scope cleanup: ${String(error)}`);
     if (!bindings.length) return { always: [], unavailable: [], activate: () => this.remove(agent).catch(reportCleanup), dispose: async () => {} };
     const toolState = this.toolState(bindings, agent);
@@ -217,11 +284,13 @@ export class NativeSkills {
     const scope = createScope(this.ctx, agent);
     try {
       const scoped = scope.ctx as SkillContext;
+      if (source.disposeFiles) scoped.effect(() => () => source.disposeFiles!());
       const lifecycle = new AbortController();
       scoped.effect(() => () => lifecycle.abort());
       const parser = new FileSystemSkillProvider(scoped, {
         signal: lifecycle.signal, invalidate: () => undefined,
       }, { providerName: provider, includeDefaultRoots: false, watch: false });
+      scoped.effect(() => () => parser.dispose());
       const definitions = new Map<string, { skill: BoundSkill; definition: Definition }>();
       const unavailable: UnavailableRoleSkill[] = [];
       for (const skill of bindings) {
@@ -232,9 +301,13 @@ export class NativeSkills {
           if (skill.required) throw new Error(`必要 Skill「${name}」${reason}`);
           unavailable.push({ id: skill.id, name, reason });
         };
-        const directory = runtime.skillDirectory(step, skill.id);
+        if (source.disposeFiles) {
+           const missing = this.missingTools(skill, agent);
+           if (missing.length) { skip(`需要当前会话未提供的工具：${missing.join("、")}`); continue; }
+         }
+         const directory = await source.directory(skill);
         const candidate = { source: "bundled", locator: { path: join(directory, "SKILL.md"), directory } };
-        const parsed = await parser.get(candidate, { signal: step.authorization.signal });
+        const parsed = await parser.get(candidate, { signal: source.signal });
         if (!parsed) { skip("的 SKILL.md 无法由 DSH 解析"); continue; }
         const missing = this.missingTools(skill, agent);
         if (missing.length) { skip(`需要当前会话未提供的工具：${missing.join("、")}`); continue; }
@@ -265,10 +338,10 @@ export class NativeSkills {
         name: provider,
         list: async () => {
           if (!active()) return { candidates: [], complete: false };
-          this.assertSelected(agent, step.role);
-          await runtime.beginStep(step.role);
+          source.assertSelected();
+          await source.authorize();
           if (!active()) return { candidates: [], complete: false };
-          this.assertSelected(agent, step.role);
+          source.assertSelected();
           return { candidates: candidates.filter(candidate => {
             const binding = definitions.get(candidate.locator)!.skill;
             return this.missingTools(binding, agent).length === 0;
@@ -276,10 +349,10 @@ export class NativeSkills {
         },
         get: async candidate => {
           if (!active()) return undefined;
-          this.assertSelected(agent, step.role);
-          await runtime.beginStep(step.role);
+          source.assertSelected();
+          await source.authorize();
           if (!active()) return undefined;
-          this.assertSelected(agent, step.role);
+          source.assertSelected();
           const item = definitions.get(candidate.locator);
           if (!item) return undefined;
           const missing = this.missingTools(item.skill, agent);
@@ -287,7 +360,7 @@ export class NativeSkills {
           return item.definition;
         },
       }));
-      runtime.assertStep(step);
+      await source.assertFrozen();
       if (toolState !== this.toolState(bindings, agent)) throw new Error("Skill 工具权限在准备期间已变化，请重试");
       if (this.disposed) throw new Error("DSH Skill 服务已停用");
       const always = [...definitions.values()].filter(item => item.skill.activation === "always")
@@ -295,13 +368,23 @@ export class NativeSkills {
       let activated = false;
       return { always, unavailable, dispose: async () => { if (!activated) await scope.dispose(); }, activate: async () => {
         const previous = this.mounts.get(agent);
-        this.mounts.set(agent, { id: step.role.snapshot.id, role: step.role, scope, always, toolState, unavailable,
-          definitions: [...definitions.values()].map(item => item.definition) });
+        source.signal.throwIfAborted();
+        this.mounts.set(agent, { id: source.id, beforeRender: async () => {
+          if (source.disposeFiles) {
+            await source.authorize();
+            if (toolState !== this.toolState(bindings, agent)) throw new Error("Skill 工具权限已变化，请重试");
+          }
+          source.assertSelected();
+        }, scope, always, toolState, unavailable,
+          definitions: [...definitions.values()].map(item => item.definition),
+           byBinding: new Map([...definitions.values()].map(item => [item.skill.id, item.definition])) });
         activated = true;
-        step.authorization.signal.addEventListener("abort", () => {
+        const abort = () => {
           if (!active()) return;
           void this.remove(agent).catch(reportCleanup);
-        }, { once: true });
+        };
+        source.signal.addEventListener("abort", abort, { once: true });
+        scoped.effect(() => () => source.signal.removeEventListener("abort", abort));
         await previous?.scope.dispose().catch(reportCleanup);
       } };
     } catch (error) {
@@ -313,12 +396,14 @@ export class NativeSkills {
   async renderAlways(agent: object): Promise<{ name: string; text: string }[]> {
     const mount = this.mounts.get(agent);
     if (!mount?.always.length) return [];
-    this.assertSelected(agent, mount.role);
     const [, , { renderSkillContent }] = await this.modules!;
+    await mount.beforeRender();
+    if (this.mounts.get(agent) !== mount) throw new Error("会话角色已变化，请重试");
     return mount.always.map(skill => ({ name: skill.name, text: renderSkillContent(skill) }));
   }
 
   async remove(agent: object): Promise<void> {
+    this.generation.set(agent, (this.generation.get(agent) ?? 0) + 1);
     const mount = this.mounts.get(agent);
     if (!mount) return;
     this.mounts.delete(agent);
