@@ -43,8 +43,6 @@ window.__ModuleLoader__.load({
     var PROFILE_CACHE_KEY = "@starry/dsh-plugin/profile";
     var ROLE_PANEL = "starry-character";
     var CONFIG_PANEL = "starry-conversation-config";
-    var rolePageEntry = null;
-    var rolePageListeners = new Set();
     var configPageEntry = null;
     var configPageListeners = new Set();
     var pendingConfigNavigation = null;
@@ -60,34 +58,21 @@ window.__ModuleLoader__.load({
         selectConfigPage(layout, sessions, sessionId, "role");
         return;
       }
-      rolePageEntry = { sessionId: sessionId, mode: mode };
-      rolePageListeners.forEach(function (listener) { listener(); });
       layout.selectPanel(ROLE_PANEL);
     }
     var SKILL_PANEL = "starry-skills";
     var SKILLS_CHANGED = "starry-skills-changed";
+    var EDITIONS_CHANGED = "starry.device.editions-changed";
+    var lastEditionHint = -Infinity;
     var skillTarget = null;
     var skillTargetListeners = new Set();
-    var BACKGROUND_PREF = "@starry/dsh-plugin/background:";
     var ROLE_GROUP_PREF = "@starry/dsh-plugin/role-identity:";
-    var ROLE_SOURCE_PREF = "@starry/dsh-plugin/role-source-title:";
     var ROLE_LAST_OPEN = "@starry/dsh-plugin/role-last-open:";
-    var DEDICATED_ROLE_WORKSPACE = "starry:dedicated";
     var OLD_ROLE_GROUP_PREF = "@starry/dsh-plugin/role-workspace:";
-    var BACKGROUND_CHANGED = "starry-role-background-changed";
-    var BACKGROUND_REFRESH = 300000;
-    var BACKGROUND_RETRY = 5000;
-    var BACKGROUND_TIMEOUT = 10000;
     var profileSnapshot = null;
     var profileListeners = new Set();
     var hostInstanceId = "dsh-" + Date.now().toString(36) + "-" + Math.random().toString(36).slice(2);
-    var startRoleConversation = null;
-    var createRoleConversationFromSession = null;
     var openRoleConversation = null;
-    var disconnectRoleAccount = null;
-    var cancelRoleConversation = null;
-    var conversationRequests = new Map();
-    var cancelledConversations = new Set();
     var consentSnapshot = null;
     var consentListeners = new Set();
     var DEVICE_ORIGIN = "https://dustarry.com";
@@ -99,7 +84,6 @@ window.__ModuleLoader__.load({
     var deviceRestoreRetryAt = 0;
     var deviceEnrollRetryAt = 0;
     var deviceEnrollmentBlockedAccount = "";
-    var MAX_ROLE_ASSETS = 256;
 
     function deviceAvailable(origin) {
       return origin === DEVICE_ORIGIN && window.location && window.location.protocol === "dsh-app:"
@@ -160,10 +144,10 @@ window.__ModuleLoader__.load({
       consentListeners.forEach(function (listener) { listener(value); });
     }
 
-    async function roleOperation(input) {
+    async function roleOperation(input, signal) {
       var response = await fetch("api/starry.role-operations", {
         method: "POST", credentials: "same-origin", cache: "no-store",
-        headers: { "content-type": "application/json" }, body: JSON.stringify(input),
+        headers: { "content-type": "application/json" }, body: JSON.stringify(input), signal: signal,
       });
       var result = await response.json().catch(function () { return null; });
       if (!response.ok || !result) {
@@ -194,74 +178,30 @@ window.__ModuleLoader__.load({
 
     function roleChanged(sessionId) {
       window.dispatchEvent(new CustomEvent("starry:role-changed", { detail: String(sessionId) }));
-      window.dispatchEvent(new CustomEvent(SKILLS_CHANGED, { detail: String(sessionId) }));
-      signalBackgroundChange(sessionId);
+      window.dispatchEvent(new CustomEvent(SKILLS_CHANGED, { detail: sessionId }));
+    }
+
+    function receiveEditionHint(value) {
+      if (value?.type !== EDITIONS_CHANGED || value.version !== 1 || Object.keys(value).length !== 2) return;
+      var now = performance.now();
+      if (now - lastEditionHint < 1000) return;
+      lastEditionHint = now;
+      // A page can only request a fresh read; it cannot supply a library,
+      // change the selection, or cause a binding write.
+      window.dispatchEvent(new CustomEvent(EDITIONS_CHANGED));
     }
 
     async function handleConversationRequest(value, send) {
-      if (value.type === "starry.conversation.disconnect" && value.version === 1) {
-        if (disconnectRoleAccount) {
-          try { await disconnectRoleAccount(value); }
-          catch (error) { console.warn("Starry account disconnect failed:", error.message); }
-        }
-        return;
-      }
       if (value.type !== "starry.conversation.start" || value.version !== 1
         || typeof value.requestId !== "string" || !/^[a-zA-Z0-9-]{1,128}$/.test(value.requestId)) return;
-      if (value.roleProtocol !== 1) {
-        await send({ type: "starry.conversation.result", version: 1, requestId: value.requestId,
-          ok: false, retryable: false, message: "请更新 Starry 网页后再发起角色对话" });
-        return;
-      }
-      var fingerprint = JSON.stringify(value.role), state = conversationRequests.get(value.requestId);
-      try {
-        if (!startRoleConversation) throw new Error("DSH 会话服务尚未准备好");
-        if (state && state.fingerprint !== fingerprint) throw new Error("同一准备请求不能切换角色");
-        if (!state) {
-          if (conversationRequests.size >= 64) {
-            var victim = Array.from(conversationRequests).find(function (entry) { return entry[1].result; });
-            if (!victim) throw new Error("角色准备任务过多，请稍后重试");
-            conversationRequests.delete(victim[0]);
-          }
-          state = { fingerprint: fingerprint, send: send, progress: null, result: null };
-          conversationRequests.set(value.requestId, state);
-          var current = state;
-          current.task = startRoleConversation(value, async function (progress) {
-            current.progress = { type: "starry.conversation.progress", version: 1,
-              requestId: value.requestId, message: progress.message, status: progress.status };
-            if (progress.authorizationUrl) {
-              publishConsent({ url: progress.authorizationUrl, origin: new URL(readWebUrl()).origin,
-                requestId: value.requestId });
-            } else if (progress.status !== "authorizing") publishConsent(null);
-            await current.send(current.progress);
-          }).then(async function (sessionId) {
-            publishConsent(null);
-            current.result = { type: "starry.conversation.result", version: 1,
-              requestId: value.requestId, sessionId: sessionId, ok: true };
-            if (await current.send(current.result) !== false && openRoleConversation) openRoleConversation(sessionId);
-          }, async function (error) {
-            publishConsent(null);
-            current.result = { type: "starry.conversation.result", version: 1,
-              requestId: value.requestId, ok: false, retryable: error.retryable !== false, message: error.message || "无法开始对话" };
-            await current.send(current.result);
-            conversationRequests.delete(value.requestId);
-          });
-          await current.task;
-        } else {
-          state.send = send;
-          if (state.result) {
-            if (await send(state.result) !== false && state.result.ok && openRoleConversation) openRoleConversation(state.result.sessionId);
-          } else if (state.progress) await send(state.progress);
-        }
-      } catch (error) {
-        await send({ type: "starry.conversation.result", version: 1,
-          requestId: value.requestId, ok: false, retryable: true, message: error.message || "无法开始对话" });
-      }
+      // Older embedded pages can still send this message; it no longer starts a Host operation.
+      await send({ type: "starry.conversation.result", version: 1, requestId: value.requestId,
+        ok: false, retryable: false, message: "请在 DSH 侧栏选择本机已安装角色。" });
     }
 
     function hostHandshake(runtime, instanceId) {
       return { type: "starry.host.connect", version: 1,
-        host: { id: "dsh", runtime: runtime, instanceId: instanceId, roleProtocol: 1 } };
+        host: { id: "dsh", runtime: runtime, instanceId: instanceId } };
     }
 
     function publishProfile(value) {
@@ -554,11 +494,12 @@ window.__ModuleLoader__.load({
               var roleScript = "(function(){if(location.origin!==" + JSON.stringify(origin) + ")return null;"
                 + "if(!window.__starryConversationMailbox){var box=window.__starryConversationMailbox={pending:[]};"
                 + "window.addEventListener('message',function(e){if(e.source!==window||e.origin!==location.origin"
-                + "||!e.data||e.data.version!==1||!['starry.conversation.start','starry.conversation.disconnect','starry.device.clear'].includes(e.data.type))return;"
+                + "||!e.data||e.data.version!==1||!['starry.conversation.start','starry.device.editions-changed','starry.device.clear'].includes(e.data.type))return;"
                 + "if(JSON.stringify(e.data).length<=150000&&box.pending.length<8)box.pending.push(e.data);});}"
                 + "return window.__starryConversationMailbox.pending.splice(0,8);})()";
               var intent = await guest.executeJavaScript(roleScript);
               if (Array.isArray(intent) && !disposed) intent.forEach(function (value) {
+                if (value.type === EDITIONS_CHANGED) { receiveEditionHint(value); return; }
                 if (value.type === "starry.device.clear") {
                   if (loginEnabled && /^[0-9]+$/.test(value.accountId)) {
                     deviceEnrollmentBlockedAccount = value.accountId;
@@ -754,6 +695,19 @@ window.__ModuleLoader__.load({
       });
     }
 
+    function renderInstalledUpdatePreview(props) {
+      var h = react.createElement;
+      return h("div", null,
+        props.session && h("p", null, "会话：" + props.session),
+        h("p", null, "当前角色：" + (props.priorTitle || "原角色")),
+        props.priorEdition && h("p", null, "当前固定版本：", h("code", null, props.priorEdition)),
+        h("p", null, "改用：" + props.title),
+        h("p", null, "新固定版本：", h("code", null, props.edition)),
+        h("p", null, props.priorEdition
+          ? "保留当前工作区、聊天记录和已应用的会话设置。"
+          : "保留当前工作区和聊天记录。原账号库的本地会话设置仍保存在原处，不会自动复制到设备库；切换后使用设备库设置。"));
+    }
+
     function StarryWebPage(props) {
       props = props || {};
       var urlState = react.useState(readWebUrl);
@@ -823,8 +777,10 @@ window.__ModuleLoader__.load({
           if (!frameRef.current || event.source !== frameRef.current.contentWindow
             || event.origin !== origin || !event.data || event.data.version !== 1) return;
           var value = event.data;
-          if (value.type === "starry.conversation.start" || value.type === "starry.conversation.disconnect") {
+          if (value.type === "starry.conversation.start") {
             void handleConversationRequest(value, send);
+          } else if (value.type === EDITIONS_CHANGED) {
+            receiveEditionHint(value);
           } else if (value.type === "starry.profile.ready") {
             send(hostHandshake("iframe", hostInstanceId));
             send({ type: "starry.profile.connect", version: 1 });
@@ -957,12 +913,7 @@ window.__ModuleLoader__.load({
             url: consentState[0].url, origin: consentState[0].origin,
             key: consentState[0].url,
             onClose: function () {
-              var pending = consentState[0];
-              if (pending.requestId) cancelledConversations.add(pending.requestId);
               publishConsent(null);
-              if (pending.requestId && cancelRoleConversation) {
-                void cancelRoleConversation(pending.requestId).catch(function (error) { setError(error.message); });
-              }
             },
             onError: function (error) { setError(error.message || "无法打开授权页"); },
           }) : null,
@@ -1018,7 +969,6 @@ window.__ModuleLoader__.load({
       ".starry-role-group>summary:hover{background:var(--dsw-alias-interactive-bg-hover)}",
       ".starry-role-slot{flex:none;width:16px;height:20px;display:inline-flex;align-items:center;justify-content:center;color:var(--dsw-alias-label-tertiary)}",
       ".starry-role-person{color:var(--dsw-alias-state-business-primary)}",
-      ".starry-role-cover{width:16px;height:16px;object-fit:cover;corner-shape:round;border-radius:50%;clip-path:circle(50%)}",
       ".starry-role-expand{display:none}",
       ".starry-role-expand svg{transition:transform 150ms var(--ds-ease-in-out)}",
       ".starry-role-group[open]>summary .starry-role-expand svg{transform:rotate(90deg)}",
@@ -1066,20 +1016,21 @@ window.__ModuleLoader__.load({
       ".starry-consent-dialog webview{flex:1;width:100%;min-height:0}",
       "@media(max-width:600px){.starry-consent-overlay{padding:0}.starry-consent-dialog{width:100%;height:100%;border:0;border-radius:0}}",
       ".starry-web-page{position:relative;display:flex;flex:1;flex-direction:column;min-width:0;min-height:0;height:100%;color:var(--dsw-alias-label-primary)}",
-      ".starry-role-backdrop{position:absolute;inset:0;width:100%;height:100%;object-fit:cover;opacity:.42;pointer-events:none;z-index:-1}",
       // DSH 0.2.2-rc.3 desktop paint surfaces. The shell slot anchors the
       // portal; these overrides apply only while the image is actually mounted.
-      "html .PIRFFq_frame:has(>.starry-role-backdrop){isolation:isolate;background:var(--dsw-alias-bg-base)}",
-      "html .PIRFFq_frame:has(>.starry-role-backdrop)>:is(.PIRFFq_centerCol,.PIRFFq_rightbarCol,.PIRFFq_bottomRow){background:none}",
-      "html .PIRFFq_frame:has(>.starry-role-backdrop)>.PIRFFq_sidebarCol{background:color-mix(in srgb,var(--dsw-alias-bg-base) 30%,transparent)}",
-      ".PIRFFq_frame:has(>.starry-role-backdrop) :is(.kiGsTW_root,.kiGsTW_root [data-composer-seat],.kB3qhq_root){background:none}",
-      "html[data-windows-titlebar] .PIRFFq_frame:has(>.starry-role-backdrop):before{background:transparent}",
       ".starry-role-page-seat{grid-area:1/2;position:relative;z-index:1;min-width:0;min-height:0;overflow:hidden}",
       ".starry-role-page-seat[hidden]{display:none}",
       ".starry-role-manager{height:100%;overflow:auto;box-sizing:border-box;padding:20px 28px;background:var(--dsw-alias-bg-base);color:var(--dsw-alias-label-primary);font-size:13px}",
       ".starry-role-manager>header,.starry-recovery-composer{display:flex;align-items:center;gap:8px;flex-wrap:wrap}.starry-role-manager>header h2{margin:0 auto 0 0}.starry-role-manager fieldset{margin:12px 0;border:1px solid var(--dsw-alias-border-l2);border-radius:8px}.starry-role-manager fieldset label{display:block;padding:3px}.starry-role-manager button,.starry-role-manager select{margin:3px;color:inherit}",
       ".starry-recovery-composer{justify-content:space-between;margin:8px auto 16px;max-width:var(--dsh-composer-card-max-width);padding:12px 16px;border:1px solid var(--dsw-alias-border-l2);border-radius:12px;background:var(--dsw-alias-bg-base);font-size:13px}",
       ".starry-role-recovery-label{color:var(--dsw-alias-label-secondary);font-size:11px}",
+      ".starry-role-backdrop{position:absolute;inset:0;width:100%;height:100%;object-fit:cover;opacity:.42;pointer-events:none;z-index:-1}",
+      "html .PIRFFq_frame:has(>.starry-role-backdrop){isolation:isolate;background:var(--dsw-alias-bg-base)}",
+      "html .PIRFFq_frame:has(>.starry-role-backdrop)>:is(.PIRFFq_centerCol,.PIRFFq_rightbarCol,.PIRFFq_bottomRow){background:none}",
+      "html .PIRFFq_frame:has(>.starry-role-backdrop)>.PIRFFq_sidebarCol{background:color-mix(in srgb,var(--dsw-alias-bg-base) 30%,transparent)}",
+      ".PIRFFq_frame:has(>.starry-role-backdrop) :is(.kiGsTW_root,.kiGsTW_root [data-composer-seat],.kB3qhq_root){background:none}",
+      "html[data-windows-titlebar] .PIRFFq_frame:has(>.starry-role-backdrop):before{background:transparent}",
+      "html .PIRFFq_frame:has(>.starry-role-backdrop) .kiGsTW_root:has(.starry-config){background:var(--dsw-alias-bg-base)}",
       ".starry-role-view-anchor{flex:1;min-height:0;min-width:0}",
       "[data-conversation-scroll]:has(.starry-role-view-anchor){overflow:hidden}",
       "[data-slot='conversation.session']:has(.starry-role-view-anchor){display:flex;flex:1;min-height:0}",
@@ -1117,7 +1068,6 @@ window.__ModuleLoader__.load({
       ".starry-config{box-sizing:border-box;color:var(--dsw-alias-label-primary);max-width:1140px;margin:0 auto;align-self:flex-start;padding:20px;display:grid;gap:12px;font-size:13px;width:100%}",
       "[data-conversation-scroll]:has(.starry-config) [data-composer-seat]{display:none}",
       ".kiGsTW_root:has(.starry-config) .kiGsTW_widthHandle{display:none}",
-      "html .PIRFFq_frame:has(>.starry-role-backdrop) .kiGsTW_root:has(.starry-config){background:var(--dsw-alias-bg-base)}",
       ".starry-config h2,.starry-config h3,.starry-config p{margin:0}.starry-config h2{font-size:20px}.starry-config h3{font-size:14px}.starry-config small,.starry-config p{color:var(--dsw-alias-label-secondary)}",
       ".starry-config-bar,.starry-config-row{display:flex;align-items:center;gap:8px;min-width:0;flex-wrap:wrap}.starry-config-bar{justify-content:space-between}.starry-config-summary,.starry-config-work{border:1px solid var(--dsw-alias-border-l2);border-radius:10px;background:var(--dsw-alias-bg-layer-3);overflow:hidden}",
       ".starry-config-summary{display:grid;grid-template-columns:repeat(4,minmax(0,1fr))}.starry-config-summary>div{padding:9px 12px;min-width:0}.starry-config-summary>div+div{border-inline-start:1px solid var(--dsw-alias-border-l2)}.starry-config-summary strong,.starry-config-summary small{display:block;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}",
@@ -1396,16 +1346,6 @@ window.__ModuleLoader__.load({
         || (session.displayTitle !== directory ? session.displayTitle : null) || "新对话";
     }
 
-    function backgroundEnabled(sessionId) {
-      try { return window.localStorage.getItem(BACKGROUND_PREF + sessionId) !== "off"; }
-      catch (_) { return true; }
-    }
-
-    function signalBackgroundChange(sessionId) {
-      window.dispatchEvent(new CustomEvent(BACKGROUND_CHANGED, { detail: sessionId }));
-      window.dispatchEvent(new CustomEvent(SKILLS_CHANGED, { detail: sessionId }));
-    }
-
     function selectSkillTarget(value) {
       skillTarget = value;
       skillTargetListeners.forEach(function (listener) { listener(); });
@@ -1551,32 +1491,6 @@ window.__ModuleLoader__.load({
           ] }, source);
         }),
       ] });
-    }
-
-    function useBackgroundPreference(sessionId) {
-      var state = react.useState(function () { return backgroundEnabled(sessionId); });
-      react.useEffect(function () {
-        function update() { state[1](backgroundEnabled(sessionId)); }
-        window.addEventListener(BACKGROUND_CHANGED, update);
-        window.addEventListener("storage", update);
-        update();
-        return function () {
-          window.removeEventListener(BACKGROUND_CHANGED, update);
-          window.removeEventListener("storage", update);
-        };
-      }, [sessionId]);
-      return [state[0], function (enabled) {
-        try { window.localStorage.setItem(BACKGROUND_PREF + sessionId, enabled ? "on" : "off"); }
-        catch (_) { return; }
-        state[1](enabled);
-        signalBackgroundChange(sessionId);
-      }];
-    }
-
-    function characterPath(target) {
-      return "/character?" + new URLSearchParams({
-        id: target.id, library: target.library, edit: "false",
-      }).toString();
     }
 
     function StarryRoleView(props) {
@@ -1732,7 +1646,11 @@ window.__ModuleLoader__.load({
     function StarryConfigSeat(props) {
       var summary = useRoleSummary(props.sessions.list, props.sessionId);
       var role = appearance(summary);
-      var identity = [props.sessionId, summary?.projectionValues?.["starry.role"], role?.library, role?.id].join(":");
+      if (isRoleSession(summary) && role?.kind !== "installed_role") return react.createElement("section", { className: "starry-config" },
+        props.back && react.createElement(Button, { onClick: props.back }, "返回对话"),
+        react.createElement("h2", null, summary.projectionValues["starry.role"]),
+        react.createElement(StarryRoleManagement, { sessionId: props.sessionId, target: role }));
+      var identity = [props.sessionId, summary?.projectionValues?.["starry.role"], role?.library, role?.pairingId, role?.id].join(":");
       return react.createElement(StarryConfigPanel, Object.assign({}, props, { key: identity, role: role }));
     }
 
@@ -2164,7 +2082,7 @@ window.__ModuleLoader__.load({
               h("h3", null, labels[pane]),
               pane === "role" ? h(StarryRoleManagement, {
                 sessionId: props.sessionId, sessions: props.sessions.list, workspaces: props.workspaces.list,
-                target: props.role,
+                target: props.role, pendingEdits: Boolean(dirty || draftDefaults),
               }) : !view ? (status ? configButton("重新读取", () => { if (active.current) void read(active.current); })
                 : h("p", null, "正在读取本地配置…")) : h(react.Fragment, null,
               h("fieldset", { disabled: work, style: { display: "grid", gap: 8, minWidth: 0, margin: 0, padding: 0, border: 0 } },
@@ -2233,332 +2151,103 @@ window.__ModuleLoader__.load({
         function () { return selection.getSnapshot().sessionId; });
     }
 
-    function StarryRoleUseStatus(props) {
-      var status = react.useState(null);
-      react.useEffect(function () {
-        if (!props.sessionId || !props.active) return;
-        var controller = new AbortController();
-        var revision = 0;
-        async function refresh() {
-          if (document.hidden || controller.signal.aborted) return;
-          var ticket = ++revision;
-          try {
-            var response = await fetch("api/starry.role-selection?session=" + encodeURIComponent(props.sessionId),
-              { signal: controller.signal, cache: "no-store" });
-            var data = response.ok ? await response.json() : null;
-            if (!controller.signal.aborted && ticket === revision) status[1](data);
-          } catch (_) { /* Keep the latest known status during a host reconnect. */ }
-        }
-        void refresh();
-        var timer = setInterval(refresh, 5000);
-        function changed(event) { if (event.detail === props.sessionId) void refresh(); }
-        window.addEventListener("starry:role-changed", changed);
-        document.addEventListener("visibilitychange", refresh);
-        return function () {
-          controller.abort();
-          clearInterval(timer);
-          window.removeEventListener("starry:role-changed", changed);
-          document.removeEventListener("visibilitychange", refresh);
-        };
-      }, [props.sessionId, props.active]);
-      var data = status[0];
-      var version = data && data.snapshot && "角色保存版 " + data.snapshot.characterVersion;
-      var message = data && data.status && (props.detailed ? data.status.message : {
-        online: "角色可用", offline: "角色离线可用", unavailable: "角色待恢复",
-      }[data.status.state]);
-      return data && reactJsxRuntime.jsx("span", {
-        role: "status", className: "starry-role-use-status" + (props.detailed ? " is-detailed" : ""),
-        children: [version, message].filter(Boolean).join(" · "),
-      });
+    var backdropPreferenceEvent = "starry:installed-backdrop-preference";
+    function useBackdropPreference(id) {
+      var storageKey = "@starry/dsh-plugin/background:" + id;
+      return react.useSyncExternalStore(function (changed) {
+        window.addEventListener(backdropPreferenceEvent, changed); window.addEventListener("storage", changed);
+        return function () { window.removeEventListener(backdropPreferenceEvent, changed); window.removeEventListener("storage", changed); };
+      }, function () { try { return window.localStorage.getItem(storageKey) !== "off"; } catch (_) { return false; } });
     }
-
-    function StarryRoleVersions(props) {
-      var h = react.createElement;
-      var [versions, setVersions] = react.useState([]);
-      var [cursor, setCursor] = react.useState("");
-      var [page, setPage] = react.useState(null);
-      var [workspace, setWorkspace] = react.useState("");
-      var [task, setTask] = react.useState(null);
-      var [targets, setTargets] = react.useState([]);
-      var running = react.useRef(false);
-      var request = react.useRef(null);
-      var batchActive = react.useRef(null);
-      async function run(action) {
-        if (running.current) return;
-        running.current = true;
-        try { await action(); }
-        catch (error) { setTask({ message: error.message, error: true }); }
-        finally { running.current = false; }
-      }
-      function progress(result) {
-        setTask({ message: result.message, authorizationUrl: result.authorizationUrl, busy: true });
-      }
-      async function prepare(snapshotId, create) {
-        var key = JSON.stringify([snapshotId || null, create, workspace]);
-        var id = request.current?.key === key ? request.current.id : window.crypto.randomUUID();
-        request.current = { id: id, key: key };
-        progress({ message: "正在准备角色…" });
-        if (create) {
-          if (!createRoleConversationFromSession) throw new Error("DSH 会话服务尚未准备好");
-          await createRoleConversationFromSession(props.sessionId, id, progress, snapshotId, workspace || undefined);
-          request.current = null;
-          setTask(null);
-          return;
+    function InstalledBackdropToggle(props) {
+      var enabled = useBackdropPreference(props.sessionId);
+      return react.createElement(Button, { "aria-pressed": enabled, onClick: function () {
+        window.localStorage.setItem("@starry/dsh-plugin/background:" + props.sessionId, enabled ? "off" : "on");
+        window.dispatchEvent(new CustomEvent(backdropPreferenceEvent));
+      } }, "显示会话背景");
+    }
+    function InstalledRoleBackdrop(props) {
+      var target = appearance(useRoleSummary(props.sessions, props.sessionId));
+      var enabled = useBackdropPreference(props.sessionId), image = react.useState(null);
+      var key = enabled && window.__DSH_REMOTE_ACCESS__?.owner === true && target?.kind === "installed_role" && /^[a-f0-9]{64}$/.test(target.id) && /^[a-f0-9]{64}$/.test(target.pairingId)
+        ? JSON.stringify([props.sessionId, target.pairingId, target.id]) : null;
+      react.useEffect(function () {
+        if (!key) return;
+        var current, objectUrl, stopped = false;
+        function clear() {
+          current?.abort(); current = null;
+          if (objectUrl) URL.revokeObjectURL(objectUrl);
+          objectUrl = null; image[1](null);
         }
-        var result = await awaitRoleOperation({ action: "start", kind: "update", requestId: id,
-          sourceId: props.sessionId, snapshotId: snapshotId }, progress);
-        if (result.status === "committed") {
-          request.current = null;
-          setTask({ message: "角色已更新，下个新回合生效" });
-          roleChanged(props.sessionId);
-          return;
-        }
-        if (result.status !== "prepared") throw new Error("角色版本未准备完成");
-        setTask({ preview: result });
-      }
-      async function list(after) {
-        var result = await roleOperation({ action: "versions", sourceId: props.sessionId, cursor: after });
-        setVersions(previous => after && !result.reset
-          ? Array.from(new Map(previous.concat(result.items).map(item => [item.id, item])).values()) : result.items);
-        setCursor(result.nextCursor);
-        setPage(result);
-        setTask(null);
-      }
-      async function prepareBatch(snapshotId, previous) {
-        var selected = previous ? previous.filter(entry => entry.previewRequired).map(entry => entry.row)
-          : props.recoveryCandidates.filter(row => targets.includes(row.id));
-        if (!selected.length) return;
-        var batch = { cancelled: false, current: null };
-        batchActive.current = batch;
-        var entries = previous ? [...previous] : [];
-        try {
-          for (var [index, row] of selected.entries()) {
-            var id = window.crypto.randomUUID();
-            batch.current = id;
-            progress({ message: "正在检查 " + row.label + "（" + (index + 1) + "/" + selected.length + "）…" });
-            var result = await awaitRoleOperation({ action: "start", kind: "update", requestId: id,
-              sourceId: row.id, snapshotId: snapshotId, recoveryOnly: true }, progress);
-            if (batch.cancelled || result.status !== "prepared" || !result.snapshotId
-              || (snapshotId && result.snapshotId !== snapshotId)) {
-              throw new Error("批量恢复未准备完成");
-            }
-            snapshotId = result.snapshotId;
-            var entry = { row: row, id: id, preview: result };
-            if (previous) entries[entries.findIndex(item => item.row.id === row.id)] = entry;
-            else entries.push(entry);
-          }
-          setTask({ batch: entries, message: previous ? "预览已更新，请核对后再次确认恢复。" : null });
-        } catch (error) {
-          if (!previous) throw error;
-          setTask({ batch: entries, message: error.message, error: true });
-        } finally { batchActive.current = null; }
-      }
-      async function applyBatch(entries) {
-        var failed = [], completed = 0;
-        for (var entry of entries) {
+        async function refresh() {
+          clear(); if (stopped || document.hidden) return;
+          var control = current = new AbortController();
           try {
-            progress({ message: "正在恢复 " + entry.row.label + "…" });
-            var result = await awaitRoleOperation({ action: "apply", requestId: entry.id }, progress);
-            if (result.status === "prepared") {
-              failed.push({ ...entry, error: "角色版本需要重新预览并确认", previewRequired: true });
-              continue;
-            }
-            if (result.status !== "committed") throw new Error("恢复未确认");
-            completed += 1;
-            roleChanged(entry.row.id);
-            setTargets(previous => previous.filter(id => id !== entry.row.id));
-          } catch (error) {
-            failed.push({ ...entry, error: error.message, previewRequired: error.code === "preview_required" });
-          }
+            var r = await fetch("api/starry.role-background?session=" + encodeURIComponent(props.sessionId), {
+              credentials: "same-origin", cache: "no-store", redirect: "error", signal: control.signal });
+            if (r.status !== 200 || control.signal.aborted) return;
+            var blob = await r.blob();
+            if (control.signal.aborted || !/^image\/(png|jpeg|webp)$/.test(blob.type)) return;
+            objectUrl = URL.createObjectURL(blob); image[1]({ key: key, url: objectUrl });
+          } catch (_) { /* No image rather than retaining bytes without a current device read. */ }
         }
-        setTask({ batch: failed, message: "已恢复 " + completed + " 个会话"
-          + (failed.length ? "；" + failed.length + " 个未完成" : "，下个新回合生效。"), error: failed.length > 0 });
-      }
-      function bookLabel(state) {
-        if (!state) return "无";
-        return [state.version ? "保存版 " + state.version : "无正文",
-          state.order ? "第 " + state.order + " 本" : null,
-          ...state.bindings.map(binding => (binding.enabled ? "启用" : "停用")
-            + (binding.order === undefined ? "" : "（顺序 " + binding.order + "）"))].filter(Boolean).join("、");
-      }
-      function skillLabel(state) {
-        if (!state) return "无";
-        return [state.enabled ? "启用" : "停用", state.required ? "必要" : "可选",
-          { always: "始终触发", on_demand: "按需触发", manual: "手动触发" }[state.activation],
-          "顺序 " + state.order, state.purpose].filter(Boolean).join("、");
-      }
-      function changes(rows, describe, priorAvailable) {
-        if (!rows?.length) return h("p", null, priorAvailable ? "无变化" : "候选版本无对应条目");
-        return h("ul", null, rows.map(row => {
-          var before = describe(row.before), after = describe(row.after);
-          return h("li", { key: row.id }, row.name + "：" + (!priorAvailable ? after
-            : before === after ? after + "；内容或其他配置有变化" : before + " → " + after));
-        }));
-      }
-      return h("section", { "aria-label": props.newOnly ? "新建角色会话" : "角色版本" },
-        h(StarryRoleUseStatus, { sessionId: props.sessionId, active: true, detailed: true }),
-        !props.newOnly && h("button", { disabled: task?.busy || page?.mode === "offline", onClick: function () { void run(function () { return prepare(undefined, false); }); } }, "准备最新版本"),
-        h("button", { disabled: task?.busy, onClick: function () { void run(function () { return list(""); }); } },
-          page ? "刷新版本" : "查看已有版本"),
-        cursor && h("button", { disabled: task?.busy, onClick: function () { void run(function () { return list(cursor); }); } }, "查看更多"),
-        page?.mode === "offline" && h("p", { role: "status" }, versions.length
-          ? "Starry 暂不可达，仅显示本机已下载且离线授权有效的版本。" : "Starry 暂不可达，本机没有可离线使用的版本。"),
-        page?.sourceVersion && h("p", null, "源角色卡保存版 " + page.sourceVersion
-          + (page.activeVersion && page.activeVersion !== page.sourceVersion ? "；此会话仍使用保存版 " + page.activeVersion : "")),
-        props.newOnly && h("label", null, "新会话工作区", h("select", {
-          value: workspace, onChange: function (event) { setWorkspace(event.target.value); },
-        }, h("option", { value: "" }, "沿用原会话"),
-        h("option", { value: DEDICATED_ROLE_WORKSPACE }, "使用角色专用工作区"),
-        ...(props.workspaces || []).map(function (item) {
-          return h("option", { key: item.workspaceId, value: item.workspaceId }, item.title || item.path);
-        }))),
-        props.newOnly && h("button", { disabled: task?.busy || page?.mode === "offline", onClick: function () { void run(function () { return prepare(undefined, true); }); } }, "用最新版新建"),
-        !props.newOnly && props.recoveryCandidates?.length > 0 && h("fieldset", {
-          disabled: task?.busy || Boolean(task?.batch?.length),
-        }, h("legend", null, "批量恢复此角色的旧会话"),
-        h("p", null, "原快照无法核实的会话可选择一个可用版本。已有可用版本的会话不会被替换。"),
-        h("button", { type: "button", onClick: function () {
-          setTargets(targets.length === props.recoveryCandidates.length ? [] : props.recoveryCandidates.map(row => row.id));
-        } }, targets.length === props.recoveryCandidates.length ? "取消全选" : "全选"),
-        props.recoveryCandidates.map(row => h("label", { key: row.id }, h("input", {
-          type: "checkbox", checked: targets.includes(row.id), onChange: function (event) {
-            setTargets(event.target.checked ? targets.concat(row.id) : targets.filter(id => id !== row.id));
-          },
-        }), row.label)),
-        h("button", { type: "button", disabled: !targets.length || page?.mode === "offline",
-          onClick: function () { void run(function () { return prepareBatch(undefined); }); },
-        }, "预览用最新版批量恢复")),
-        versions.map(function (version) {
-          return h("div", { key: version.id, className: "starry-config-version-row" },
-            h("span", { title: version.id }, ["角色卡保存版 " + version.characterVersion,
-              "快照 " + version.id.slice(0, 10), version.id === page?.activeId ? "此会话正在使用" : null,
-              version.createdAt ? new Date(version.createdAt).toLocaleString() : null,
-              version.offlineUntil ? "可离线至 " + new Date(version.offlineUntil).toLocaleString()
-                : version.cached ? "本机有缓存" : null].filter(Boolean).join(" · ")),
-            h("button", { disabled: task?.busy, onClick: function () {
-              void run(function () { return prepare(version.id, Boolean(props.newOnly)); });
-            } }, props.newOnly ? "用此版新建" : "预览并应用"),
-            h(StarryMenu, { label: "保存版 " + version.characterVersion + "：更多操作", disabled: task?.busy, items: [
-              { label: "复制快照 ID", run: () => { void run(async function () {
-                await navigator.clipboard.writeText(version.id);
-                setTask({ message: "已复制快照 ID" });
-              }); } },
-              !props.newOnly && { label: "用此版新建", run: () => { void run(function () { return prepare(version.id, true); }); } },
-              !props.newOnly && targets.length > 0 && { label: "预览批量恢复", disabled: Boolean(task?.batch?.length),
-                run: () => { void run(function () { return prepareBatch(version.id); }); } },
-            ] }));
-        }),
-        task?.batch?.length > 0 && h("div", null,
-          h("h3", null, "恢复为角色卡保存版 " + task.batch[0].preview.characterVersion),
-          h("p", null, "旧快照未认证。确认后将保留每条会话的聊天记录、工作区和本地配置。"),
-          task.batch.map(entry => h("details", { key: entry.id }, h("summary", null, entry.row.label,
-            entry.error && "：" + entry.error),
-          h("strong", null, "世界书及绑定"), changes(entry.preview.books, bookLabel, false),
-          h("strong", null, "角色 Skill"), changes(entry.preview.skills, skillLabel, false),
-          entry.preview.unavailable?.map(item => h("p", { key: item.id }, "可选 Skill「" + item.name + "」将停用：" + item.reason)))),
-          task.batch.some(entry => entry.previewRequired)
-            ? h("button", { onClick: function () {
-              void run(function () { return prepareBatch(task.batch[0].preview.snapshotId, task.batch); });
-            } }, "重新预览失效的会话")
-            : h("button", { onClick: function () { void run(function () { return applyBatch(task.batch); }); } },
-              task.error ? "重试未完成的会话" : "确认恢复 " + task.batch.length + " 个会话"),
-          h("button", { onClick: function () { setTask(null); } }, "返回版本列表")),
-        task?.preview && h("div", null,
-          h("p", null, (task.preview.currentVersion ? "角色卡保存版 " + task.preview.currentVersion : "历史版本未认证")
-            + " → 保存版 " + task.preview.characterVersion),
-          !task.preview.priorAvailable && h("p", null, "本机无法核对原快照，以下列出候选版本的内容。"),
-          h("strong", null, "世界书及绑定"), changes(task.preview.books, bookLabel, task.preview.priorAvailable),
-          h("strong", null, "角色 Skill"), changes(task.preview.skills, skillLabel, task.preview.priorAvailable),
-          task.preview.unavailable?.length ? h("ul", null, task.preview.unavailable.map(item =>
-            h("li", { key: item.id }, "可选 Skill「" + item.name + "」将停用：" + item.reason))) : null,
-          h("p", null, "保留聊天历史" + (task.preview.localConfig?.length ? "和本地配置：" + task.preview.localConfig.join("、") : "与本地配置")
-            + "。模型仍可能从旧聊天读到旧设定。"),
-          h("button", { onClick: function () { void run(async function () {
-            var result = await awaitRoleOperation({ action: "apply", requestId: request.current.id }, progress);
-            if (result.status !== "committed") throw new Error("角色更新尚未完成，请重试");
-            request.current = null;
-            roleChanged(props.sessionId);
-            setPage(null);
-            setVersions([]);
-            setCursor("");
-            setTask({ message: "角色已更新，下个新回合生效" });
-          }); } }, "应用到下个回合")),
-        task?.message && h("p", { role: task.error ? "alert" : "status" }, task.message),
-        task?.authorizationUrl && h(StarryConsent, { url: task.authorizationUrl, origin: new URL(readWebUrl()).origin,
-          onClose: function () {
-            var batch = batchActive.current;
-            if (batch) batch.cancelled = true;
-            var id = batch ? batch.current : request.current?.id;
-            request.current = null;
-            if (id && cancelRoleConversation) void cancelRoleConversation(id).catch(function (error) {
-              setTask({ message: error.message, error: true });
-            });
-          }, onError: function (error) { setTask({ message: error.message, error: true }); } }));
+        function changed(event) { if (event.detail === props.sessionId) void refresh(); }
+        function visible() { void refresh(); }
+        var initial = window.setTimeout(visible, 200);
+        document.addEventListener("visibilitychange", visible); window.addEventListener("focus", visible);
+        window.addEventListener("online", visible); window.addEventListener("starry:role-changed", changed);
+        return function () { stopped = true; window.clearTimeout(initial); clear();
+          document.removeEventListener("visibilitychange", visible); window.removeEventListener("focus", visible);
+          window.removeEventListener("online", visible); window.removeEventListener("starry:role-changed", changed); };
+      }, [key]);
+      return key && image[0]?.key === key ? createPortal(react.createElement("img", {
+        className: "starry-role-backdrop", src: image[0].url, alt: "", "aria-hidden": true, draggable: false }), props.frame) : null;
     }
 
     function StarryRolePageContent(props) {
-      var sessionId = props.sessionId;
-      var summary = useRoleSummary(props.sessions, sessionId);
-      var target = appearance(summary);
-      var enabled = useBackgroundPreference(sessionId);
-      var entry = react.useSyncExternalStore(function (listener) {
-        rolePageListeners.add(listener);
-        return function () { rolePageListeners.delete(listener); };
-      }, function () { return rolePageEntry; });
-      var mode = props.back && entry?.sessionId === sessionId ? entry.mode : "detail";
-      react.useEffect(function () {
-        if (props.active) return function () { signalBackgroundChange(sessionId); };
-      }, [sessionId, props.active]);
-      var back = props.back ? reactJsxRuntime.jsx("button", {
-        type: "button", onClick: props.back, children: "返回对话",
-      }) : null;
-      if (!target) return reactJsxRuntime.jsxs("div", {
-        className: "starry-role-unavailable",
-        children: [back, reactJsxRuntime.jsx("p", {
-          role: "status", children: isRoleSession(summary)
-            ? "角色需要重新准备，请从 Starry 角色页重新开始对话。"
-            : "当前会话未关联角色。请从 Starry 角色详情页开始角色对话。",
-        })],
-      });
-      if (mode === "new") return react.createElement("div", { className: "starry-role-manager" },
-        react.createElement("header", null, react.createElement("h2", null, "新建角色会话"),
-          configButton("返回角色详情", function () { selectRolePage(props.layout, props.sessions, sessionId, "detail"); })),
-        react.createElement(StarryRoleManagement, {
-          sessionId: sessionId, sessions: props.sessions, workspaces: props.workspaces,
-          target: target, newOnly: true,
-        }));
-      return reactJsxRuntime.jsx(StarryWebPage, {
-        path: characterPath(target), focused: true, label: "Starry", active: props.active,
-        toolbarAction: [back, reactJsxRuntime.jsx(StarryRoleUseStatus, {
-          sessionId: props.sessionId, active: props.active,
-        }), reactJsxRuntime.jsx("button", {
-          type: "button", onClick: function () { selectConfigPage(props.layout, props.sessions, sessionId, "role"); },
-          children: target.pendingRecovery ? "恢复角色版本" : "版本管理",
-        }), reactJsxRuntime.jsx("button", {
-          type: "button", "aria-pressed": enabled[0],
-          onClick: function () { enabled[1](!enabled[0]); },
-          children: "显示会话背景",
-        })].filter(Boolean),
-      });
+      var h = react.createElement, summary = useRoleSummary(props.sessions, props.sessionId), target = appearance(summary);
+      var back = props.back && h("button", { type: "button", onClick: props.back }, "返回对话");
+      if (!isRoleSession(summary)) return h("section", null, back, h("p", { role: "status" }, "当前会话未关联角色。"));
+      return h("section", { className: "starry-role-manager" }, back, h("h2", null, summary.projectionValues["starry.role"]),
+        target?.kind === "installed_role" ? h("p", null, "本机固定版本：", h("code", null, target.id))
+          : h("p", null, "历史角色会话。原工作区和聊天记录保留；选择本机版本后可继续对话。"),
+        target?.kind === "installed_role" && window.__DSH_REMOTE_ACCESS__?.owner === true && h(InstalledBackdropToggle, { sessionId: props.sessionId }),
+        target?.kind !== "installed_role" && h(Button, { onClick: function () {
+          selectConfigPage(props.layout, props.sessions, props.sessionId, "role");
+        } }, "查看角色版本"));
+    }
+
+    function InstalledRoleCheck(props) {
+      var h = react.createElement, check = react.useRef(null), status = react.useState(null);
+      react.useEffect(function () { return function () { check.current?.abort(); }; }, []);
+      async function verify() {
+        check.current?.abort();
+        var control = check.current = new AbortController();
+        status[1]({ busy: true, message: "正在检查原资料库中的固定版…" });
+        try {
+          var result = await roleOperation({ action: "installed-check", sourceId: props.sessionId }, control.signal);
+          if (result.status !== "readable" || result.editionId !== props.edition) throw new Error("会话的角色版本已改变，请重新检查");
+          if (!control.signal.aborted) status[1]({ message: "已从原资料库验证固定版可读取。实际运行仍须满足当前模型和工具条件。" });
+        } catch (error) {
+          if (!control.signal.aborted) status[1]({ message: error.message || "无法读取本机固定版，请检查原资料库。" });
+        }
+      }
+      return h(react.Fragment, null,
+        h(Button, { variant: "ghost", disabled: status[0]?.busy, onClick: verify }, "检查当前版本"),
+        status[0] && h("p", { role: "status" }, status[0].message));
     }
 
     function StarryRoleManagement(props) {
-      var h = react.createElement;
-      var list = react.useSyncExternalStore(
-        listener => props.sessions.subscribe(listener), () => props.sessions.getSnapshot());
-      var workspaces = react.useSyncExternalStore(
-        listener => props.workspaces.subscribe(listener), () => props.workspaces.getSnapshot());
-      var target = props.target;
-      var candidates = list.ids.flatMap(function (id) {
-        var row = list.byId[id], role = appearance(row);
-        return role?.pendingRecovery && role.id === target.id && role.backendId === target.backendId
-          && role.accountId === target.accountId && !workspaces.archivedSessionIds.includes(id)
-          ? [{ id: id, label: roleSessionTitle(row) + (row.updatedAt ? " · " + new Date(row.updatedAt).toLocaleString() : "") }]
-          : [];
-      });
-      return h("div", { className: "starry-config-versions" },
-        h(StarryRoleVersions, { sessionId: props.sessionId, newOnly: props.newOnly,
-          workspaces: workspaces.items, recoveryCandidates: candidates }));
+      var h = react.createElement, target = props.target;
+      if (target?.kind === "installed_role") return h("section", null,
+        h("p", null, "此会话使用本机已安装的固定版本。"), h("code", null, target.id),
+        window.__DSH_REMOTE_ACCESS__?.owner === true && h(react.Fragment, null,
+          h(InstalledRoleCheck, { key: JSON.stringify([props.sessionId, target.pairingId, target.id]), sessionId: props.sessionId, edition: target.id }),
+          props.pendingEdits
+            ? h("p", null, "请先应用或放弃未保存的会话修改，再更换角色版本。")
+            : h(InstalledRolePicker, { key: props.sessionId, sourceId: props.sessionId, currentEdition: target.id })));
+      return h("section", null, h("p", null, "此历史角色无法直接继续对话。请选择本机已安装版本，预览并确认后继续。"),
+        window.__DSH_REMOTE_ACCESS__?.owner === true && h(InstalledRolePicker, { key: props.sessionId, sourceId: props.sessionId }));
     }
 
     function StarryWindowLayer(props) {
@@ -2608,10 +2297,8 @@ window.__ModuleLoader__.load({
       var open = visible && retained[0] === sessionId && (fallback || bounds[0]);
       return reactJsxRuntime.jsxs(react.Fragment, { children: [
         reactJsxRuntime.jsx("span", { ref: anchor, hidden: true }),
-        frame[0] && sessionId && (panel === null || panel === ROLE_PANEL)
-          ? reactJsxRuntime.jsx(StarryRoleBackdrop, {
-            key: sessionId, sessionId: sessionId, sessions: props.sessions, frame: frame[0],
-          }) : null,
+        frame[0] && sessionId && (panel === null || fallback) && reactJsxRuntime.jsx(InstalledRoleBackdrop, {
+          sessionId: sessionId, sessions: props.sessions, frame: frame[0] }, sessionId),
         frame[0] && retained[0] ? createPortal(reactJsxRuntime.jsx("div", {
           className: "starry-role-page-seat", hidden: !open, style: fallback ? undefined : bounds[0],
           // React 18 forwards this boolean HTML attribute as an unknown string.
@@ -2623,130 +2310,6 @@ window.__ModuleLoader__.load({
           }),
         }), frame[0]) : null,
       ] });
-    }
-
-    function StarryRoleBackdrop(props) {
-      var sessionId = props.sessionId;
-      var target = appearance(useRoleSummary(props.sessions, sessionId));
-      var key = target ? sessionId + ":" + target.library + ":" + target.id : null;
-      var enabled = useBackgroundPreference(sessionId)[0];
-      var image = react.useState(null);
-      react.useEffect(function () {
-        if (!enabled || !key) {
-          image[1](null);
-          return;
-        }
-        var pending, current, etag, timer, restored = false, disposed = false;
-        function clear() {
-          if (current) URL.revokeObjectURL(current);
-          current = null;
-          etag = null;
-          if (!disposed) image[1](null);
-        }
-        function cancel() {
-          window.clearTimeout(timer);
-          if (pending) {
-            window.clearTimeout(pending.timeout);
-            pending.abort();
-            pending = null;
-          }
-        }
-        async function refresh() {
-          if (disposed || pending) return;
-          window.clearTimeout(timer);
-          var request = { controller: new AbortController() }, next;
-          pending = request;
-          var local = !restored;
-          restored = true;
-          var requestedEtag = etag, delay = local ? 0 : BACKGROUND_REFRESH;
-          try {
-            var interrupted = new Promise(function (_resolve, reject) {
-              request.abort = function () {
-                request.controller.abort();
-                reject(request.controller.signal.reason);
-              };
-              request.timeout = window.setTimeout(request.abort, BACKGROUND_TIMEOUT);
-            });
-            var result = await Promise.race([interrupted, (async function () {
-              var response = await fetch("api/starry.role-background?session=" + encodeURIComponent(sessionId)
-                + (local ? "&cache=1" : ""), {
-                credentials: "same-origin", cache: "no-store", signal: request.controller.signal,
-                headers: requestedEtag ? { "If-None-Match": requestedEtag } : undefined,
-              });
-              return { response: response, blob: response.status === 200 ? await response.blob() : null };
-            })()]);
-            var response = result.response, blob = result.blob;
-            if (disposed || pending !== request) return;
-            if (request.controller.signal.aborted) {
-              delay = BACKGROUND_RETRY;
-              return;
-            }
-            if (response.status === 401 || response.status === 403) return;
-            if (response.status === 408 || response.status === 429
-              || response.status >= 500 && response.status < 600) {
-              delay = BACKGROUND_RETRY;
-              return;
-            }
-            if (response.status === 304) {
-              if (!current) delay = requestedEtag ? 0 : BACKGROUND_RETRY;
-              return;
-            }
-            if (blob && /^image\/(webp|png|jpeg)$/.test(blob.type)) {
-              next = URL.createObjectURL(blob);
-              var preview = new window.Image();
-              preview.src = next;
-              await Promise.race([interrupted, preview.decode()]);
-              if (disposed || pending !== request || request.controller.signal.aborted) return;
-              var previous = current;
-              current = next;
-              next = null;
-              etag = response.headers.get("etag");
-              image[1]({ key: key, url: current });
-              if (previous) URL.revokeObjectURL(previous);
-            } else if (!local && (response.status === 204 || response.status === 404)) clear();
-            else if (response.status !== 204) delay = BACKGROUND_RETRY;
-          } catch {
-            if (!disposed && pending === request) delay = BACKGROUND_RETRY;
-          } finally {
-            if (next) URL.revokeObjectURL(next);
-            window.clearTimeout(request.timeout);
-            if (pending === request) {
-              pending = null;
-              if (!disposed) timer = window.setTimeout(refresh, delay);
-            }
-          }
-        }
-        function changed(event) {
-          if (event.detail === sessionId || event.detail === null) {
-            cancel();
-            if (event.detail === null) {
-              clear();
-            } else void refresh();
-          }
-        }
-        function visible() {
-          if (!document.hidden) void refresh();
-        }
-        // Wait until the shell has attached this session on the daemon.
-        timer = window.setTimeout(refresh, 200);
-        window.addEventListener(BACKGROUND_CHANGED, changed);
-        window.addEventListener("focus", refresh);
-        window.addEventListener("online", refresh);
-        document.addEventListener("visibilitychange", visible);
-        return function () {
-          disposed = true;
-          cancel();
-          clear();
-          window.removeEventListener(BACKGROUND_CHANGED, changed);
-          window.removeEventListener("focus", refresh);
-          window.removeEventListener("online", refresh);
-          document.removeEventListener("visibilitychange", visible);
-        };
-      }, [sessionId, key, enabled]);
-      if (!enabled || !key || !image[0] || image[0].key !== key) return null;
-      return createPortal(reactJsxRuntime.jsx("img", {
-        className: "starry-role-backdrop", src: image[0].url, alt: "", "aria-hidden": true, draggable: false,
-      }), props.frame);
     }
 
     function RoleWorkspaceIcon() {
@@ -2776,7 +2339,7 @@ window.__ModuleLoader__.load({
       });
     }
 
-    function roleIdentityGroups(snapshot, workspaceSnapshot, pinned, verifiedTitles) {
+    function roleIdentityGroups(snapshot, workspaceSnapshot, pinned) {
       var workspacesBySession = new Map();
       for (var workspace of workspaceSnapshot.items || []) {
         for (var id of workspace.sessionIds) {
@@ -2795,16 +2358,14 @@ window.__ModuleLoader__.load({
         });
       for (var session of sessions) {
         var target = appearance(session);
-        var identity = target && typeof target.backendId === "string" && typeof target.accountId === "string" ? target : null;
-        var key = identity ? JSON.stringify([identity.backendId, identity.accountId, identity.id]) : "unresolved";
+        var installed = target?.kind === "installed_role" && /^[0-9a-f]{64}$/.test(target.pairingId) && /^[0-9a-f]{64}$/.test(target.id) ? target : null;
+        var identity = target && target.kind !== "installed_role" && typeof target.backendId === "string" && typeof target.accountId === "string" ? target : null;
+        var key = installed ? JSON.stringify(["installed_role", installed.pairingId, installed.id])
+          : identity ? JSON.stringify([identity.backendId, identity.accountId, identity.id]) : "unresolved";
         var group = groups.get(key);
         if (!group) {
-          var title = identity ? session.projectionValues["starry.role"] : "待恢复角色会话";
-          if (identity) {
-            try { title = verifiedTitles.get(key) || window.localStorage.getItem(ROLE_SOURCE_PREF + key) || title; }
-            catch (_) { title = verifiedTitles.get(key) || title; }
-          }
-          group = { key: key, identity: identity, workspaces: workspacesBySession,
+          var title = identity || installed ? session.projectionValues["starry.role"] : "待恢复角色会话";
+          group = { key: key, installed: installed, identity: identity, workspaces: workspacesBySession,
             title: title, sessions: [],
             preferenceSessions: [] };
           groups.set(key, group);
@@ -2815,6 +2376,7 @@ window.__ModuleLoader__.load({
       var names = new Map();
       for (var item of groups.values()) names.set(item.title, (names.get(item.title) || 0) + 1);
       return Array.from(groups.values(), function (group) {
+        if (group.installed && names.get(group.title) > 1) group.source = "设备 " + group.installed.pairingId.slice(0, 8) + " · 版本 " + group.installed.id.slice(0, 8);
         if (group.identity && names.get(group.title) > 1) {
           var identity = group.identity;
           group.source = new URL(identity.backendId).host + " · " + identity.accountId + " · " + identity.id.slice(0, 8);
@@ -2868,53 +2430,6 @@ window.__ModuleLoader__.load({
         if (props.archived.has(session.id)) return recent;
         return !recent || (session.updatedAt || 0) > (recent.updatedAt || 0) ? session : recent;
       }, null) || group.sessions[0];
-      var coverSession = group.identity && group.preferenceSessions[0];
-      var [cover, setCover] = react.useState(null);
-      react.useEffect(function () {
-        if (!coverSession) return;
-        var controller;
-        var coverUrl;
-        var stopped = false;
-        function publish(next) {
-          if (coverUrl) window.URL.revokeObjectURL(coverUrl);
-          coverUrl = next;
-          setCover(next ? { key: group.key, url: next } : null);
-        }
-        async function refresh() {
-          if (controller) controller.abort();
-          var attempt = controller = new AbortController();
-          try {
-            var response = await fetch("api/starry.role-source?session=" + encodeURIComponent(coverSession),
-              { signal: attempt.signal, credentials: "same-origin", cache: "no-store" });
-            if (stopped || attempt.signal.aborted) return;
-            if (response.ok) {
-              var title = response.headers.get("x-starry-role-title");
-              if (title) props.onSourceTitle(group.key, decodeURIComponent(title));
-              if (response.status === 204) { publish(null); return; }
-              var image = await response.blob();
-              if (!stopped && !attempt.signal.aborted) publish(window.URL.createObjectURL(image));
-            } else if ([401, 403, 404].includes(response.status)) publish(null);
-          } catch (_) { /* retain the last verified image during a temporary outage */ }
-        }
-        setCover(null);
-        void refresh();
-        function invalidate(event) {
-          if (event.detail) return;
-          publish(null);
-          void refresh();
-        }
-        window.addEventListener(BACKGROUND_CHANGED, invalidate);
-        var timer = window.setInterval(refresh, BACKGROUND_REFRESH);
-        return function () {
-          stopped = true;
-          controller?.abort();
-          window.clearInterval(timer);
-          window.removeEventListener(BACKGROUND_CHANGED, invalidate);
-          if (coverUrl) window.URL.revokeObjectURL(coverUrl);
-        };
-      }, [group.key, coverSession]);
-      var sourceWorkspace = sourceSession && group.workspaces.get(sourceSession.id);
-      var canCreate = props.useWorkspaceAccess(sourceWorkspace && sourceWorkspace.workspaceId, "session/create");
       react.useEffect(function () {
         if (active) expanded[1](true);
       }, [active && active.id]);
@@ -2936,9 +2451,6 @@ window.__ModuleLoader__.load({
           : ++count <= limit;
       });
       var hidden = Math.max(0, count - limit);
-      function openRole(id, mode) {
-        props.onOpenRole(id, mode);
-      }
       return reactJsxRuntime.jsxs("details", {
         className: "starry-role-group", open: searching || expanded[0],
         onToggle: function (event) {
@@ -2954,9 +2466,7 @@ window.__ModuleLoader__.load({
             title: group.source || group.title, "aria-label": group.title + "，" + group.sessions.length + " 个会话",
             children: [
               reactJsxRuntime.jsx("span", { className: "starry-role-slot starry-role-person",
-                children: cover && cover.key === group.key
-                  ? reactJsxRuntime.jsx("img", { className: "starry-role-cover", src: cover.url, alt: "" })
-                  : reactJsxRuntime.jsx(RoleWorkspaceIcon, {}) }),
+                children: reactJsxRuntime.jsx(RoleWorkspaceIcon, {}) }),
               reactJsxRuntime.jsx("span", { className: "starry-role-slot starry-role-expand",
                 children: reactJsxRuntime.jsx(primitives.IconTriangleRightFillRegular, {}) }),
               reactJsxRuntime.jsx("span", { className: "starry-role-group-label",
@@ -2964,12 +2474,6 @@ window.__ModuleLoader__.load({
               reactJsxRuntime.jsxs("span", { className: "starry-role-actions",
                 onClick: function (event) { event.stopPropagation(); event.preventDefault(); },
                 children: [
-                  group.identity && sourceSession && canCreate && !props.archived.has(sourceSession.id)
-                    && reactJsxRuntime.jsx("button", { type: "button", className: "starry-role-menu",
-                    title: "新建会话", "aria-label": group.title + "：新建会话",
-                    onClick: function (event) { event.preventDefault(); event.stopPropagation(); openRole(sourceSession.id, "new"); },
-                    children: reactJsxRuntime.jsx(primitives.IconNewChatOutlineRegular, { size: 14 }),
-                  }),
                   group.identity && sourceSession && props.renderFactorySlot("contextMenu.button", {
                     target: { kind: "starry-role", value: { key: group.key, sessionId: sourceSession.id } },
                     className: "starry-role-menu", label: group.title + "：更多角色操作",
@@ -3054,15 +2558,151 @@ window.__ModuleLoader__.load({
       }) : null;
     }
 
+    function InstalledWorkspaceOption(props) {
+      var allowed = props.useWorkspaceAccess(props.item.workspaceId, "session/create");
+      return allowed ? react.createElement("option", { value: props.item.workspaceId }, props.item.title || props.item.path) : null;
+    }
+
+    function InstalledRolePicker(props) {
+      var h = react.createElement;
+      var [opened, setOpened] = react.useState(false), [page, setPage] = react.useState(null);
+      var [edition, setEdition] = react.useState(""), [workspace, setWorkspace] = react.useState("");
+      var [busy, setBusy] = react.useState(false), [notice, setNotice] = react.useState("");
+      var [preview, setPreview] = react.useState(null);
+      var [synced, setSynced] = react.useState(false);
+      var update = Boolean(props.sourceId), active = react.useRef(null), retry = react.useRef(null);
+      var latest = react.useRef(null), checking = react.useRef(null);
+      function cancelCheck() {
+        checking.current?.abort();
+        checking.current = null;
+      }
+      react.useEffect(function () { return function () {
+        active.current = null;
+        cancelCheck();
+      }; }, []);
+      async function readPage(cursor, signal) {
+        var result = await roleOperation(cursor ? { action: "installed-list", cursor: cursor } : { action: "installed-list" }, signal);
+        if (!Array.isArray(result.roles) || typeof result.pairingId !== "string" || !result.pairingId) throw new Error("本机角色列表无效");
+        return { pairingId: result.pairingId, roles: result.roles.map(row => ({ id: row.id, title: row.title })), next: result.next };
+      }
+      function publishPage(next, before, automatic) {
+        if (before?.pairingId === next.pairingId) {
+          var changed = JSON.stringify(before.roles) !== JSON.stringify(next.roles) || before.next !== next.next;
+          if (automatic && !changed && before.pages === next.pages) return;
+          if (automatic && changed) setSynced(true);
+          setEdition(value => next.roles.some(row => row.id === value) ? value : "");
+        } else {
+          setEdition("");
+          setSynced(false);
+        }
+        latest.current = next;
+        setPage(next);
+      }
+      async function check(reopening) {
+        var before = latest.current;
+        if (!before || active.current || checking.current) return;
+        var controller = checking.current = new AbortController();
+        try {
+          var next = await readPage("", controller.signal), pages = 1;
+          if (next.pairingId !== before.pairingId) {
+            if (reopening && !controller.signal.aborted && latest.current === before) publishPage({ ...next, pages }, before, false);
+            return;
+          }
+          while (pages < before.pages && next.next) {
+            var more = await readPage(next.next, controller.signal);
+            if (more.pairingId !== before.pairingId) return;
+            next = { ...more, roles: next.roles.concat(more.roles) };
+            pages++;
+          }
+          if (!controller.signal.aborted && latest.current === before) publishPage({ ...next, pages }, before, true);
+        } catch (_) { /* Automatic checks preserve the last list when the device is unavailable. */ }
+        finally { if (checking.current === controller) checking.current = null; }
+      }
+      react.useEffect(function () {
+        if (!opened || preview) return;
+        function returned() { if (!document.hidden) void check(); }
+        window.addEventListener("focus", returned);
+        window.addEventListener("online", returned);
+        window.addEventListener(EDITIONS_CHANGED, returned);
+        document.addEventListener("visibilitychange", returned);
+        return function () {
+          window.removeEventListener("focus", returned);
+          window.removeEventListener("online", returned);
+          window.removeEventListener(EDITIONS_CHANGED, returned);
+          document.removeEventListener("visibilitychange", returned);
+        };
+      }, [opened, preview]);
+      function close(afterCommit) {
+        active.current = null; setOpened(false); setBusy(false); setPreview(null); setEdition(""); setWorkspace(""); setNotice(""); setSynced(false);
+        if (!afterCommit) void check();
+      }
+      async function load(more) {
+        if (active.current) return;
+        if (!more && latest.current) {
+          cancelCheck();
+          setOpened(true); setNotice("");
+          void check(true);
+          return;
+        }
+        cancelCheck();
+        var op = {}; active.current = op; setOpened(true); setBusy(true); setNotice("");
+        try {
+          var result = await readPage(more ? page.next : "");
+          if (active.current !== op) return;
+          if (more && result.pairingId !== page.pairingId) {
+            latest.current = null; setPage(null); setEdition(""); setSynced(false);
+            throw new Error("设备配对已更换，请重新加载角色列表");
+          }
+          var rows = new Map((more ? page.roles : []).map(row => [row.id, row]));
+          result.roles.forEach(row => rows.set(row.id, row));
+          publishPage({ ...result, roles: Array.from(rows.values()), pages: more ? page.pages + 1 : 1 }, more ? page : null, false);
+        } catch (error) { if (active.current === op) setNotice(error.message); }
+        finally { if (active.current === op) { active.current = null; setBusy(false); } }
+      }
+      var ready = edition !== props.currentEdition && page?.roles.some(row => row.id === edition)
+        && (update || (openRoleConversation && workspace && props.items.some(item => item.workspaceId === workspace)));
+      async function start() {
+        if (active.current || !ready) return;
+        cancelCheck();
+        var key = JSON.stringify([props.sourceId, page.pairingId, edition, workspace]);
+        if (retry.current?.key !== key) retry.current = { key: key, id: window.crypto.randomUUID() };
+        var id = retry.current.id, op = { creating: true }; active.current = op; setBusy(true);
+        var message = update ? (preview ? "正在应用版本…" : "正在准备预览…") : "正在创建会话…";
+        setNotice(message);
+        try {
+          var input = preview ? { action: "apply", requestId: id } : { action: "start", kind: update ? "update" : "new", requestId: id,
+            ...(update ? { sourceId: props.sourceId } : { workspaceId: workspace }), installed: { pairingId: page.pairingId, editionId: edition } };
+          var result = await awaitRoleOperation(input, function (value) { if (active.current === op) setNotice(value.message || message); });
+          if (active.current !== op) return;
+          if (update && !preview) {
+            if (result.status !== "prepared" || result.installed !== true || result.snapshotId !== edition || !result.titleAtSelection) throw new Error("本机角色预览与所选版本不符，请重新选择");
+            setPreview({ priorTitle: result.priorTitle, title: result.titleAtSelection, edition: result.snapshotId }); setNotice(""); return;
+          }
+          if (result.status !== "committed" || typeof result.sessionId !== "string" || (update && result.sessionId !== props.sourceId)) throw new Error("角色会话操作尚未完成");
+          retry.current = null; close(true); roleChanged(result.sessionId); if (!update) openRoleConversation(result.sessionId);
+        } catch (error) { if (active.current === op) { if (error.code === "preview_required") { retry.current = null; setPreview(null); } setNotice(error.message); } }
+        finally { if (active.current === op) { active.current = null; setBusy(false); } }
+      }
+      return h(react.Fragment, null,
+        update ? h(Button, { variant: "ghost", onClick: function () { void load(false); } }, "改用本机已安装版本")
+          : h("button", { type: "button", className: "starry-role-add", title: "选择本机已安装角色", "aria-label": "选择本机已安装角色",
+            onClick: function (event) { event?.preventDefault(); event?.stopPropagation(); void load(false); } }, h(RoleAddIcon)),
+        opened && h(primitives.Modal, { open: true, title: update ? "改用本机已安装版本" : "从本机角色新建会话", closeLabel: "关闭", onClose: function () { if (!active.current?.creating) close(); },
+          footer: h(Button, { disabled: busy || !ready, onClick: function () { void start(); } }, update ? (preview ? "确认改用此版本" : "预览更换") : "创建会话") },
+          !preview && page?.roles.length > 0 && h("label", null, "已安装版本", h("select", { value: edition, disabled: busy, onChange: e => setEdition(e.target.value) },
+            h("option", { value: "" }, "请选择角色版本"), page.roles.map(row => h("option",
+              { key: row.id, value: row.id, disabled: row.id === props.currentEdition },
+              row.title + " · " + row.id.slice(0, 8) + (row.id === props.currentEdition ? "（正在使用）" : ""))))),
+          page && !page.roles.length && h("p", null, "这台设备还没有已安装的角色。"),
+          !preview && (!page || page.next) && !busy && h(Button, { variant: "outline", onClick: function () { void load(Boolean(page)); } }, page ? "加载更多角色" : "重新加载"),
+          !update && page?.roles.length > 0 && h("label", null, "会话工作区", h("select", { value: workspace, disabled: busy, onChange: e => setWorkspace(e.target.value) },
+            h("option", { value: "" }, "请选择可创建会话的工作区"), props.items.filter(item => item.workspaceId).map(item => h(InstalledWorkspaceOption, { key: item.workspaceId, item: item, useWorkspaceAccess: props.useWorkspaceAccess })))),
+          (notice || busy || synced) && h("p", { role: "status" }, notice || (busy ? "正在加载角色…" : "已同步本机角色列表的变化。")),
+          preview && renderInstalledUpdatePreview({ ...preview, priorEdition: props.currentEdition })));
+    }
+
     function StarryRoleSection(props) {
       var expanded = react.useState(true);
-      var [verifiedTitles, setVerifiedTitles] = react.useState(function () { return new Map(); });
-      function rememberTitle(key, title) {
-        try { window.localStorage.setItem(ROLE_SOURCE_PREF + key, title); } catch (_) { /* memory still updates */ }
-        setVerifiedTitles(function (current) {
-          return current.get(key) === title ? current : new Map(current).set(key, title);
-        });
-      }
       var source = props.sessions;
       var snapshot = react.useSyncExternalStore(
         function (listener) { return source.subscribe(listener); },
@@ -3090,7 +2730,7 @@ window.__ModuleLoader__.load({
             })),
         }];
       }));
-      var groups = roleIdentityGroups(snapshot, workspaceSnapshot, pinned, verifiedTitles);
+      var groups = roleIdentityGroups(snapshot, workspaceSnapshot, pinned);
       var query = (props.query || "").trim().toLowerCase();
       if (query || props.archivedFilter) {
         groups = groups.map(function (group) {
@@ -3112,19 +2752,19 @@ window.__ModuleLoader__.load({
           reactJsxRuntime.jsxs("summary", { children: [
             reactJsxRuntime.jsx("span", { className: "starry-role-section-label", children: "角色" }),
             reactJsxRuntime.jsx(Chevron, {}),
-            reactJsxRuntime.jsx("button", {
-              type: "button", className: "starry-role-add", title: "新增角色", "aria-label": "新增角色",
-              onClick: function (event) { event.preventDefault(); event.stopPropagation(); props.onSelect(); },
-              children: reactJsxRuntime.jsx(RoleAddIcon, {}),
-            }),
+          // Display hint only. The Host independently checks its authenticated Peer on every exact Fetch route.
+          window.__DSH_REMOTE_ACCESS__?.owner === true && reactJsxRuntime.jsx(InstalledRolePicker, {
+            items: workspaceSnapshot.items, useWorkspaceAccess: props.useWorkspaceAccess }),
           ] }),
           reactJsxRuntime.jsx("div", { className: "starry-role-rows",
             children: groups.map(function (group) {
               return reactJsxRuntime.jsx(StarryRoleGroup,
                 Object.assign({}, props, { group: group, pinned: pinned, archived: archived,
-                  activity: activity, panelActive: panelActive, onSourceTitle: rememberTitle }), group.key);
+                  activity: activity, panelActive: panelActive,
+                  mediaVisible: Boolean(query) || expanded[0] }), group.key);
             }),
           }),
+
         ],
       });
     }
@@ -3369,46 +3009,12 @@ window.__ModuleLoader__.load({
         summaryCtx.effect(function () { return hydrateRoleSummaries(summaryCtx.sessions); });
       });
       ctx.inject(["uiWorkspace"], function (operationCtx) {
-        startRoleConversation = async function (intent, progress) {
-          var role = intent.role, requestId = intent.requestId;
-          if (!role || role.version !== 2 || typeof role.title !== "string"
-            || !role.title.trim() || role.title.length > 256 || !Array.isArray(role.assetLocators)
-            || role.assetLocators.length === 0 || role.assetLocators.length > MAX_ROLE_ASSETS) {
-            throw new Error("角色参数无效");
-          }
-          var result = await awaitRoleOperation({ action: "start", kind: "new", role: role, requestId: requestId }, progress);
-          if (result.status !== "committed" || typeof result.sessionId !== "string") throw new Error("角色会话状态无效");
-          roleChanged(result.sessionId);
-          return result.sessionId;
-        };
-        createRoleConversationFromSession = async function (sourceId, requestId, progress, snapshotId, workspaceId) {
-          var dedicated = workspaceId === DEDICATED_ROLE_WORKSPACE;
-          var result = await awaitRoleOperation({ action: "start", kind: "new", sourceId: sourceId,
-            requestId: requestId, snapshotId: snapshotId, workspaceId: dedicated ? undefined : workspaceId,
-            dedicatedWorkspace: dedicated ? true : undefined }, progress);
-          if (result.status !== "committed" || typeof result.sessionId !== "string") throw new Error("角色会话状态无效");
-          roleChanged(result.sessionId);
-          openRoleConversation(result.sessionId);
-          return result.sessionId;
-        };
-        disconnectRoleAccount = async function (intent) {
-          await roleOperation({ action: "disconnect", backendId: intent.backendId, accountId: intent.accountId });
-          signalBackgroundChange(null);
-        };
-        cancelRoleConversation = async function (requestId) {
-          cancelledConversations.add(requestId);
-          await roleOperation({ action: "cancel", requestId: requestId });
-        };
         openRoleConversation = function (sessionId) {
           operationCtx.uiWorkspace.openSession(sessionId);
         };
         if (operationCtx.effect) operationCtx.effect(function () {
           return function () {
-            startRoleConversation = null;
-            createRoleConversationFromSession = null;
             openRoleConversation = null;
-            disconnectRoleAccount = null;
-            cancelRoleConversation = null;
           };
         });
       });
@@ -3430,7 +3036,8 @@ window.__ModuleLoader__.load({
         roleCtx.slots.inject("conversation.composer", function () {
           return roleCtx.slots.register({ name: "conversation.composer", priority: -5,
             select: function (owner) {
-              return !owner.pendingInteraction && appearance(sessions.getSnapshot().byId[owner.sessionId])?.pendingRecovery
+              var summary = sessions.getSnapshot().byId[owner.sessionId];
+              return !owner.pendingInteraction && isRoleSession(summary) && appearance(summary)?.kind !== "installed_role"
                 ? { sessionId: owner.sessionId } : null;
             },
             inject: function (sessionId) {
@@ -3480,7 +3087,7 @@ window.__ModuleLoader__.load({
         sidebarCtx.inject(["contextMenus"], function (menuCtx) {
           function roleGroup(target) {
             return roleIdentityGroups(sidebarCtx.sessions.list.getSnapshot(),
-              sidebarCtx.workspaces.list.getSnapshot(), new Set(), new Map())
+              sidebarCtx.workspaces.list.getSnapshot(), new Set())
               .find(group => group.identity && group.key === target.key);
           }
           function roleSource(target) {
@@ -3648,9 +3255,7 @@ window.__ModuleLoader__.load({
         sidebarCtx.slots.inject("sidebar.workspaces", function () {
           registerPartitionedSidebar(sidebarCtx, {
             sessions: sidebarCtx.sessions.list, workspaces: sidebarCtx.workspaces.list,
-            onSelect: function () { ctx.layout.selectPanel("starry-me"); },
             onOpen: function (id) { sidebarCtx.uiWorkspace.openSession(id); },
-            onOpenRole: function (id, mode) { sidebarCtx.uiWorkspace.openSession(id); selectRolePage(ctx.layout, sidebarCtx.sessions.list, id, mode); },
           });
         });
       });

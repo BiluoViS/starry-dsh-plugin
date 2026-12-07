@@ -4,289 +4,103 @@ import { runInNewContext } from "node:vm";
 import test from "node:test";
 
 const source = readFileSync(new URL("../client/index.js", import.meta.url), "utf8");
-const start = source.indexOf("    function StarryRoleBackdrop(props)");
-const end = source.indexOf("    function StarryRoleSection(props)", start);
+const start = source.indexOf("    function StarryRolePageContent(props)");
+const end = source.indexOf("    function StarryWindowLayer(props)", start);
 assert.ok(start >= 0 && end > start);
-const timing = Object.fromEntries([...source.matchAll(/var (BACKGROUND_(?:REFRESH|RETRY|TIMEOUT)) = (\d+);/g)]
-  .map(([, name, value]) => [name, Number(value)]));
 
-function response(status = 200) {
-  return { status, headers: { get: () => '"current-background"' },
-    blob: async () => ({ type: "image/webp" }) };
+for (const kind of ["installed", "recovery", "old-projection", "no-appearance"]) {
+  test(`${kind} role details are local metadata and never contact the account library`, () => {
+    const target = kind === "installed" ? { kind: "installed_role", pairingId: "a".repeat(64), id: "b".repeat(64) }
+      : kind === "no-appearance" ? null : { accountId: "1001", id: "legacy-card", pendingRecovery: kind === "recovery" };
+    const summary = { projectionValues: { "starry.role": "Ada", "starry.role-appearance": target } };
+    const requests = [];
+    const sandbox = { react: { createElement: (type, props, ...children) => ({ type, props, children }) },
+      Button: "button", useRoleSummary: () => summary, appearance: () => target, isRoleSession: () => true,
+      window: { __DSH_REMOTE_ACCESS__: { owner: false } }, fetch: (...args) => requests.push(args) };
+    runInNewContext(source.slice(start, end), sandbox);
+    const details = sandbox.StarryRolePageContent({ sessionId: "existing" });
+    const versions = sandbox.StarryRoleManagement({ sessionId: "existing", target });
+    const view = JSON.stringify([details, versions]);
+    assert.match(view, /Ada/);
+    assert.match(view, kind === "installed" ? /本机固定版本/ : /历史角色/);
+    assert.doesNotMatch(view, /iframe|webview|https?:\/\/|\.webp|data:image|授权页面/);
+    assert.deepEqual(requests, []);
+  });
 }
 
-function fixture(t, cached = true) {
-  const listeners = new Map(), timers = new Map(), revoked = [], calls = [];
-  let timerID = 0, urlID = 0, now = 0, image, effect;
-  let decode = () => Promise.resolve();
-  let respond = (_options, url) => response(url.includes("cache=1") ? (cached ? 200 : 204) : (image ? 304 : 200));
-  const document = {
-    hidden: false,
-    addEventListener: (name, handler) => listeners.set(name, handler),
-    removeEventListener: name => listeners.delete(name),
-  };
-  const window = {
-    Image: class { decode() { return decode(); } },
-    setTimeout: (handler, delay) => { timers.set(++timerID, { handler, due: now + delay }); return timerID; },
-    clearTimeout: id => timers.delete(id),
-    addEventListener: (name, handler) => listeners.set(name, handler),
-    removeEventListener: name => listeners.delete(name),
-  };
-  const Backdrop = runInNewContext(source.slice(start, end) + "\nStarryRoleBackdrop;", {
-    document, window, AbortController,
-    ...timing, BACKGROUND_CHANGED: "background-changed",
-    useRoleSummary: () => ({}),
-    appearance: () => ({ library: "account:fixture", id: "character" }),
-    useBackgroundPreference: () => [true],
+test("role browsing and selection have no residual cloud image, snapshot or source request", () => {
+  assert.doesNotMatch(source, /api[./]starry\.role-(?:source|cover)|action:\s*"versions"/);
+  assert.equal(source.split("api/starry.role-background?session=").length, 2, "one fixed-device consumer");
+  assert.match(source, /action:\s*"installed-list"/);
+});
+
+test("owners can check the current version in the role tab and leaving cancels the result", async () => {
+  const edition = "b".repeat(64);
+  const target = { kind: "installed_role", id: edition, pairingId: "a".repeat(64) };
+  const ref = { current: null };
+  let state, dispose, calls = [], respond;
+  const sandbox = {
     react: {
-      useState: () => [image, value => { image = value; }],
-      useEffect: callback => { effect = callback; },
+      Fragment: "fragment", createElement: (type, props, ...children) => ({ type, props, children }),
+      useState: () => [state, value => { state = value; }],
+      useRef: () => ref, useEffect: create => { dispose = create(); },
     },
-    URL: {
-      createObjectURL: () => "blob:character-background-" + ++urlID,
-      revokeObjectURL: value => revoked.push(value),
-    },
-    fetch: async (url, options) => {
-      calls.push({ url, options });
-      return respond(options, url);
-    },
-    createPortal: child => child,
-    reactJsxRuntime: { jsx: (_type, props) => props },
-  });
-  Backdrop({ sessionId: "role", sessions: {}, frame: {} });
-  const dispose = effect();
-  t.after(dispose);
-  const flush = () => new Promise(setImmediate);
-  return {
-    document, calls, revoked, timers, listeners, dispose, flush,
-    get image() { return image; },
-    set respond(value) { respond = value; },
-    set decode(value) { decode = value; },
-    async emit(name, detail) {
-      listeners.get(name)?.({ detail });
-      await flush();
-    },
-    async advance(duration) {
-      const until = now + duration;
-      await flush();
-      while (true) {
-        const next = [...timers].filter(([, timer]) => timer.due <= until)
-          .sort((a, b) => a[1].due - b[1].due || a[0] - b[0])[0];
-        if (!next) break;
-        now = next[1].due;
-        timers.delete(next[0]);
-        next[1].handler();
-        await flush();
-      }
-      now = until;
-      await flush();
-    },
+    AbortController, Button: "button", InstalledRolePicker: () => null,
+    window: { __DSH_REMOTE_ACCESS__: { owner: false } },
+    roleOperation: (input, signal) => { calls.push({ input, signal }); return new Promise(done => { respond = done; }); },
   };
-}
-
-test("mount displays the disk cache before a pending online update", async t => {
-  const f = fixture(t);
-  f.respond = (_options, url) => url.includes("cache=1") ? response() : new Promise(() => {});
-  await f.advance(200);
-  assert.ok(f.image?.url);
-  assert.ok(f.calls[0].url.endsWith("&cache=1"));
-  assert.ok(!f.calls[1].url.includes("cache=1"));
-  await f.advance(900000);
-  assert.ok(f.image?.url, "a cached display image has no online authorization expiry");
-  assert.deepEqual(f.revoked, []);
+  runInNewContext(source.slice(start, end), sandbox);
+  const management = () => sandbox.StarryRoleManagement({ sessionId: "session-current", target, pendingEdits: true });
+  assert.doesNotMatch(JSON.stringify(management()), /InstalledRoleCheck|检查当前版本/);
+  sandbox.window.__DSH_REMOTE_ACCESS__.owner = true;
+  const control = management().children[2].children[0];
+  assert.equal(control.type.name, "InstalledRoleCheck");
+  assert.equal(calls.length, 0);
+  const draw = () => control.type(control.props);
+  const verify = draw().children[0].props.onClick;
+  const request = verify();
+  assert.equal(JSON.stringify(calls[0].input), '{"action":"installed-check","sourceId":"session-current"}');
+  respond({ status: "readable", editionId: edition });
+  await request;
+  assert.match(state.message, /可读取.*运行仍须/);
+  const late = verify();
+  dispose();
+  assert.equal(calls[1].signal.aborted, true);
+  respond({ status: "readable", editionId: "c".repeat(64) });
+  await late;
+  assert.match(state.message, /正在检查/);
 });
 
-test("an empty disk cache falls through to the authorized download", async t => {
-  const f = fixture(t, false);
-  await f.advance(200);
-  assert.equal(f.calls.length, 2);
-  assert.equal(f.calls[1].options.headers, undefined);
-  assert.ok(f.image?.url);
-});
 
-test("occlusion preserves one mounted image through low-frequency ETag updates", async t => {
-  const f = fixture(t);
-  await f.advance(200);
-  const url = f.image.url;
-  f.document.hidden = true;
-  await f.emit("visibilitychange");
-  await f.advance(900000);
-  assert.equal(f.image?.url, url);
-  assert.equal(f.calls.length, 5);
-  assert.ok(f.calls.slice(1).every(call => call.options.headers["If-None-Match"] === '"current-background"'));
-  assert.deepEqual(f.revoked, []);
-});
-
-for (const status of [408, 429, 502]) {
-  test(`a temporary ${status} retains the background and retries promptly`, async t => {
-    const f = fixture(t);
-    await f.advance(200);
-    const url = f.image.url;
-    f.respond = () => response(status);
-    await f.emit("focus");
-    assert.equal(f.image?.url, url);
-    f.respond = () => response(304);
-    await f.advance(timing.BACKGROUND_RETRY);
-    assert.equal(f.calls.length, 4);
-    assert.equal(f.image.url, url);
-    assert.deepEqual(f.revoked, []);
-  });
-}
-
-test("extended network failure retains the image and reconnect immediately revalidates it", async t => {
-  const f = fixture(t);
-  await f.advance(200);
-  const url = f.image.url;
-  f.respond = () => { throw new TypeError("offline"); };
-  await f.emit("focus");
-  await f.advance(3600000);
-  assert.equal(f.image?.url, url);
-  assert.deepEqual(f.revoked, []);
-  f.respond = () => response(304);
-  const count = f.calls.length;
-  await f.emit("online");
-  assert.equal(f.calls.length, count + 1);
-  assert.equal(f.image?.url, url);
-});
-
-test("visibility, focus and reconnect coalesce while a refresh is pending", async t => {
-  const f = fixture(t);
-  let complete;
-  f.respond = () => new Promise(resolve => { complete = resolve; });
-  await f.advance(200);
-  await f.emit("focus");
-  await f.emit("online");
-  f.document.hidden = false;
-  await f.emit("visibilitychange");
-  assert.equal(f.calls.length, 1);
-  assert.equal(f.calls[0].options.signal.aborted, false);
-  complete(response());
-  await f.flush();
-  assert.ok(f.image?.url);
-});
-
-test("a slow retry after timeout retains the same mounted image", async t => {
-  const f = fixture(t);
-  await f.advance(200);
-  const url = f.image.url;
-  f.respond = ({ signal }) => new Promise((_resolve, reject) => {
-    signal.addEventListener("abort", () => reject(signal.reason), { once: true });
-  });
-  await f.advance(timing.BACKGROUND_REFRESH + timing.BACKGROUND_TIMEOUT);
-  let complete;
-  f.respond = () => new Promise(resolve => { complete = resolve; });
-  await f.advance(timing.BACKGROUND_RETRY + 8000);
-  assert.equal(f.image?.url, url);
-  complete(response(304));
-  await f.flush();
-  assert.equal(f.image?.url, url);
-  assert.deepEqual(f.revoked, []);
-});
-
-test("ignored abort cannot block refreshes or publish a late replacement", async t => {
-  const f = fixture(t);
-  await f.advance(200);
-  const url = f.image.url;
-  let late;
-  f.respond = () => new Promise(resolve => { late = resolve; });
-  await f.advance(timing.BACKGROUND_REFRESH + timing.BACKGROUND_TIMEOUT);
-  assert.equal(f.calls.at(-1).options.signal.aborted, true);
-  f.respond = () => response(304);
-  await f.advance(timing.BACKGROUND_RETRY);
-  assert.equal(f.calls.length, 4);
-  late(response());
-  await f.flush();
-  assert.equal(f.image?.url, url);
-  assert.deepEqual(f.revoked, []);
-});
-
-test("stuck body reads also time out without clearing the image", async t => {
-  const f = fixture(t);
-  await f.advance(200);
-  const url = f.image.url;
-  let late;
-  f.respond = () => ({ ...response(), blob: () => new Promise(resolve => { late = resolve; }) });
-  await f.emit("focus");
-  await f.advance(timing.BACKGROUND_TIMEOUT);
-  f.respond = () => response(304);
-  await f.advance(timing.BACKGROUND_RETRY);
-  late({ type: "image/webp" });
-  await f.flush();
-  assert.equal(f.image?.url, url);
-  assert.deepEqual(f.revoked, []);
-});
-
-for (const status of [401, 403]) {
-  test(`an online ${status} does not revoke a previously downloaded display image`, async t => {
-    const f = fixture(t);
-    await f.advance(200);
-    const url = f.image.url;
-    f.respond = () => response(status);
-    await f.emit("focus");
-    await f.advance(900000);
-    assert.equal(f.image?.url, url);
-    assert.deepEqual(f.revoked, []);
-  });
-}
-
-for (const status of [204, 404]) {
-  test(`a confirmed missing background or session (${status}) clears the image`, async t => {
-    const f = fixture(t);
-    await f.advance(200);
-    const url = f.image.url;
-    f.respond = () => response(status);
-    await f.emit("focus");
-    assert.equal(f.image, null);
-    assert.deepEqual(f.revoked, [url]);
-  });
-}
-
-test("invalid update bytes preserve the old image; a valid replacement releases it", async t => {
-  const f = fixture(t);
-  await f.advance(200);
-  const url = f.image.url;
-  f.respond = () => ({ ...response(), blob: async () => ({ type: "text/html" }) });
-  await f.emit("focus");
-  assert.equal(f.image?.url, url);
-  assert.deepEqual(f.revoked, []);
-  f.respond = () => response();
-  await f.advance(timing.BACKGROUND_RETRY);
-  assert.notEqual(f.image?.url, url);
-  assert.deepEqual(f.revoked, [url]);
-});
-
-test("a failed decoder keeps the old image and releases the unusable replacement", async t => {
-  const f = fixture(t);
-  await f.advance(200);
-  const url = f.image.url;
-  f.respond = () => response();
-  f.decode = () => Promise.reject(new Error("broken image"));
-  await f.emit("focus");
-  assert.equal(f.image?.url, url);
-  assert.deepEqual(f.revoked, ["blob:character-background-2"]);
-});
-
-test("background edits supersede pending replies; logout and unmount clear local display state", async t => {
-  const f = fixture(t);
-  await f.advance(200);
-  const oldURL = f.image.url;
-  let complete;
-  f.respond = () => new Promise(resolve => { complete = resolve; });
-  await f.emit("focus");
-  const stale = f.calls.at(-1);
-  await f.emit("background-changed", "another-role");
-  assert.equal(stale.options.signal.aborted, false);
-  f.respond = () => response();
-  await f.emit("background-changed", "role");
-  assert.equal(stale.options.signal.aborted, true);
-  const newURL = f.image.url;
-  complete(response());
-  await f.flush();
-  assert.equal(f.image.url, newURL);
-  assert.deepEqual(f.revoked, [oldURL]);
-  await f.emit("background-changed", null);
-  assert.equal(f.image, null);
-  assert.equal(f.timers.size, 0);
-  f.dispose();
-  assert.equal(f.listeners.size, 0);
+test("installed backdrop reads only its session, isolates late bytes and honors per-session preferences", async () => {
+  const roles = { a: { kind: "installed_role", pairingId: "a".repeat(64), id: "b".repeat(64) }, b: { kind: "installed_role", pairingId: "a".repeat(64), id: "c".repeat(64) }, legacy: { pendingRecovery: true } };
+  const calls = [], urls = [], revoked = [], storage = new Map(), listeners = new Map();
+  let next, cleanup, timer, image, status = 200, delayBlob;
+  const events = { addEventListener: (e, fn) => listeners.set(e,fn), removeEventListener: e => listeners.delete(e) };
+  const sandbox = { react: {
+    useState: () => [image,v => { image=v; }], useSyncExternalStore: (_sub,read) => read(),
+    useEffect: fn => { next = fn; }, createElement: (type, props) => ({ type, props }),
+  }, Button: "button", appearance: v => v, useRoleSummary: (_, id) => roles[id], createPortal: v => v,
+  window: { ...events, __DSH_REMOTE_ACCESS__: { owner: true }, localStorage: { getItem: k => storage.get(k), setItem: (k,v) => storage.set(k,v) },
+    setTimeout: fn => { timer=fn; return 1; }, clearTimeout: () => { timer=null; }, dispatchEvent: () => {} },
+  document: { ...events, hidden: false }, CustomEvent: class {}, AbortController,
+  URL: { createObjectURL: () => { const url = `blob:${urls.length}`; urls.push(url); return url; }, revokeObjectURL: u => revoked.push(u) },
+  fetch: async (url, init) => { calls.push([url, init]); return { status, blob: () => delayBlob || Promise.resolve({ type: "image/png" }) }; } };
+  runInNewContext(source.slice(source.indexOf("    var backdropPreferenceEvent"), start),sandbox);
+  const draw = id => sandbox.InstalledRoleBackdrop({ sessionId: id });
+  const mount = id => { const first = draw(id); cleanup?.(); cleanup = next(); return first; };
+  const flush = () => new Promise(setImmediate);
+  mount("legacy"); assert.equal(timer, undefined); assert.equal(calls.length, 0);
+  sandbox.window.__DSH_REMOTE_ACCESS__.owner=false; mount("a"); assert.equal(calls.length,0); assert.equal(timer,undefined);
+  sandbox.window.__DSH_REMOTE_ACCESS__.owner=true; mount("a"); timer(); await flush();
+  assert.equal(calls[0][0],"api/starry.role-background?session=a"); assert.equal(calls[0][1].credentials,"same-origin");
+  assert.equal(draw("a").props.src,"blob:0");
+  status=403; listeners.get("focus")(); await flush(); assert.equal(draw("a"),null); assert.deepEqual(revoked,["blob:0"]);
+  status=200; let finish; delayBlob=new Promise(done => { finish=done; }); listeners.get("focus")(); await flush();
+  assert.equal(mount("b"),null); finish({ type: "image/png" }); await flush(); assert.equal(draw("b"),null);
+  delayBlob=null; timer(); await flush(); assert.equal(draw("b").props.src,"blob:1");
+  const toggle = id => sandbox.InstalledBackdropToggle({ sessionId: id }).props;
+  assert.equal(toggle("b")["aria-pressed"],true); toggle("b").onClick(); assert.equal(toggle("b")["aria-pressed"],false);
+  assert.equal(mount("b"),null); assert.equal(timer,null); assert.equal(toggle("a")["aria-pressed"],true);
+  assert.deepEqual(urls,revoked);
 });
