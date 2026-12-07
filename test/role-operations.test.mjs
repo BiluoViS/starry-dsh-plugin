@@ -19,6 +19,10 @@ async function fixture(t) {
   const parameters = { version: 2, title: "Ada", ...Object.fromEntries(
     ["accountId", "backendId"].map(key => [key, old.identity[key]])), assetLocators: old.assetLocators, expectedVersions: {} };
   let flushFailure = false;
+  let client = "f280d678-2aa1-42e8-93d4-74d39a687255";
+  let referenceAuthorized = true;
+  let lostAction;
+  const receipts = [], pins = new Set();
   let skillFailure = false;
   let unavailable = [];
   const book = "30000000-0000-4000-8000-000000000001";
@@ -29,7 +33,11 @@ async function fixture(t) {
       archiveSession: async id => { if (!archived.includes(id)) archived.push(id); },
       unarchiveSession: async id => { if (archived.includes(id)) archived.splice(archived.indexOf(id), 1); } },
     agents: { get: id => agents.get(id) },
-    sessions: { async flush() { if (flushFailure) throw new Error("disk busy"); return true; } },
+    sessions: { async flush() {
+      receipts.push("flush");
+      if (flushFailure) throw new Error("disk busy");
+      return true;
+    } },
     sessionQuery: { async observeSession(id, options) {
       assert.equal(options.projectionMode, "none");
       const agent = agents.get(id);
@@ -76,11 +84,57 @@ async function fixture(t) {
         enabled: true, activation: next ? "on_demand" : "always", required: false, sort_order: 0, purpose: "" }] };
     } }),
   };
+  const installed = { pairingId: '9'.repeat(64), editionId: 'a'.repeat(64) };
+  let editionDamaged = false;
+  let onCheck;
+  const device = {
+    list: async () => ({ roles: [{ id: installed.editionId, title: 'Fixed Device Role' }], next: '', pairingId: installed.pairingId }),
+    async check(role, signal) {
+      signal.throwIfAborted();
+      assert.equal(role.pairingId, installed.pairingId);
+      assert.equal(role.editionId, installed.editionId);
+      if (editionDamaged) throw new Error("原资料库固定版损坏，请使用归档修复");
+      await onCheck?.();
+    },
+    async prepare(input, operationId, signal) {
+      signal.throwIfAborted();
+      if (input.pairingId !== installed.pairingId) throw new Error('different device');
+      return { schema: 'starry.installed-role', schemaVersion: 1, ...input, titleAtSelection: 'Fixed Device Role', operationId };
+    },
+    async confirm(role, signal) {
+      signal.throwIfAborted();
+      assert.equal(role.pairingId, installed.pairingId);
+    },
+    async referenceOwner() { return client; },
+    async matchInstallDevice(device, _signal, pairing = installed.pairingId) {
+      if (pairing !== installed.pairingId || device.workspaceId !== "host-library" || device.instanceId !== "host-instance") {
+        throw new Error("another installation device");
+      }
+      return { pairingId: pairing, clientId: client };
+    },
+    async maintainReference(role, expected, key, action, signal) {
+      signal.throwIfAborted();
+      if (expected !== client) throw new Error("registration has changed");
+      if (!referenceAuthorized) throw new Error("reference authority disabled");
+      const pin = `${client}/${role.editionId}/${key}`;
+      receipts.push([action, pin]);
+      if (action === "register") pins.add(pin);
+      else pins.delete(pin);
+      if (lostAction === action) { lostAction = undefined; throw new Error("reference response lost"); }
+    },
+    async commit(agent, role, signal, guard) {
+      signal.throwIfAborted();
+      guard();
+      assert([...pins].some(pin => pin.startsWith(`${client}/${role.editionId}/${agent.id}:`)));
+      receipts.push("append");
+      agent.events.push({ type: ROLE_RECORD, data: role });
+    },
+  };
   let operations;
-  const restart = () => {
+  const restart = (cloud = true) => {
     operations?.dispose();
-    operations = new RoleOperations(home, "isolated-profile", host, () => roleAdapter, error => assert.fail(String(error)),
-      undefined, () => ["预设「自定义」"]);
+    operations = new RoleOperations(home, "isolated-profile", host, cloud ? () => roleAdapter : undefined, error => assert.fail(String(error)),
+      undefined, () => ["预设「自定义」"], device);
   };
   restart();
   t.after(async () => { operations.dispose(); await rm(home, { recursive: true, force: true }); });
@@ -99,10 +153,283 @@ async function fixture(t) {
     assert.fail("owner operation did not settle");
   };
   const start = requestId => post({ action: "start", kind: "new", role: parameters, workspaceId: workspace.id, requestId });
-  return { post, start, settled, restart, recover: () => operations.recover(), agents, created, archived, nextId, parameters, workspaces,
+  return { post, start, settled, restart, recover: () => operations.recover(), agents, created, archived, installed, nextId, parameters, workspaces,
+    receipts, pins, replaceRegistration: () => { client = "fa04982e-b251-4356-b1e5-1f3d838cb131"; },
+    referenceAuthorized: value => { referenceAuthorized = value; }, loseResponse: action => { lostAction = action; },
     unavailable: value => { unavailable = value; },
+    editionDamaged: value => { editionDamaged = value; },
+    onCheck: callback => { onCheck = callback; },
     flushFailure: value => { flushFailure = value; }, skillFailure: value => { skillFailure = value; } };
 }
+
+test("owner device action lists exact versions and writes only the durable reference before unparking", async t => {
+  const suite = await fixture(t);
+  const listed = await suite.post({ action: 'installed-list' });
+  assert.deepEqual(listed.roles, [{ id: suite.installed.editionId, title: 'Fixed Device Role' }]);
+  const intent = { action: 'start', kind: 'new', requestId: 'device-one', workspaceId: 'workspace-1', installed: suite.installed };
+  const smuggled = await suite.post({ ...intent, installed: { ...suite.installed, origin: 'http://127.0.0.1:80/' } });
+  assert.equal(smuggled.http, 409);
+  await suite.post({ ...intent, requestId: 'device-other', installed: { ...suite.installed, pairingId: 'f'.repeat(64) } });
+  assert.match((await suite.settled('device-other')).message, /different device/);
+  assert.equal(suite.created.length, 0);
+  suite.flushFailure(true);
+  await suite.post(intent);
+  assert.match((await suite.settled('device-one')).message, /disk busy/);
+  assert.deepEqual(suite.archived, suite.created);
+  suite.restart();
+  suite.flushFailure(false);
+  await suite.recover();
+  const committed = await suite.settled('device-one');
+  assert.equal(committed.status, 'committed');
+  assert.equal(suite.created.length, 1);
+  assert.deepEqual(suite.archived, []);
+  assert.deepEqual(suite.agents.get(committed.sessionId).events, [{ type: ROLE_RECORD,
+    data: { schema: 'starry.installed-role', schemaVersion: 1, ...suite.installed,
+      titleAtSelection: 'Fixed Device Role', operationId: 'device-one' } }]);
+  assert.equal((await suite.post({ ...intent, installed: { ...suite.installed, editionId: 'b'.repeat(64) } })).http, 409);
+});
+
+test("current role check reads the persisted version and never mutates session or reference", async t => {
+  const suite = await fixture(t);
+  const request = { action: 'installed-check', sourceId: 'missing-session' };
+  assert.equal((await suite.post({ ...request, editionId: suite.installed.editionId })).http, 400);
+  assert.equal((await suite.post(request)).http, 404);
+  await suite.post({ action: 'start', kind: 'new', requestId: 'create-for-check', workspaceId: 'workspace-1', installed: suite.installed });
+  const committed = await suite.settled('create-for-check');
+  assert.equal(committed.status, 'committed');
+  const agent = suite.agents.get(committed.sessionId);
+  const events = structuredClone(agent.events);
+  const receipts = structuredClone(suite.receipts);
+  const check = { ...request, sourceId: committed.sessionId };
+  assert.deepEqual(await suite.post(check), { status: 'readable', editionId: suite.installed.editionId, http: 200 });
+  suite.editionDamaged(true);
+  assert.match((await suite.post(check)).message, /归档修复/);
+  assert.deepEqual(agent.events, events);
+  assert.deepEqual(suite.receipts, receipts);
+  suite.editionDamaged(false);
+  suite.onCheck(() => agent.events.push({ type: ROLE_RECORD, data: {
+    ...events.at(-1).data, editionId: 'b'.repeat(64), operationId: 'concurrent-change',
+  } }));
+  assert.match((await suite.post(check)).message, /版本已改变/);
+  assert.equal(agent.events.length, events.length + 1);
+  assert.deepEqual(suite.receipts, receipts);
+});
+
+test("owner confirmation requires protection, and lost replies retry the same pin and native record", async t => {
+  const suite = await fixture(t);
+  const intent = { action: "start", kind: "new", requestId: "new-protected", workspaceId: "workspace-1", installed: suite.installed };
+  suite.referenceAuthorized(false);
+  await suite.post(intent);
+  assert.match((await suite.settled(intent.requestId)).message, /authority disabled/);
+  assert.equal(suite.created.length, 0);
+  assert.equal(suite.pins.size, 0);
+  suite.referenceAuthorized(true);
+  suite.loseResponse("register");
+  await suite.post(intent);
+  assert.match((await suite.settled(intent.requestId)).message, /response lost/);
+  assert.equal(suite.created.length, 0);
+  assert.equal(suite.pins.size, 1);
+  suite.restart(false);
+  await suite.recover();
+  const committed = await suite.settled(intent.requestId);
+  assert.equal(committed.status, "committed");
+  assert.equal(suite.created.length, 1);
+  assert.deepEqual(suite.receipts.slice(0, 2), [["register", [...suite.pins][0]], ["register", [...suite.pins][0]]]);
+  assert.deepEqual(suite.receipts.slice(2), ["append", "flush"]);
+  const existing = await suite.post({ ...intent, requestId: "reuse-protected" });
+  assert.ok(existing.status);
+  assert.equal((await suite.settled("reuse-protected")).sessionId, committed.sessionId);
+  assert.equal(suite.created.length, 1);
+  assert.equal(suite.pins.size, 1);
+});
+
+test("edition changes preserve history and both pins until flush; release is safely replayed", async t => {
+  const suite = await fixture(t);
+  await suite.post({ action: "start", kind: "new", requestId: "open-A", installed: suite.installed, workspaceId: "workspace-1" });
+  const { sessionId } = await suite.settled("open-A");
+  const [firstPin] = suite.pins;
+  const agent = suite.agents.get(sessionId);
+  agent.events.push({ type: "user/message", data: { text: "unchanged" } });
+  const start = { action: "start", kind: "update", requestId: "apply-B", sourceId: sessionId,
+    installed: { ...suite.installed, editionId: suite.nextId } };
+  await suite.post(start);
+  assert.equal((await suite.settled(start.requestId)).status, "prepared");
+  assert.deepEqual([...suite.pins], [firstPin]);
+  suite.flushFailure(true);
+  await suite.post({ action: "apply", requestId: start.requestId });
+  assert.match((await suite.settled(start.requestId)).message, /disk busy/);
+  assert.equal(suite.pins.size, 2);
+  assert.equal(suite.receipts.at(-1), "flush");
+  assert.equal((await suite.post({ action: "cancel", requestId: start.requestId })).http, 409);
+  suite.flushFailure(false);
+  suite.loseResponse("release");
+  await suite.post({ action: "apply", requestId: start.requestId });
+  assert.match((await suite.settled(start.requestId)).message, /response lost/);
+  assert.equal(suite.pins.has(firstPin), false);
+  assert.equal(suite.pins.size, 1);
+  suite.restart(false);
+  await suite.recover();
+  assert.equal((await suite.settled(start.requestId)).sessionId, sessionId);
+  assert.deepEqual(agent.events.map(event => event.data.operationId ?? event.data.text), ["open-A", "unchanged", "apply-B"]);
+  const back = { ...start, requestId: "return-A", installed: suite.installed };
+  await suite.post(back);
+  assert.equal((await suite.settled(back.requestId)).status, "prepared");
+  await suite.post({ action: "apply", requestId: back.requestId });
+  assert.equal((await suite.settled(back.requestId)).sessionId, sessionId);
+  const [current] = suite.pins;
+  assert.ok(current.includes(`/${suite.installed.editionId}/${sessionId}:`));
+  assert.notEqual(current, firstPin);
+  assert.equal(suite.pins.size, 1);
+});
+
+test("Web preview freezes the installation device, prior edition and registration", async t => {
+  const suite = await fixture(t);
+  const match = { action: "installed-match", workspaceId: "host-library", instanceId: "host-instance" };
+  assert.deepEqual(await suite.post(match), { http: 200, pairingId: suite.installed.pairingId });
+  assert.match((await suite.post({ ...match, instanceId: "wrong" })).message, /another installation device/);
+  await suite.post({ action: "start", kind: "new", requestId: "existing", installed: suite.installed, workspaceId: "workspace-1" });
+  const { sessionId } = await suite.settled("existing");
+  const agent = suite.agents.get(sessionId);
+  const initial = agent.events.slice();
+  const start = { action: "start", kind: "update", requestId: "web-preview", sourceId: sessionId,
+    installed: { ...suite.installed, editionId: suite.nextId },
+    webUpdate: { workspaceId: "host-library", instanceId: "host-instance", priorEditionId: suite.installed.editionId } };
+  await suite.post({ ...start, requestId: "different-install", webUpdate: { ...start.webUpdate, instanceId: "wrong" } });
+  assert.match((await suite.settled("different-install")).message, /another installation device/);
+  await suite.post({ ...start, requestId: "changed-binding", webUpdate: { ...start.webUpdate, priorEditionId: "c".repeat(64) } });
+  assert.match((await suite.settled("changed-binding")).message, /原会话版本已改变/);
+  await suite.post(start);
+  assert.equal((await suite.settled(start.requestId)).snapshotId, suite.nextId);
+  assert.deepEqual(agent.events, initial);
+  assert.equal(suite.pins.size, 1);
+  suite.replaceRegistration();
+  suite.restart(false);
+  await suite.post({ action: "apply", requestId: start.requestId });
+  assert.match((await suite.settled(start.requestId)).message, /registration has changed/);
+  assert.deepEqual(agent.events, initial);
+  assert.equal(suite.pins.size, 1);
+});
+
+test("a prepared Web confirmation cannot replace a binding that went away and back", async t => {
+  const suite = await fixture(t);
+  await suite.post({ action: "start", kind: "new", requestId: "existing", installed: suite.installed, workspaceId: "workspace-1" });
+  const { sessionId } = await suite.settled("existing");
+  const next = { ...suite.installed, editionId: suite.nextId };
+  const base = { action: "start", kind: "update", sourceId: sessionId, installed: next };
+  await suite.post({ ...base, requestId: "web-old-preview",
+    webUpdate: { workspaceId: "host-library", instanceId: "host-instance", priorEditionId: suite.installed.editionId } });
+  assert.equal((await suite.settled("web-old-preview")).status, "prepared");
+  for (const [requestId, installed] of [["independent-update", next], ["return-to-old-edition", suite.installed]]) {
+    await suite.post({ ...base, requestId, installed });
+    assert.equal((await suite.settled(requestId)).status, "prepared");
+    await suite.post({ action: "apply", requestId });
+    assert.equal((await suite.settled(requestId)).sessionId, sessionId);
+  }
+  const events = suite.agents.get(sessionId).events.slice();
+  await suite.post({ action: "apply", requestId: "web-old-preview" });
+  assert.match((await suite.settled("web-old-preview")).message, /会话在准备期间已改变/);
+  assert.deepEqual(suite.agents.get(sessionId).events, events);
+  assert.equal(suite.pins.size, 1);
+});
+
+test("a journal with a possibly registered pin cannot transfer its authority on re-pair", async t => {
+  const suite = await fixture(t);
+  const intent = { action: "start", kind: "new", requestId: "lost-registration", workspaceId: "workspace-1", installed: suite.installed };
+  suite.loseResponse("register");
+  await suite.post(intent);
+  assert.match((await suite.settled(intent.requestId)).message, /response lost/);
+  const before = [...suite.pins];
+  suite.replaceRegistration();
+  suite.restart(false);
+  await suite.recover();
+  assert.match((await suite.settled(intent.requestId)).message, /registration has changed/);
+  assert.deepEqual([...suite.pins], before);
+  assert.equal(suite.created.length, 0);
+});
+
+test("production cutover never resumes a parked legacy journal or accepts old commands", async t => {
+  const suite = await fixture(t);
+  suite.flushFailure(true);
+  await suite.start('old-in-progress');
+  assert.match((await suite.settled('old-in-progress')).message, /disk busy/);
+  assert.deepEqual(suite.archived, suite.created);
+  const original = suite.created[0];
+  const records = suite.agents.get(original).events.slice();
+  suite.restart(false);
+  suite.flushFailure(false);
+  await suite.recover();
+  for (const action of ['start', 'status', 'apply', 'cancel', 'versions', 'disconnect']) {
+    assert.equal((await suite.post({ action, requestId: 'old-in-progress' })).http, 410);
+  }
+  assert.deepEqual(suite.created, [original]);
+  assert.deepEqual(suite.archived, [original]);
+  assert.deepEqual(suite.agents.get(original).events, records);
+});
+
+test("manual migration previews the exact installed role and appends only after confirmation", async t => {
+  const suite = await fixture(t);
+  await suite.start('cloud-start');
+  const { sessionId } = await suite.settled('cloud-start');
+  const agent = suite.agents.get(sessionId);
+  const message = { type: 'user/message', data: { text: 'keep my historical conversation' } };
+  agent.events.push(message);
+  const start = { action: 'start', kind: 'update', requestId: 'migrate', sourceId: sessionId, installed: suite.installed };
+  await suite.post(start);
+  const preview = await suite.settled('migrate');
+  assert.equal(preview.status, 'prepared');
+  assert.equal(preview.installed, true);
+  assert.equal(preview.snapshotId, suite.installed.editionId);
+  assert.equal(preview.priorTitle, 'Ada');
+  assert.equal(agent.events.length, 2);
+  suite.restart();
+  await suite.recover();
+  assert.equal((await suite.settled('migrate')).status, 'prepared');
+  assert.equal(agent.events.length, 2);
+  await suite.post({ action: 'apply', requestId: 'migrate' });
+  assert.equal((await suite.settled('migrate')).sessionId, sessionId);
+  assert.equal(suite.created.length, 1);
+  assert.equal(agent.events[1], message);
+  assert.equal(agent.events.at(-1).data.editionId, suite.installed.editionId);
+  assert.equal(agent.events.at(-1).data.schema, 'starry.installed-role');
+});
+
+test("installed role migration never overwrites a selection changed since preview", async t => {
+  const suite = await fixture(t);
+  await suite.start('cloud-start');
+  const { sessionId } = await suite.settled('cloud-start');
+  const agent = suite.agents.get(sessionId);
+  await suite.post({ action: 'start', kind: 'update', requestId: 'stale', sourceId: sessionId, installed: suite.installed });
+  assert.equal((await suite.settled('stale')).status, 'prepared');
+  const concurrent = { type: ROLE_RECORD, data: selectionRecord({ operationId: 'other', id: 'b'.repeat(64) }) };
+  agent.events.push(concurrent);
+  await suite.post({ action: 'apply', requestId: 'stale' });
+  assert.match((await suite.settled('stale')).message, /会话在准备期间已改变/);
+  assert.equal(agent.events.at(-1), concurrent);
+  assert.equal(agent.events.length, 2);
+});
+
+test("an installed conversation can change edition in its own paired library only", async t => {
+  const suite = await fixture(t);
+  const prepared = newId => suite.post({
+    action: 'start', kind: 'update', requestId: newId, sourceId: sessionId, installed: suite.installed,
+  });
+  await suite.start('rebind-source');
+  const { sessionId } = await suite.settled('rebind-source');
+  const agent = suite.agents.get(sessionId);
+  const data = { schema: 'starry.installed-role', schemaVersion: 1, ...suite.installed,
+    pairingId: 'f'.repeat(64), editionId: 'b'.repeat(64), titleAtSelection: 'Previously installed', operationId: 'previous' };
+  agent.events.push({ type: ROLE_RECORD, data });
+  await prepared('different-library');
+  assert.match((await suite.settled('different-library')).message, /属于另一设备库/);
+  assert.equal(agent.events.length, 2);
+  data.pairingId = suite.installed.pairingId;
+  await prepared('same-library');
+  assert.equal((await suite.settled('same-library')).status, 'prepared');
+  await suite.post({ action: 'apply', requestId: 'same-library' });
+  assert.equal((await suite.settled('same-library')).sessionId, sessionId);
+  assert.equal(agent.events.length, 3);
+  assert.equal(agent.events.at(-1).data.editionId, suite.installed.editionId);
+});
 
 test("different requests reuse one empty matching draft; an active conversation is not reused", async t => {
   const suite = await fixture(t);
