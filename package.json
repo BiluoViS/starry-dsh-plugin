@@ -62,7 +62,7 @@
     "lint": "node scripts/lint.mjs",
     "lint:selftest": "node scripts/lint.mjs --self-test",
     "test": "node --test \"test/*.test.mjs\"",
-    "prepack": "npm run build && node scripts/verify-core-release.mjs",
+    "prepack": "npm run build && node scripts/verify-core-release.mjs && node scripts/verify-cli-release.mjs",
     "install-cli": "node scripts/install-cli.mjs",
     "restart-dsh": "node scripts/restart-dsh.mjs"
   },

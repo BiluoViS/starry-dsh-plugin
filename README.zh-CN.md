@@ -29,7 +29,7 @@ dsh plugin --profile web add "/path/to/starry-dsh-plugin-VERSION.tgz"
 
 本地联调时，将四个 Dart 仓库克隆到本仓库的同级目录，在注入服务中把 `pubspec_overrides.yaml.example` 复制为 `pubspec_overrides.yaml`。运行 `npm run build -- --source ../starry_injection_service`，再使用 `node --test "test/*.test.mjs"` 测试这份本地构建。`npm test` 和 `npm pack` 均按固定 Git 来源重新构建。
 
-更新核心时，按 compiler → entities → codec → service 的顺序发布，每一步同步更新下游依赖 ref，最后把本仓库的 `core-source.json` 更新到已发布提交。`npm pack` 会核对随包 Worker 的来源，运行同一固定版的角色和世界书，并检查不完整或不匹配的版本请求被拒绝。
+更新核心时，按 compiler → entities → codec → service 的顺序发布，每一步同步更新下游依赖 ref，最后把本仓库的 `core-source.json` 更新到已发布提交。`npm pack` 会核对随包 Worker 的来源，运行同一固定版的角色和世界书，并检查不完整或不匹配的版本请求被拒绝。随后在临时目录验证当前平台的固定 CLI 发行包。
 
 ## 许可证
 

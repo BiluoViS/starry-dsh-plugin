@@ -29,7 +29,7 @@ Restart Harness, open Starry from the sidebar, and sign in. The packaged plugin 
 
 For local development, clone the four Dart repositories alongside this repository and copy `pubspec_overrides.yaml.example` to `pubspec_overrides.yaml` in the injection service. Run `npm run build -- --source ../starry_injection_service`, then `node --test "test/*.test.mjs"` to test that local build. `npm test` and `npm pack` rebuild from the fixed Git sources.
 
-When updating the core, publish compiler → entities → codec → service in order, updating downstream dependency refs at each step. Then update this repository's `core-source.json` to the published commits. `npm pack` verifies that source graph, resolves a fixed character and worldbook through the bundled Worker, and checks that incomplete or mismatched edition requests are rejected.
+When updating the core, publish compiler → entities → codec → service in order, updating downstream dependency refs at each step. Then update this repository's `core-source.json` to the published commits. `npm pack` verifies that source graph, resolves a fixed character and worldbook through the bundled Worker, and checks that incomplete or mismatched edition requests are rejected. It also checks the pinned CLI release for the current platform in a temporary install directory.
 
 ## License
 

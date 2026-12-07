@@ -35,7 +35,7 @@ Starry CLI 是独立用户级程序，不能放入 `dshHomePath()` 或 profile �
 官方 DSH 的 pnpm 默认拦截依赖安装脚本；npm 包不得声明安装期脚本。
 运行时工具初始化与手动 `npm run install-cli` 共用 `ensureCli()`；下载固定 GitHub Release，
 核验摘要/平台/版本后安装完整目录。CLI 配置和登录不继承插件 OAuth。
-复用时核验发行清单与程序一致、四个 SKILL.md 及其直接引用的 references、
+复用时核验 V1 可信 Host 发现能力、发行清单与程序一致、四个 SKILL.md 及其直接引用的 references、
 能力文件声明的可执行格式宿主。自动发现旧于固定发行版本或残缺的包时安装完整发行；
 显式 `STARRY_CLI_BIN` 残缺时明确报错，不静默替换、不修改用户配置。
 `starry_cli` 经当前 profile 的 loader 加载宿主 `dsh-tools` peer，
@@ -236,7 +236,7 @@ DSH 内，同样必须由脱离当前进程组的 helper 完成退出与重新�
 更新来源时核对各包及下游 Git ref，按 compiler → entities → codec → service
 发布；依赖的 Git 提交必须已可公开获取。
 
-打包校验 Worker 清单与固定提交一致。生产 Worker 线程须从同一固定版读取角色和启用的世界书条目，拒绝子集、异版及混入账号的请求。
+打包校验 Worker 清单与固定提交一致。生产 Worker 线程须从同一固定版读取角色和启用的世界书条目，拒绝子集、异版及混入账号的请求。随后在隔离临时目录用生产安装器验证当前平台的固定 CLI 发行包。
 ```bash
 npm run build
 npm run lint
