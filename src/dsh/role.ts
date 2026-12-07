@@ -2,6 +2,7 @@ import type { BindableSession } from "./inject.js";
 import type { SnapshotRef } from "./snapshot-cache.js";
 import { backendOrigin } from "./oauth.js";
 import { accountLibrary, locatorTarget, MAX_ROLE_ASSETS } from "./catalog-reader.js";
+import { isInstalledRoleRecord, readInstalledRole } from "./device-role-runtime.js";
 
 export const ROLE_RECORD = "plugin:starry/role";
 export const ROLE_PROJECTION = "starry.role";
@@ -132,7 +133,7 @@ export function lastRoleRecord(session: BindableSession): unknown {
   const events = session.snapshotEvents();
   for (let index = events.length - 1; index >= 0; index--) {
     const event = events[index];
-    if (event?.type === ROLE_RECORD) return event.data;
+    if (event?.type === ROLE_RECORD) return event.data ?? null;
   }
   return undefined;
 }
@@ -162,6 +163,7 @@ export function conversationRole(session: BindableSession): ConversationRole | n
 
 function roleTitle(value: unknown): string {
   try {
+    if (isInstalledRoleRecord(value)) return readInstalledRole(value).titleAtSelection;
     if (recoveryRoleIdentity(value)) return title((value as { titleAtSelection: unknown }).titleAtSelection);
     return parseConversationRole(value).titleAtSelection;
   }
@@ -177,7 +179,7 @@ function parseRoleTitle(value: unknown): string | null {
  * prepared records can replace them when the complete log is replayed. */
 export const roleProjection = {
   key: ROLE_PROJECTION,
-  stateVersion: 4,
+  stateVersion: 5,
   stateSchema: { parse: parseRoleTitle },
   init: () => null as string | null,
   apply: (state: string | null, event: { type: string; data?: unknown }) =>
@@ -189,12 +191,21 @@ export const roleProjection = {
   },
 };
 
-type RoleAppearance = ReturnType<typeof roleCharacter> & { pendingRecovery?: true };
+type CloudRoleAppearance = ReturnType<typeof roleCharacter> & { pendingRecovery?: true };
+type RoleAppearance = CloudRoleAppearance | { kind: "installed_role"; id: string; pairingId: string };
 
 function parseRoleAppearance(value: unknown): RoleAppearance | null {
   if (value === null) return null;
   if (!value || typeof value !== "object") throw new Error("invalid Starry role appearance");
-  const { id, library, backendId, accountId, pendingRecovery } = value as RoleAppearance;
+  const device = value as { kind?: unknown; id?: unknown; pairingId?: unknown };
+  if (device.kind === "installed_role") {
+    const hash = /^[a-f0-9]{64}$/;
+    if (typeof device.id !== "string" || !hash.test(device.id) || typeof device.pairingId !== "string" || !hash.test(device.pairingId)) {
+      throw new Error("invalid installed role appearance");
+    }
+    return { kind: "installed_role", id: device.id, pairingId: device.pairingId };
+  }
+  const { id, library, backendId, accountId, pendingRecovery } = value as CloudRoleAppearance;
   parseRoleIdentity({ backendId, accountId, characterId: id });
   if (library !== accountLibrary(accountId)) throw new Error("invalid Starry role appearance");
   return { id, library, backendId, accountId, ...(pendingRecovery === true ? { pendingRecovery } : {}) };
@@ -203,12 +214,16 @@ function parseRoleAppearance(value: unknown): RoleAppearance | null {
 /** Editor address only. The delivery route independently reads the owning session. */
 export const roleAppearanceProjection = {
   key: "starry.role-appearance",
-  stateVersion: 3,
+  stateVersion: 5,
   stateSchema: { parse: parseRoleAppearance },
   init: () => null as RoleAppearance | null,
   apply(state: RoleAppearance | null, event: { type: string; data?: unknown }) {
     if (event.type !== ROLE_RECORD) return state;
     try {
+      if (isInstalledRoleRecord(event.data)) {
+        const role = readInstalledRole(event.data);
+        return { kind: "installed_role", id: role.editionId, pairingId: role.pairingId };
+      }
       const identity = recoveryRoleIdentity(event.data);
       if (identity) return { id: identity.characterId, library: accountLibrary(identity.accountId),
         backendId: identity.backendId, accountId: identity.accountId, pendingRecovery: true };
