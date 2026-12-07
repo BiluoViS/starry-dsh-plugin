@@ -3,6 +3,7 @@ import { createHash } from 'node:crypto';
 import { createServer } from 'node:http';
 import { once } from 'node:events';
 import test from 'node:test';
+import { DeviceRoleRuntime } from '../lib/dsh/device-role-runtime.js';
 import { WorkspaceEditionReader } from '../lib/dsh/workspace-edition-reader.js';
 
 const hash = bytes => createHash('sha256').update(bytes).digest('hex');
@@ -117,6 +118,56 @@ test('reference writes stay on the native registration path and require an exact
   await register();
   await reader.maintainReference(registration, 'release', edition, 'session-1:operation-pin', signal);
   assert.ok(calls.every(([, authorization]) => authorization === undefined));
+});
+
+test('cold runtime resumes registration and refreshes expired grants without replacing the profile credential', async t => {
+  const { config, switches, calls } = await fixture(t);
+  const entries = new Map();
+  const credentials = {
+    readRecord: async key => entries.get(key),
+    modifyRecord: async (key, update) => entries.set(key, await update(entries.get(key))),
+    deleteRecord: async key => entries.delete(key),
+  };
+  const binding = { ...config, workspaceRoot: process.cwd() };
+  let located = config;
+  const locate = async () => located;
+  const first = new DeviceRoleRuntime('dsh-profile', credentials, undefined, locate);
+  const { pairingId } = await first.pair(binding, 'test-one-time');
+  const stored = entries.get(first.credentialKey);
+  assert.deepEqual(stored.payload, { schemaVersion: 1, host: binding, ...registration });
+  first.dispose();
+  const cold = new DeviceRoleRuntime('dsh-profile', credentials, undefined, locate);
+  t.after(() => cold.dispose());
+  const renewals = () => calls.filter(([url]) => url.endsWith('/local-clients/renew')).length;
+  switches.page = { items: [], next_cursor: '' };
+  assert.equal((await cold.list()).pairingId, pairingId);
+  assert.equal(renewals(), 1);
+  switches.acceptedGrant = nextGrant;
+  for (const page of await Promise.all([cold.list(), cold.list(), cold.list()])) {
+    assert.equal(page.pairingId, pairingId);
+  }
+  assert.equal(renewals(), 2);
+  assert.equal(entries.get(cold.credentialKey), stored);
+  switches.authorizeStatus = 403;
+  await assert.rejects(cold.list(), /invalid response/);
+  switches.authorizeStatus = 200;
+  switches.changeInstance = true;
+  await assert.rejects(cold.list(), /identity does not match/);
+  assert.equal(renewals(), 2);
+  switches.changeInstance = false;
+  switches.acceptedGrant = grant;
+  switches.wrongClient = true;
+  await assert.rejects(cold.list(), /different registration/);
+  switches.wrongClient = false;
+  switches.revoked = true;
+  await assert.rejects(cold.list(), /登记已失效.*重新配对/);
+  const replacement = await fixture(t);
+  replacement.switches.page = { items: [], next_cursor: '' };
+  switches.changeInstance = true;
+  located = replacement.config;
+  assert.equal((await cold.list()).pairingId, pairingId);
+  assert.ok(replacement.calls.some(([url]) => url.endsWith('/local-clients/renew')));
+  assert.equal(entries.get(cold.credentialKey), stored);
 });
 
 test('role pages distinguish last checks, preserve cursors and refuse false runtime rows', async t => {
