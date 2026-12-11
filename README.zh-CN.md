@@ -42,9 +42,9 @@ macOS/Linux 需要同批兼容的 [Starry CLI](https://github.com/BiluoViS/starr
 
 ## 开发
 
-本地联调时，将四个 Dart 仓库克隆到本仓库的同级目录，在注入服务中把 `pubspec_overrides.yaml.example` 复制为 `pubspec_overrides.yaml`。运行 `npm run build -- --source ../starry_injection_service`，再使用 `node --test "test/*.test.mjs"` 测试这份本地构建。`npm test` 和 `npm pack` 均按固定 Git 来源重新构建。
+本地联调时，将四个 Dart 仓库放到同级目录，使用一致的兄弟 `path` 依赖。运行 `npm run build -- --source ../starry_injection_service`，再使用 `node --test "test/*.test.mjs"` 测试这份本地构建。清单记录实际源码及依赖锁摘要，编译前后核对来源未变化。`npm test` 和 `npm pack` 均按固定 Git 来源重新构建；本地制品不能通过固定来源发布校验。
 
-更新核心时，按 compiler → entities → codec → service 的顺序发布，每一步同步更新下游依赖 ref，最后把本仓库的 `core-source.json` 更新到已发布提交。`npm pack` 会核对随包 Worker 的来源，运行同一固定版的角色和世界书，并检查不完整或不匹配的版本请求被拒绝。随后在临时目录验证当前平台的固定 CLI 发行包。
+更新核心时，按 entities → compiler／codec → service 的顺序发布，每一步同步更新下游依赖 ref，最后把本仓库的 `core-source.json` 更新到已发布提交。`npm pack` 会核对随包 Worker 的来源，运行同一固定版的角色和世界书，并检查不完整或不匹配的版本请求被拒绝。随后在临时目录验证当前平台的固定 CLI 发行包。
 
 ## 许可证
 

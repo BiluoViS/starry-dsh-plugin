@@ -2341,6 +2341,7 @@ test("only the trusted live Web document can confirm its opaque selection, witho
   fromFrame(step(proposal, "select", { choice: choices.choices[1].choice, sourceId: "one" }));
   fromFrame(step(proposal, "confirm", { preview: choices.choices[1].choice }));
   assert.equal(fetches.length, 1);
+  now += 110000;
   fromFrame(step(proposal, "select", { choice: choices.choices[1].choice }));
   await tick();
   assert.equal(fetches[1].sourceId, "two", "the Web cannot supply the native session");
@@ -2348,6 +2349,7 @@ test("only the trusted live Web document can confirm its opaque selection, witho
   assert.equal(fetches[1].webUpdate.workspaceId, proposal.workspaceId);
   assert.equal(preview.after, "Verified target title");
   assert.equal(fetches.length, 2, "preview only");
+  now += 110000;
   const confirm = step(proposal, "confirm", { preview: preview.preview });
   fromFrame(confirm, {});
   fromFrame(confirm);
@@ -2369,6 +2371,16 @@ test("only the trusted live Web document can confirm its opaque selection, witho
   fromFrame(step(stale, "confirm", { preview: preview.preview }));
   await tick();
   assert.equal(fetches.at(-1).action, "cancel", "navigation cancels an unconfirmed preparation");
+  assert.equal(fetches.filter(command => command.action === "apply").length, 1);
+  const expired = proposalForDocument();
+  fromFrame(expired);
+  await tick();
+  fromFrame(step(expired, "select", { choice: choices.choices[1].choice }));
+  await tick();
+  now = expired.expiresAt + 480000;
+  fromFrame(step(expired, "confirm", { preview: preview.preview }));
+  await tick();
+  assert.equal(fetches.at(-1).action, "cancel", "an expired preview is discarded");
   assert.equal(fetches.filter(command => command.action === "apply").length, 1);
 });
 

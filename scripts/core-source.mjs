@@ -1,8 +1,8 @@
 import { execFileSync } from "node:child_process";
 import { createHash } from "node:crypto";
-import { existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, renameSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { basename, dirname, join, resolve } from "node:path";
-import { fileURLToPath } from "node:url";
+import { fileURLToPath, pathToFileURL } from "node:url";
 
 const root = fileURLToPath(new URL("../", import.meta.url));
 const stateFile = join(root, ".dart_tool", "core-source.json");
@@ -65,6 +65,33 @@ export function verifyResolvedCoreSources(configUrl, packages) {
       throw new Error(`Dart resolved ${name} outside the pinned core source graph`);
     }
   }
+}
+
+export function describeLocalCoreSources(service, packages) {
+  const configUrl = new URL(".dart_tool/package_config.json", pathToFileURL(`${service}/`));
+  verifyResolvedCoreSources(configUrl, packages);
+  const sources = {};
+  for (const name of packageNames) {
+    const directory = realpathSync(join(dirname(service), name));
+    const files = {};
+    function collect(relative) {
+      const full = join(directory, relative);
+      const entry = lstatSync(full);
+      if (entry.isSymbolicLink()) throw new Error(`Local core source contains a symbolic link: ${name}/${relative}`);
+      if (entry.isDirectory()) {
+        for (const child of readdirSync(full).sort()) collect(`${relative}/${child}`);
+      } else if (entry.isFile() && (relative.endsWith(".dart") ||
+          relative === "pubspec.yaml" || relative === "pubspec.lock")) {
+        files[relative] = createHash("sha256").update(readFileSync(full)).digest("hex");
+      }
+    }
+    for (const relative of ["lib", ...(name === "starry_injection_service" ? ["tool"] : []),
+      "pubspec.yaml", "pubspec.lock"]) {
+      if (existsSync(join(directory, relative))) collect(relative);
+    }
+    sources[name] = { head: git(["rev-parse", "HEAD"], directory), files };
+  }
+  return { kind: "local", packages: sources };
 }
 
 export function prepareCoreSource(localSource) {

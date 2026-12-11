@@ -195,8 +195,8 @@ test("current Workspace Host feeds production seams and applies binding changes 
   const roleDecision = await seams.get("agent/pre-step")({
     agent, messages: [{ role: "user", content: [{ type: "text", text: "island again" }] }],
   }, async () => ({ kind: "enter", messages: [] }));
-  // Already injected worldbook entries are not duplicated after selecting a role.
-  assert.doesNotMatch(JSON.stringify(roleDecision.messages), /HOST_ISLAND_LORE/);
+  // An unprepared role rejects the turn without emitting messages or using Gateway.
+  assert.deepEqual(roleDecision, { kind: "reject" });
   assert.equal(wire.length, beforeLegacy);
   assert.ok(warnings.some(line => line.includes("历史角色快照未认证")), warnings.join("\n"));
 });

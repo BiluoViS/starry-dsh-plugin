@@ -4,7 +4,7 @@ import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { createHash } from "node:crypto";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { join } from "node:path";
-import { prepareCoreSource, recordBuiltCoreSource, verifyPinnedSources, verifyResolvedCoreSources } from "./core-source.mjs";
+import { describeLocalCoreSources, prepareCoreSource, recordBuiltCoreSource, verifyPinnedSources, verifyResolvedCoreSources } from "./core-source.mjs";
 
 const root = fileURLToPath(new URL("../", import.meta.url));
 const args = process.argv.slice(2);
@@ -21,6 +21,7 @@ if (source.kind === "git") {
   verifyPinnedSources(join(service, ".."), source.packages);
   verifyResolvedCoreSources(configUrl, packages);
 }
+const compiledSource = source.kind === "local" ? describeLocalCoreSources(service, packages) : source;
 const output = join(root, "core");
 mkdirSync(output, { recursive: true });
 execFileSync(dart, [
@@ -32,7 +33,7 @@ const inputs = readFileSync(join(output, "injection_core.js.deps"), "utf8").trim
 const sdkInput = inputs.find(input => input.endsWith("/lib/_internal/dart2js_platform.dill"));
 if (!sdkInput) throw new Error("Cannot locate the Dart SDK license from the compiled core inputs");
 const notices = [["Dart SDK", new URL("../../LICENSE", sdkInput)]];
-const ownPackages = new Set(["starry_injection_service", "starry_domain_entities", "starry_character_card_codec"]);
+const ownPackages = new Set(["starry_injection_service", "starry_domain_entities", "starry_character_card_codec", "starry_prompt_compiler"]);
 for (const pkg of packages) {
   if (ownPackages.has(pkg.name)) continue;
   const url = new URL(`${pkg.rootUri.replace(/\/+$/, "")}/`, configUrl);
@@ -44,5 +45,9 @@ for (const pkg of packages) {
 writeFileSync(join(output, "THIRD_PARTY_NOTICES.txt"), notices
   .map(([name, license]) => `${name}\n${"=".repeat(name.length)}\n${readFileSync(license, "utf8").trimEnd()}\n`)
   .join("\n"));
-writeFileSync(join(output, "manifest.json"), JSON.stringify({ schemaVersion: 1, sha256: digest, source }) + "\n");
+if (source.kind === "local" &&
+    JSON.stringify(compiledSource) !== JSON.stringify(describeLocalCoreSources(service, packages))) {
+  throw new Error("Local core sources changed during compilation; rebuild from one source snapshot");
+}
+writeFileSync(join(output, "manifest.json"), JSON.stringify({ schemaVersion: 1, sha256: digest, source: compiledSource }) + "\n");
 recordBuiltCoreSource(service);
