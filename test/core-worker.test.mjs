@@ -1,8 +1,11 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import { spawnSync } from "node:child_process";
+import { mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { dirname, join } from "node:path";
 import { InjectionCoreWorker } from "../lib/dsh/core-worker.js";
-import { builtCoreSource } from "../scripts/core-source.mjs";
+import { builtCoreSource, describeLocalCoreSources, verifyPinnedSources } from "../scripts/core-source.mjs";
 
 const card = "account:fixture#character/card";
 const book = "account:fixture#worldbook/book";
@@ -30,9 +33,30 @@ const snapshot = {
 };
 const base = { assetLocators: [card, book], recall: { minScore: 999 } };
 
-test("official worker accepts dynamic snapshots and matches Dart VM for matching, ordering and budgets", async () => {
+test("official worker accepts dynamic snapshots and matches Dart VM for matching, ordering and budgets", async t => {
   const worker = new InjectionCoreWorker(10_000);
+  const directory = mkdtempSync(join(tmpdir(), "starry-core-vm-"));
   try {
+    const service = builtCoreSource();
+    const dart = process.env.STARRY_TEST_DART ?? "dart";
+    const captureSource = () => describeLocalCoreSources(service,
+      JSON.parse(readFileSync(join(service, ".dart_tool/package_config.json"), "utf8")).packages);
+    const source = captureSource();
+    const manifest = JSON.parse(readFileSync(new URL("../core/manifest.json", import.meta.url), "utf8"));
+    if (manifest.source.kind === "local") {
+      assert.deepEqual(source, manifest.source, "VM and worker must use the same built core source");
+    } else {
+      verifyPinnedSources(dirname(service), manifest.source.packages);
+    }
+    const kernel = join(directory, "injection_core_vm.dill");
+    const started = performance.now();
+    const compiled = spawnSync(dart, [
+      "compile", "kernel", "--packages=.dart_tool/package_config.json",
+      "tool/injection_core_vm.dart", "-o", kernel,
+    ], { cwd: service, encoding: "utf8", timeout: 180_000 });
+    assert.equal(compiled.status, 0, compiled.stderr || compiled.stdout || String(compiled.error));
+    assert.deepEqual(captureSource(), source, "Core source changed during VM fixture compilation");
+    t.diagnostic(`VM fixture compiled in ${Math.round(performance.now() - started)} ms`);
     for (const request of [
       { ...base },
       { ...base, probe: "星河 Orbit cat" },
@@ -43,10 +67,8 @@ test("official worker accepts dynamic snapshots and matches Dart VM for matching
       { ...base, probe: "星河", budget: { contextWindow: 32, currentEstimate: 20 } },
       { ...base, probe: "orbit concatenate", recall: { minScore: 0 } },
     ]) {
-      const vm = spawnSync(process.env.STARRY_TEST_DART ?? "dart", [
-        "--packages=.dart_tool/package_config.json", "tool/injection_core_vm.dart",
-      ], {
-        cwd: builtCoreSource(),
+      const vm = spawnSync(dart, [kernel], {
+        cwd: service,
         input: JSON.stringify({ snapshot, request }), encoding: "utf8", timeout: 30_000,
       });
       assert.equal(vm.status, 0, vm.stderr);
@@ -65,8 +87,10 @@ test("official worker accepts dynamic snapshots and matches Dart VM for matching
     assert.match((await worker.resolve(changed, base)).card.systemText, /新的动态正文/);
     await assert.rejects(worker.resolve(snapshot, { ...base, budget: { contextWindow: -1, currentEstimate: 0 } }), /invalid_input/);
     assert.equal(Object.hasOwn(globalThis, "self"), false, "Dart globals stay inside the worker");
+    assert.deepEqual(captureSource(), source, "Core source changed during VM comparison");
   } finally {
     worker.reset();
+    rmSync(directory, { recursive: true, force: true });
   }
 });
 

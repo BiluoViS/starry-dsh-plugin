@@ -185,6 +185,24 @@ test('compiled Worker resolves the cold real Dart Host edition produced by Go pu
   assert.match(result.card.systemText, /Fixed luminous captain/);
   assert.ok(result.entries.some(entry => entry.content === 'The harbor gate is violet.'));
   if (hasDesktopHooks) {
+    const referenceReader = new WorkspaceEditionReader(host, grant);
+    const signal = new AbortController().signal;
+    await assert.rejects(
+      referenceReader.maintainReference(registration, 'register', env.STARRY_DEVICE_TEST_EDITION, 'owner-approval-fixture', signal),
+      /尚未授权维护会话引用/,
+    );
+    assert.ok(env.STARRY_DEVICE_FIXTURE_OWNER_GRANT, 'fixture requires the owner to approve reference maintenance');
+    const approval = await fetch(`${host.origin}/api/workspace/v1/local-clients/reference-authority`, {
+      method: 'POST',
+      headers: {
+        'x-starry-workspace-components': host.componentsDigest,
+        authorization: `Bearer ${env.STARRY_DEVICE_FIXTURE_OWNER_GRANT}`,
+        'content-type': 'application/json',
+      },
+      body: JSON.stringify({ client_id: clientId, enabled: true }),
+    });
+    assert.equal(approval.status, 200);
+    assert.deepEqual(await approval.json(), { enabled: true });
     await exerciseInstalledHooks({ host, registration, edition: env.STARRY_DEVICE_TEST_EDITION, skillText: 'Use the violet lantern.' });
     await exerciseDesktopCutover({ host, registration, edition: env.STARRY_DEVICE_TEST_EDITION });
   }
