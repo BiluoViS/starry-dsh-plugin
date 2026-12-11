@@ -43,7 +43,9 @@ test("official worker accepts dynamic snapshots and matches Dart VM for matching
       { ...base, probe: "星河", budget: { contextWindow: 32, currentEstimate: 20 } },
       { ...base, probe: "orbit concatenate", recall: { minScore: 0 } },
     ]) {
-      const vm = spawnSync(process.env.STARRY_TEST_DART ?? "dart", ["run", "tool/injection_core_vm.dart"], {
+      const vm = spawnSync(process.env.STARRY_TEST_DART ?? "dart", [
+        "--packages=.dart_tool/package_config.json", "tool/injection_core_vm.dart",
+      ], {
         cwd: builtCoreSource(),
         input: JSON.stringify({ snapshot, request }), encoding: "utf8", timeout: 30_000,
       });
