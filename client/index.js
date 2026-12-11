@@ -65,6 +65,8 @@ window.__ModuleLoader__.load({
     var EDITIONS_CHANGED = "starry.device.editions-changed";
     var ROLE_UPDATE_OFFER = "starry.role-update.offer";
     var ROLE_UPDATE_LIVE = "starry.role-update.live";
+    var ROLE_OFFER_LIFETIME_MS = 120000;
+    var ROLE_ACCEPTED_LIFETIME_MS = 480000;
     var roleUpdateTrust = null;
     var fixedDigest = /^[a-f0-9]{64}$/;
     var roleUpdateId = /^[a-f0-9-]{36}$/;
@@ -216,7 +218,7 @@ window.__ModuleLoader__.load({
         typeof value.workspaceId === "string" && id.test(value.workspaceId) &&
         typeof value.instanceId === "string" && id.test(value.instanceId) &&
         typeof value.editionId === "string" && fixedDigest.test(value.editionId) &&
-        Number.isSafeInteger(value.expiresAt) && value.expiresAt > now && value.expiresAt <= now + 120000;
+        Number.isSafeInteger(value.expiresAt) && value.expiresAt > now && value.expiresAt <= now + ROLE_OFFER_LIFETIME_MS;
     }
 
     function canOfferRoleUpdate() {
@@ -254,9 +256,10 @@ window.__ModuleLoader__.load({
         }
         var matches = input => input.version === 1 && input.requestId === value.requestId && input.hostInstance === instance;
         var choices = new Map(), ids = host.sessions.getSnapshot().ids, offset = 0, pairingId;
-        var operation, preview, submitted = false, busy = false, closed = false, pageCursor, expiry;
+        var operation, preview, accepted = false, submitted = false, busy = false, closed = false, pageCursor, expiry;
+        var deadline = value.expiresAt + ROLE_ACCEPTED_LIFETIME_MS;
         var valid = () => !closed && current() && canOfferRoleUpdate() &&
-          Date.now() < (submitted ? value.expiresAt + 480000 : value.expiresAt);
+          Date.now() < (accepted ? deadline : value.expiresAt);
         async function checkDocument() {
           if (!valid()) return false;
           var nonce = window.crypto.randomUUID();
@@ -320,6 +323,9 @@ window.__ModuleLoader__.load({
               if (!valid() || typeof matched.pairingId !== "string" || !fixedDigest.test(matched.pairingId)) {
                 finish("unavailable"); return;
               }
+              accepted = true;
+              window.clearTimeout(expiry);
+              expiry = window.setTimeout(close, deadline - Date.now());
               pairingId = matched.pairingId;
               showChoices();
               return;
@@ -367,7 +373,7 @@ window.__ModuleLoader__.load({
           } finally { busy = false; }
         }
         flow = { valid: valid, close: close, matches: matches, advance: advance };
-        expiry = window.setTimeout(() => { if (!submitted) close(); }, value.expiresAt - now);
+        expiry = window.setTimeout(close, value.expiresAt - now);
         return advance(value);
       };
     }
