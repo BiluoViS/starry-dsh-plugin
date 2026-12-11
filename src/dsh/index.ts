@@ -1106,7 +1106,10 @@ export function apply(ctx: Context, config: Config) {
           }
         }
         // History and drafts remain readable, but legacy or malformed roles cannot run.
-        if (record !== undefined) return { kind: "reject" };
+        if (record !== undefined) {
+          adapter.logger.warn("starry: 历史角色快照未认证，请选择可用版本");
+          return { kind: "reject" };
+        }
         const model = stepModels.get(agent);
         // The only trusted producer is this step's prompt assembly. Never guess
         // a default and never fall back to session.requestContext(), which is

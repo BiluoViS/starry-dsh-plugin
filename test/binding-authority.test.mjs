@@ -81,7 +81,7 @@ test("Gateway receives workspace only; installed roles use the fixed local editi
   assert.match(code, /await runtime\.beginStep\(role, signal\)/);
   assert.match(code, /deviceSteps\.set\(agent, \{ runtime, frozen, selection/);
   assert.match(code, /JSON\.stringify\(readInstalledRole\(record\)\) !== device\.selection/);
-  assert.match(code, /if \(record !== undefined\) return \{ kind: "reject" \}/);
+  assert.match(code, /if \(record !== undefined\) \{\s*adapter\.logger\.warn\([^;]+;\s*return \{ kind: "reject" \};\s*\}/);
   assert.doesNotMatch(code, /new RoleCommands|oauthClientId/);
   for (const body of bodies) assert.equal(/assetLocators|snapshot|worldInfoHistory/.test(body), false);
 });
