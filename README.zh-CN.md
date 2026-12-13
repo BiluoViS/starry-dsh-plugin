@@ -10,7 +10,7 @@
 
 ## 安装
 
-目前可从源码打包。准备 Git、Node.js 22 或更新版本和 Dart 3.9.2 或更新版本，克隆本仓库。构建时会按 [`core-source.json`](core-source.json) 中的固定 Git 提交，将四个 Dart 包获取到 `.dart_tool/`，解析依赖并编译随包携带的核心。
+目前可从源码打包。准备 Git 和 Node.js 22 或更新版本，克隆本仓库并编译 TypeScript 源码；不需要 Dart 工具链。快照解析在运行中的 Starry 注入服务里通过 `POST /v1/core` 完成，预设解析和提示预览在本地由 TypeScript 执行。
 
 在本仓库打包：
 
@@ -25,7 +25,7 @@ npm pack
 dsh plugin --profile web add "/path/to/starry-dsh-plugin-VERSION.tgz"
 ```
 
-重启 Harness。安装已打包的插件无需 Dart 工具链。侧栏的 Starry 网页仍可登录、浏览和保存资源；本机角色对话使用下面的独立配对流程。
+重启 Harness。安装已打包的插件无需 Dart 工具链。快照解析会请求运行中的 Starry 服务，因此本机角色对话需要该服务可用。侧栏的 Starry 网页仍可登录、浏览和保存资源；本机角色对话使用下面的独立配对流程。
 
 ## 不打开 Starry 网页，使用本机角色
 
@@ -42,9 +42,16 @@ macOS/Linux 需要同批兼容的 [Starry CLI](https://github.com/BiluoViS/starr
 
 ## 开发
 
-本地联调时，将四个 Dart 仓库放到同级目录，使用一致的兄弟 `path` 依赖。运行 `npm run build -- --source ../starry_injection_service`，再使用 `node --test "test/*.test.mjs"` 测试这份本地构建。清单记录实际源码及依赖锁摘要，编译前后核对来源未变化。`npm test` 和 `npm pack` 均按固定 Git 来源重新构建；本地制品不能通过固定来源发布校验。
+只用 Node.js 构建和测试：
 
-更新核心时，按 entities → compiler／codec → service 的顺序发布，每一步同步更新下游依赖 ref，最后把本仓库的 `core-source.json` 更新到已发布提交。`npm pack` 会核对随包 Worker 的来源，运行同一固定版的角色和世界书，并检查不完整或不匹配的版本请求被拒绝。随后在临时目录验证当前平台的固定 CLI 发行包。
+```sh
+npm run build
+npm test
+```
+
+测试不设置 `STARRY_TEST_DART`，也不编译或执行 Dart。快照解析由本地 `/v1/core` 夹具覆盖；真实解析器属于注入服务。只有明确要对本地检出的服务跑可选端到端时，才设置 `STARRY_TEST_DART` 与 `STARRY_SERVICE_DIR`。
+
+`npm pack` 随后在临时目录验证当前平台的固定 CLI 发行包。
 
 ## 许可证
 

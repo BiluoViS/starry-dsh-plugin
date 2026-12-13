@@ -4,12 +4,12 @@
 > 改动需走讨论，[one-way] 项改动代价高，改前先对齐。
 >
 > **变更记录**
-> - 2026-08-27 绿地硬切：唯一端点为 `POST /v1/injections:resolve`。`/v1/plan` 与 `/v1/rewrite` 连同「整包改写」语义一并删除，不保留兼容别名。契约版本仍为 `1`（项目未发布，视为基线重置）。服务实现见 `starry_injection_service`。
+> - 2026-08-27 绿地硬切：注入业务端点为 `POST /v1/injections:resolve`。`/v1/plan` 与 `/v1/rewrite` 连同「整包改写」语义一并删除，不保留兼容别名。契约版本仍为 `1`（项目未发布，视为基线重置）。服务实现见 `starry_injection_service`。2026-12-13 角色快照桥新增 `POST /v1/core`，DSH 不再携带 Dart core。
 
 ## 0. 定位
 
 Starry = 任意 LLM 对话的中间件。DeepSeek Harness（DSH）是首个落地宿主：
-DSH 插件挂在官方 `system-prompt/assemble` 与 `agent/pre-step` 两个 waterfall 上。普通工作区把「本步新用户文本 + 已注入排除集」交给本机 Starry 服务换回**注入计划**（见 §2 / §6）；已准备的角色会话由本地不可变快照和同一 Dart 核心的 JS Worker 生成计划，
+DSH 插件挂在官方 `system-prompt/assemble` 与 `agent/pre-step` 两个 waterfall 上。普通工作区把「本步新用户文本 + 已注入排除集」交给本机 Starry 服务换回**注入计划**（见 §2 / §6）；已准备的角色会话由本地不可变快照生成请求，POST 到服务的 `/v1/core` 换回计划，
 再由插件把角色卡文本放进系统提示词、把世界书条目落成会话事件 —— 内容从会话日志进入模型，满足 DSH 的 model-visible ⟺ logged 约束。
 Starry 不碰真实 LLM 调用、不存对话内容。
 
@@ -22,6 +22,7 @@ Starry 不碰真实 LLM 调用、不存对话内容。
 | 方法 | 路径 | 用途 |
 |---|---|---|
 | POST | `/v1/injections:resolve` | 返回**注入计划**（角色卡文本 + 世界书条目），宿主自己把内容落进会话日志与系统提示词 |
+| POST | `/v1/core` | 角色快照解析桥：`{snapshot, request, worldInfo}` → `{ok, result}`；也接受 `{localPrompt}` / `{localPreset}` 供服务端对照 |
 | GET | `/v1/health` | 返回服务与登录状态，供宿主渲染状态条（见 §1.1） |
 | GET | `/v1/bindings` | 返回**只读**绑定视图（档案、工作区绑定、已打开的库），供宿主说明「为什么没有注入」（见 §1.2）
 
@@ -211,7 +212,7 @@ Content-Type: application/json      # 仅 resolve 需要；health / bindings 无
 
 额度只决定本次世界书条目的整条保留或整条拒绝，不裁短正文，不按预算裁剪角色卡段落。`ignoreBudget` 绕过这份注入子额度；`mandatory` 是分配等级，不是保证保留，放不下时仍可整条拒绝。拒绝条目是正常结果，响应没有 `trimmed` 字段。
 
-**准入排序**由 Dart 核心 `WorldInfoBudgetAdmissionService.admitCandidates` 的 `_compareCompiledPriority` 决定。外部端点明确选择 `injectionAllowance`：
+**准入排序**由 Rust 核心 `starry_prompt_compiler` 的 admission 模块（`WorldInfoBudgetAdmissionService.admitCandidates` 的移植）决定。外部端点明确选择 `injectionAllowance`：
 
 ```
 ignoreBudget 优先 → tier（mandatory / high / normal / low）
@@ -452,7 +453,7 @@ fail-open 的代价是**用户看不到任何反馈** —— 这正是 `GET /v1/
 **没有「还原」这一步** —— 宿主不把内容塞回请求对象，而是：
 
 - 普通 Gateway 会话仍使用 `starry:character-card`，`sanitizeCardText` 处理卡占位符；扁平 `entries` 作为 `source.kind = "starry"` 的 `user/message` 插在本批最后一条消息之前。
-- 角色会话以私有 Dart worker 从宿主当前回放面取真实用户、模型正文和本轮已领取的用户输入；合成注入、运行上下文、工具和仅包含工具调用的模型消息不参与历史扫描。条目深度优先于书深度，零表示不扫历史；其他来源只在条目显式选用时读取。历史与匹配结果留在本机。
+- 角色会话以本地不可变快照读取宿主当前回放面的真实用户、模型正文和本轮已领取的用户输入；合成注入、运行上下文、工具和仅包含工具调用的模型消息不参与历史扫描。条目深度优先于书深度，零表示不扫历史；其他来源只在条目显式选用时读取。快照与匹配结果只在本机与本地服务之间传输。
 - 世界书结果保留 `role`、`position` 和适用的 `depth` / `outlet`。`system` 的角色前后条目夹在预设两侧，共用单个 `starry:conversation-preset`，使用 `interpolate: false` 并随宿主系统提示记录。如果匹配到 `atDepth` 的 `user` 条目，深度 0 在最后一条真实用户输入后，深度 1 在该输入前；更深处只有落在本批中才可投递。该深度定义的是写入时的位置，后续由宿主按原事件回放。工具续步复用本回合已选系统内容，不重复写入用户条目。
 - `user` 条目使用 UUID，来源记 `book` / `uid` / `entryKey` 与正文摘要；去重读原始日志，避免重复发送已写入的条目。以前按 `user` 写入且正文相同的条目保留历史位置。其他角色与位置匹配后列为未投递，且不占用注入额度。宿主只接收真实模型产生的 `assistant/message`；插件不伪造回复，不修改历史或 `llm/stream`。
 
@@ -467,7 +468,7 @@ fail-open 的代价是**用户看不到任何反馈** —— 这正是 `GET /v1/
 之前选用这三份旧预设作为新会话默认值时，改用七段版「自然聊天」。其他自定义默认值继续生效。
 保存接口返回已写入的配置和修订号。变量与分段状态独立刷新，预览失败不改变保存结果。
 现有角色授权成功后才加入配置系统段。同一宿主回合信号内冻结已应用版本和默认变量，
-预览与正式组装复用本地 Dart worker。正则只处理角色核心以外的预设分段、失败时保留之前的结果；
+预览与正式组装复用本地 TypeScript 预设展开。正则只处理角色核心以外的预设分段、失败时保留之前的结果；
 变量读取由会话值优先（含空值），不执行写入宏。世界书正文按原文处理。
 预览与变量目录只从所选本机版本读取角色字段，不跨版本读取云端角色卡。
 
@@ -475,7 +476,7 @@ fail-open 的代价是**用户看不到任何反馈** —— 这正是 `GET /v1/
 角色卡系统提示、深度提示、重要指令及自定义文本。角色核心必须启用且保留
 `{{char.name}}`、`{{char.description}}`、`{{char.personality}}`，界面不可删除或停用。
 其他分段可以独立停用、编辑模板及排序；未选人设或对应角色材料为空时不发送。
-展开和正则处理后，Dart 返回有角色与位置的 `messages[]`。示例按可辨认的说话者拆成独立轮次，深度角色提示保留角色和深度，重要指令保留在历史后。官方宿主只将可投递的历史前 `system` 内容合并到同一 Starry 系统段；其他分段在当前配置预览标记未投递，不转换为系统文字。
+展开和正则处理后，`src/dsh/local-prompt.ts` 返回有角色与位置的 `messages[]`。示例按可辨认的说话者拆成独立轮次，深度角色提示保留角色和深度，重要指令保留在历史后。官方宿主只将可投递的历史前 `system` 内容合并到同一 Starry 系统段；其他分段在当前配置预览标记未投递，不转换为系统文字。
 旧式无版本预设按原顺序保留全部作者分段，并补齐材料分段；应用或另存时写为 V1。
 「自然聊天」的角色材料按作者模板在分段内展开；其余四套内置预设保留原作者分段，并按上述规则补齐独立材料分段。
 预设不保存原生 Agent 内容。「系统提示组装」按本次启动最近一次接缝观测的顺序，
@@ -491,7 +492,7 @@ Starry 预设默认展开；折叠只影响显示。原生行可查看、复制�
 尚无模型请求或回放失败分别显示空态或具体错误；原生 complete prompt 对
 插件内容的覆盖以实际请求为准，不把接缝观测当作最终发送证明。
 
-变量目录与解析定义统一位于 Dart 核心的 `local_prompt_variables.dart`，客户端不另维护支持列表。
+变量目录与解析定义统一位于插件的 `src/dsh/local-prompt.ts`，服务端 `local_prompt_variables.dart` 只用于 `/v1/core` 的 `{localPrompt}` 对照，客户端不另维护支持列表。
 每个角色字段可用 `{{char.字段名}}` 独立读取；列表与对象整体输出 JSON，子项使用点路径
 （数组从 0 开始），如 `{{char.alternate_greetings.0}}`、`{{char.depth_prompt.text}}`。
 既有 `{{char}}`、`{{description}}`、`{{first_mes}}` 等别名仍指向对应字段。
@@ -520,15 +521,15 @@ Starry 预设默认展开；折叠只影响显示。原生行可查看、复制�
 |---|---|---|---|---|
 | 1 | 普通用户 | `injectRatio`（滑块） | DSH 设置界面 → Starry 插件（schema 自动渲染表单） | 0.7 |
 | 2 | 极客用户 | `thresholdRatio` / `retainRatio`（及 `modelPolicies` 按模型覆盖） | `~/.dsh/profiles/<name>/cordis.patch.yml`（或 `--patch` 叠加层） | 0.8 / 0.16 |
-| 3 | 开发者 | 注入优先级、世界书激活、裁剪策略 | Starry Dart 核心代码 | — |
+| 3 | 开发者 | 注入优先级、世界书激活、裁剪策略 | Starry Rust core + 注入服务 | — |
 
-- 分层是架构的自然产物，不是额外设计：插件只做薄壳（发现文件 + 调 `/v1/injections:resolve` + 落进宿主自己的持久通道），设置 UI 由配置 schema 自动生成；DSH 压缩参数是现有插件配置；深度定制在核心
+- 分层是架构的自然产物，不是额外设计：插件只做薄壳（发现文件 + 调 `/v1/injections:resolve` 或 `/v1/core` + 落进宿主自己的持久通道），设置 UI 由配置 schema 自动生成；DSH 压缩参数是现有插件配置；深度定制在核心
 - 不设计"自适应联动"（Starry 自动触发 DSH 压缩）——两个系统的耦合点不做自动化，旋钮留在人手里，机制保持无状态
 - 三个旋钮方向提示：调低 `thresholdRatio`（更早压缩）或调高 `injectRatio` = 注入优先；调大 `retainRatio`（保留更多尾巴）= 对话优先。后两者方向相反，不可同时最大化
 
 ## 10. 发布基线
 
-- 装配核心是 Dart 纯函数，不碰网络、key 或宿主会话；服务层只提供资产与 HTTP 外壳。
+- 装配核心是 Rust 纯函数（core 保持 `forbid(unsafe_code)`），不碰网络、key 或宿主会话；服务层 Dart 只提供资产、FFI 与 HTTP 外壳。
 - Starry Gateway 管理普通工作区绑定；角色会话选择由 V1 会话记录管理，本地快照使用现有账号 API 核验，不回退工作区。DSH 使用宿主在本步 prompt assembly 捕获的可信 `model`，不迁移旧绑定键，也不猜默认模型或复用上一轮模型。
 - `system-prompt/assemble` 注入可投递的角色预设及系统世界书；`agent/pre-step` 将可投递的用户世界书写入宿主持久通道。
 - 角色绑定 Skill 使用绑定内的固定 `skill_snapshot` 与配置，不能换成独立 Skill 最新版。包内保存完整原文件；原生资源目录仅写入本轮可用文件，并校验清单与字节。路径只允许安全相对路径。

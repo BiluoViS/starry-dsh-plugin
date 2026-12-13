@@ -10,6 +10,7 @@ import { loadInstalledRole } from '../lib/dsh/installed-role.js';
 import { InjectionCoreWorker } from '../lib/dsh/core-worker.js';
 import { DeviceRoleRuntime, readInstalledRole } from '../lib/dsh/device-role-runtime.js';
 import { registerWorkspacePairingAuthorization } from '../lib/dsh/device-pairing-flow.js';
+import { startCoreFixture } from './core-fixture-server.mjs';
 
 const hash = bytes => createHash('sha256').update(bytes).digest('hex');
 const id = n => `a1234567-0000-4000-8000-${String(n).padStart(12, '0')}`;
@@ -95,7 +96,7 @@ const editionPath = `/api/workspace/v1/library/editions/${edition}`;
   return new WorkspaceEditionReader(host, 'isolated-read-grant');
 }
 
-test('paired fixed character and worldbook resolve in compiled Dart worker without an account', async t => {
+test('paired fixed character and worldbook resolve through the running service without an account', async t => {
   const input = fixture();
   const graph = await loadInstalledRole(await listen(t, input), input.edition);
   assert.ok(!('accountId' in graph.payload));
@@ -103,7 +104,8 @@ test('paired fixed character and worldbook resolve in compiled Dart worker witho
   assert.equal(graph.skills.length, 1);
   assert.equal(graph.skills[0].required, true);
   assert.deepEqual(Buffer.from(graph.skills[0].skill_snapshot.files[0].content, 'base64'), input.skillText);
-  const worker = new InjectionCoreWorker(6_000);
+  const fixtureServer = await startCoreFixture(t);
+  const worker = new InjectionCoreWorker({ endpoint: () => fixtureServer.endpoint, timeoutMs: 6_000 });
   t.after(() => worker.reset());
   const request = { model: 'test-model', probe: 'harbor', assetLocators: graph.assetLocators };
   const result = await worker.resolve(graph.payload, request);

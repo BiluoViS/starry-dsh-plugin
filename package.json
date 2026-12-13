@@ -24,9 +24,6 @@
     "README.zh-CN.md",
     ".github/assets/starry-logo.png",
     "lib",
-    "core/injection_core.js",
-    "core/manifest.json",
-    "core/THIRD_PARTY_NOTICES.txt",
     "client",
     "presets",
     "scripts/install-cli.mjs",
@@ -57,12 +54,12 @@
     }
   },
   "scripts": {
-    "build": "tsc -p tsconfig.json && node scripts/build-core.mjs",
+    "build": "tsc -p tsconfig.json",
     "pretest": "npm run build && node scripts/lint.mjs && node scripts/lint.mjs --self-test",
     "lint": "node scripts/lint.mjs",
     "lint:selftest": "node scripts/lint.mjs --self-test",
     "test": "node --test \"test/*.test.mjs\"",
-    "prepack": "npm run build && node scripts/verify-core-release.mjs && node scripts/verify-cli-release.mjs",
+    "prepack": "npm run build && node scripts/verify-cli-release.mjs",
     "install-cli": "node scripts/install-cli.mjs",
     "restart-dsh": "node scripts/restart-dsh.mjs"
   },

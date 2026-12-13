@@ -228,19 +228,13 @@ DSH 内，同样必须由脱离当前进程组的 helper 完成退出与重新�
 
 ## 5. 修改与验证
 
-默认构建按 `core-source.json` 的固定 Git 提交获取四个 Dart 包，缓存仅在
-`.dart_tool/core-sources/`。缓存必须匹配提交，仅允许明确的 Dart 生成状态；
-编译前再核对 Dart 实际解析的四个本地路径都指向这批固定提交。
-缓存内的服务覆盖文件将传递依赖指向同批固定提交的克隆；不读取外部同级仓库。
-本地联调使用四包一致的兄弟 `path` 依赖，显式运行
-`npm run build -- --source ../starry_injection_service`。测试使用最近一次构建选定的
-服务源码，VM 对照和 HTTP 联调不能混用另一份核心。本地构建后用
-`node --test "test/*.test.mjs"` 验证；`npm test` 与 `npm pack` 会重新构建固定 Git 来源。
-打包校验 Worker 清单与固定提交一致。生产 Worker 线程须从同一固定版读取角色和启用的世界书条目，拒绝子集、异版及混入账号的请求。随后在隔离临时目录用生产安装器验证当前平台的固定 CLI 发行包。
-本地清单记录四包实际源码与依赖锁摘要，编译前后核对同一来源；
-本地制品不能通过固定 Git 发布校验。未形成并公开新提交前，不改写固定 ref。
-更新来源时核对各包及下游 Git ref，按 entities → compiler／codec → service
-发布；依赖的 Git 提交必须已可公开获取。
+构建只编译 TypeScript，不获取 Dart 包，也不编译随包核心。快照解析通过
+`POST /v1/core` 交给运行中的注入服务；预设解析与提示预览在本地 TypeScript
+完成。测试不设置 `STARRY_TEST_DART`，也不执行 Dart；`/v1/core` 由测试夹具
+覆盖。只有明确要跑可选的服务端到端时，才设置 `STARRY_TEST_DART` 和
+`STARRY_SERVICE_DIR`。本地构建后用 `node --test "test/*.test.mjs"` 验证；
+`npm test` 与 `npm pack` 使用同一套无 Dart 流程，打包校验 CLI 清单与当前平台
+的固定发行包。
 
 ```bash
 npm run build

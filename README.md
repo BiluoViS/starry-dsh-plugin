@@ -10,7 +10,7 @@ Role Skills can supply hosted additions separately from their standalone charact
 
 ## Install
 
-To build the package from source, use Git, Node.js 22 or later, and Dart 3.9.2 or later. Clone this repository. The build fetches the four Dart packages at the fixed Git commits in [`core-source.json`](core-source.json) into `.dart_tool/`, resolves dependencies, and compiles the bundled core.
+To build the package from source, use Git and Node.js 22 or later. Clone this repository and build the TypeScript sources; no Dart toolchain is involved. Snapshot resolution runs in the Starry injection service over `POST /v1/core`, while preset parsing and prompt previews run locally in TypeScript.
 
 Build the package:
 
@@ -25,7 +25,7 @@ On a machine with Harness installed, substitute the absolute path to the generat
 dsh plugin --profile web add "/path/to/starry-dsh-plugin-VERSION.tgz"
 ```
 
-Restart Harness. The packaged plugin runs without the Dart toolchain. You can still sign in to Starry in the sidebar to browse and save resources. Local character chats use the separate pairing flow below.
+Restart Harness. The packaged plugin runs without a Dart toolchain. Snapshot resolution asks the running Starry service, so local character chats need that service available. You can still sign in to Starry in the sidebar to browse and save resources. Local character chats use the separate pairing flow below.
 
 ## Use a local character without opening Starry Web
 
@@ -42,9 +42,16 @@ If a character cannot run, use “检查当前版本” (Check current version) 
 
 ## Development
 
-For local development, place the four Dart repositories alongside this repository with consistent sibling `path` dependencies. Run `npm run build -- --source ../starry_injection_service`, then `node --test "test/*.test.mjs"` to test that local build. Its manifest records source and lockfile hashes and rejects source changes during compilation. `npm test` and `npm pack` rebuild from the fixed Git sources; a local manifest cannot pass release verification.
+Build and test with Node.js only:
 
-When updating the core, publish entities → compiler/codec → service in order, updating downstream dependency refs at each step. Then update this repository's `core-source.json` to the published commits. `npm pack` verifies that source graph, resolves a fixed character and worldbook through the bundled Worker, and checks that incomplete or mismatched edition requests are rejected. It also checks the pinned CLI release for the current platform in a temporary install directory.
+```sh
+npm run build
+npm test
+```
+
+The test suite does not set `STARRY_TEST_DART` and does not compile or execute Dart. Snapshot resolution is covered through a local `/v1/core` fixture; the real resolver belongs to the injection service. Set `STARRY_TEST_DART` and `STARRY_SERVICE_DIR` only when you intentionally want the optional end-to-end run against a locally checked-out service.
+
+`npm pack` checks the pinned CLI release for the current platform in a temporary install directory.
 
 ## License
 

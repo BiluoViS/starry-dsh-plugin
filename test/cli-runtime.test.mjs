@@ -11,6 +11,12 @@ import { CLI_RELEASE, CLI_SKILL_NAMES, cliInstallRoot, cliTarget, ensureCli, ext
 const version = { version: CLI_RELEASE.slice(1), os: process.platform, arch: process.arch === "x64" ? "amd64" : "arm64",
   releaseId: CLI_RELEASE, sourceDigest: "a".repeat(64), sourceCommit: "b".repeat(40), sourceDirty: "false",
   deviceHostDiscovery: 1 };
+const TAR = process.env.STARRY_TEST_TAR ?? (process.platform === "win32" ? "C:\\Windows\\System32\\tar.exe" : "tar");
+// The CLI fixture is a Node shebang script standing in for a native binary.
+// Windows cannot launch it through the `.exe` name the production code looks
+// for, so install-and-run paths are exercised on POSIX hosts only.
+const installTest = (name, fn) => test(name,
+  { skip: process.platform === "win32" ? "Windows cannot exec the shell-script CLI fixture" : false }, fn);
 async function fixture(t) {
   const home = await realpath(await mkdtemp(join(tmpdir(), "starry-cli-test-")));
   t.after(() => rm(home, { recursive: true, force: true }));
@@ -19,7 +25,9 @@ async function fixture(t) {
 }
 async function binary(directory, complete = true, info = version) {
   await mkdir(directory, { recursive: true });
-  const path = join(directory, "starry-cli");
+  const executable = process.platform === "win32" ? "starry-cli.exe" : "starry-cli";
+  const host = process.platform === "win32" ? "starry-format-host.exe" : "starry-format-host";
+  const path = join(directory, executable);
   await writeFile(path, `#!${process.execPath}
 const args = process.argv.slice(2);
 if (args[0] === "--version") console.log(JSON.stringify({data:${JSON.stringify(info)}}));
@@ -35,8 +43,8 @@ else { console.log(JSON.stringify({args, config:process.env.STARRY_CLI_CONFIG ??
     await writeFile(join(directory, "file-capabilities.json"), JSON.stringify({
       fileImportExport: true, imagePreparation: true, host: "starry-format-host",
     }));
-    await writeFile(join(directory, "starry-format-host"), "companion");
-    await chmod(join(directory, "starry-format-host"), 0o755);
+    await writeFile(join(directory, host), "companion");
+    await chmod(join(directory, host), 0o755);
     for (const name of CLI_SKILL_NAMES) {
       await mkdir(join(directory, name, "references"), { recursive: true });
       await writeFile(join(directory, name, "SKILL.md"),
@@ -55,7 +63,7 @@ async function release(t, options, info = version) {
   await writeFile(join(dir, "file-capabilities.json"), JSON.stringify({ fileImportExport: true, imagePreparation: true, host: "starry-format-host" }));
   await writeFile(join(dir, "starry-format-host"), "companion");
   const archive = join(options.home, "release.tar.gz");
-  execFileSync("tar", ["--format=ustar", "-czf", archive, "-C", stage, prefix], { env: { ...process.env, COPYFILE_DISABLE: "1" } });
+  execFileSync(TAR, ["--format=ustar", "-czf", archive, "-C", stage, prefix], { env: { ...process.env, COPYFILE_DISABLE: "1" } });
   const bytes = await readFile(archive), digest = createHash("sha256").update(bytes).digest("hex");
   let downloads = 0;
   return { bytes, prefix, get downloads() { return downloads; },
@@ -65,14 +73,14 @@ async function release(t, options, info = version) {
       return new Response(url.endsWith("/SHA256SUMS") ? `${digest}  ${prefix}.tar.gz\n` : bytes);
     } };
 }
-test("installation roots belong to the local user across all platforms", () => {
+installTest("installation roots belong to the local user across all platforms", () => {
   assert.equal(cliInstallRoot({ home: "/user", platform: "darwin" }), "/user/Library/Application Support/starry-cli/runtime");
   assert.equal(cliInstallRoot({ home: "/user", platform: "linux", env: { XDG_DATA_HOME: "/data" } }), "/data/starry-cli/runtime");
   assert.equal(cliInstallRoot({ home: "/user", platform: "win32", env: { LOCALAPPDATA: "/local" } }), "/local/starry-cli/runtime");
   assert.equal(cliTarget({ platform: "win32", arch: "x64" }), "windows-amd64");
   assert.throws(() => cliTarget({ platform: "linux", arch: "ia32" }), /requires/);
 });
-test("explicit and PATH installations are reused without download or config rewrite", async t => {
+installTest("explicit and PATH installations are reused without download or config rewrite", async t => {
   const options = await fixture(t), path = await binary(join(options.home, "existing cli"));
   const fetch = async () => { throw new Error("must not download"); };
   assert.equal(await ensureCli({ ...options, fetch, env: { ...options.env, STARRY_CLI_BIN: path } }), path);
@@ -81,7 +89,7 @@ test("explicit and PATH installations are reused without download or config rewr
   assert.equal(result.exitCode, 2);
   assert.deepEqual(JSON.parse(result.stdout), { args: ["unknown-result", "$(touch forbidden)", "中文"], config: null, bin: path });
 });
-test("concurrent install verifies release and retains companion in shared user directory", async t => {
+installTest("concurrent install verifies release and retains companion in shared user directory", async t => {
   const options = await fixture(t), asset = await release(t, options);
   const [first, second] = await Promise.all([ensureCli({ ...options, fetch: asset.fetch }), ensureCli({ ...options, fetch: asset.fetch })]);
   assert.equal(first, second);
@@ -95,7 +103,7 @@ test("concurrent install verifies release and retains companion in shared user d
   assert.equal(JSON.parse(await readFile(join(cliInstallRoot(options), "current.json"), "utf8")).binary, first);
 });
 
-test("explicit incomplete packages fail with a local diagnostic and never download", async t => {
+installTest("explicit incomplete packages fail with a local diagnostic and never download", async t => {
   const options = await fixture(t);
   const cases = [
     async directory => await binary(directory, false),
@@ -131,7 +139,7 @@ test("explicit incomplete packages fail with a local diagnostic and never downlo
   }
 });
 
-test("automatic discovery replaces binary-only PATH and current installations with the complete release", async t => {
+installTest("automatic discovery replaces binary-only PATH and current installations with the complete release", async t => {
   const options = await fixture(t), asset = await release(t, options);
   const existing = await binary(join(options.home, "binary-only"), false);
   const root = cliInstallRoot(options);
@@ -150,14 +158,14 @@ test("automatic discovery replaces binary-only PATH and current installations wi
   assert.equal(await readFile(config, "utf8"), '{"identity":"independent-cli"}\n');
   assert.equal((await runCli(existing, ["--help"], { env })).exitCode, 0, "old program is preserved");
 });
-test("checksum mismatch cannot install a CLI or update the pointer", async t => {
+installTest("checksum mismatch cannot install a CLI or update the pointer", async t => {
   const options = await fixture(t), asset = await release(t, options);
   const fetch = async url => new Response(url.endsWith("SHA256SUMS") ? `${"0".repeat(64)}  ${asset.prefix}.tar.gz\n` : asset.bytes);
   await assert.rejects(ensureCli({ ...options, fetch }), /checksum mismatch/);
   await assert.rejects(readFile(join(cliInstallRoot(options), "current.json")), { code: "ENOENT" });
 });
 
-test("a complete CLI with the pinned version still needs verified device discovery", async t => {
+installTest("a complete CLI with the pinned version still needs verified device discovery", async t => {
   const options = await fixture(t);
   const incompatible = { ...version, deviceHostDiscovery: undefined };
   const wrong = await binary(join(options.home, "no-discovery"), true, incompatible);
@@ -180,7 +188,7 @@ test("a complete CLI with the pinned version still needs verified device discove
     assert.equal(await readFile(join(root, "current.json"), "utf8"), pointer);
   }
 });
-test("upgrading a complete older V1 runtime preserves configuration and task data", async t => {
+installTest("upgrading a complete older V1 runtime preserves configuration and task data", async t => {
   const options = await fixture(t), asset = await release(t, options);
   const root = cliInstallRoot(options), data = dirname(root);
   await mkdir(root, { recursive: true });
@@ -207,7 +215,7 @@ test("upgrading a complete older V1 runtime preserves configuration and task dat
     assert.equal(await readFile(join(data, name), "utf8"), content);
   }
 });
-test("extraction rejects path traversal and symlinks", async t => {
+installTest("extraction rejects path traversal and symlinks", async t => {
   const options = await fixture(t), asset = await release(t, options);
   const raw = gunzipSync(asset.bytes);
   const malformed = (name, type) => {

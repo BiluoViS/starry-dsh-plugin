@@ -240,7 +240,9 @@ test("corrupt disk bytes are rejected and repaired by a fresh authorized downloa
   assert.ok((await f.cache.load(role)).bytes.equals(bytes));
 });
 
-test("symbolic-link cache files are not followed or overwritten", async t => {
+test("symbolic-link cache files are not followed or overwritten",
+  { skip: process.platform === "win32" ? "Windows requires a privilege the fixture does not have" : false },
+  async t => {
   const f = await fixture(t);
   await f.store();
   const scope = (await readdir(f.cache.directory))[0];

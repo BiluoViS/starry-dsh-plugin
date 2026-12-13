@@ -3,7 +3,7 @@ import { createHash, randomUUID } from "node:crypto";
 import { constants } from "node:fs";
 import { access, chmod, mkdir, readFile, realpath, rename, rm, writeFile } from "node:fs/promises";
 import { homedir } from "node:os";
-import { delimiter, dirname, isAbsolute, join } from "node:path";
+import { delimiter, dirname, isAbsolute, join, posix, win32 } from "node:path";
 import { StringDecoder } from "node:string_decoder";
 import { setTimeout as delay } from "node:timers/promises";
 import { gunzipSync } from "node:zlib";
@@ -27,10 +27,14 @@ export interface CliResult { exitCode: number; stdout: string; stderr: string }
 export function cliInstallRoot(options: CliOptions = {}): string {
   const env = options.env ?? process.env;
   const home = options.home ?? homedir();
-  switch (options.platform ?? process.platform) {
-    case "darwin": return join(home, "Library", "Application Support", "starry-cli", "runtime");
-    case "win32": return join(env.LOCALAPPDATA || join(home, "AppData", "Local"), "starry-cli", "runtime");
-    case "linux": return join(env.XDG_DATA_HOME || join(home, ".local", "share"), "starry-cli", "runtime");
+  const platform = options.platform ?? process.platform;
+  // The target platform decides the separator, not the host running this code.
+  // A Windows host resolving a darwin root must still produce `/user/Library/...`.
+  const joinPath = platform === "win32" ? win32.join : posix.join;
+  switch (platform) {
+    case "darwin": return joinPath(home, "Library", "Application Support", "starry-cli", "runtime");
+    case "win32": return joinPath(env.LOCALAPPDATA || joinPath(home, "AppData", "Local"), "starry-cli", "runtime");
+    case "linux": return joinPath(env.XDG_DATA_HOME || joinPath(home, ".local", "share"), "starry-cli", "runtime");
     default: throw new Error("Starry CLI does not support this operating system");
   }
 }

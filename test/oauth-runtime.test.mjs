@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import test from "node:test";
+import test, { before } from "node:test";
 import { createServer } from "node:http";
 import { createHash, generateKeyPairSync, sign } from "node:crypto";
 import { access, mkdtemp, rm, writeFile } from "node:fs/promises";
@@ -13,7 +13,14 @@ import { SnapshotCache } from "../lib/dsh/snapshot-cache.js";
 import { RoleBackgroundCache } from "../lib/dsh/background-cache.js";
 import { serveRoleBackground } from "../lib/dsh/role-background.js";
 import { ROLE_RECORD } from "../lib/dsh/role.js";
+import { InjectionCoreWorker } from "../lib/dsh/core-worker.js";
+import { startCoreFixture } from "./core-fixture-server.mjs";
 import { archiveBytes } from "./role-fixtures.mjs";
+
+before(async () => {
+  const core = await startCoreFixture({ after: () => {} });
+  InjectionCoreWorker.defaultEndpoint = () => core.endpoint;
+});
 
 const cardId = "20000000-0000-4000-8000-000000000001";
 const bookId = "20000000-0000-4000-8000-000000000002";
