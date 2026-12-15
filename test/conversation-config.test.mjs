@@ -50,7 +50,7 @@ test("本地库、默认预设和会话版本分别保存，重启后恢复且�
   });
 });
 
-test("真实 Dart worker 展开人设和变量，保留未知宏，并只对启用的预设分段应用正则", async () => {
+test("本地提示适配层展开人设和变量，保留未知宏，并只对启用的预设分段应用正则", async () => {
   await usingStore(async store => {
     const preview = await store.compile(config, [{ name: "region", value: "旧值" }, { name: "weather", value: "晴" }], "Ada",
       { now: "2030-01-02T03:04:05", chat: {} });
@@ -62,7 +62,7 @@ test("真实 Dart worker 展开人设和变量，保留未知宏，并只对启�
   });
 });
 
-test("变量目录与真实 worker 解析角色全字段、别名、子字段及当前版本一致", async () => {
+test("变量目录与本地适配层解析角色全字段、别名、子字段及当前版本一致", async () => {
   await usingStore(async store => {
     const fields = { name: "Ada", description: "{{user}}的朋友", personality: "冷静", nickname: "",
       alternate_greetings: ["欢迎", "再见"], depth_prompt: { text: "{{char}}的口吻", depth: 0 },
