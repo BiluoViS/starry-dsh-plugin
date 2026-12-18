@@ -1,14 +1,19 @@
 import { createHash } from "node:crypto";
-import { InjectionCoreWorker, type WorldInfoContext } from "./core-worker.js";
+import type { WorldInfoContext } from "./core-worker.js";
 import { loadInstalledRole, type InstalledRoleGraph } from "./installed-role.js";
 import { discoverEditionHost, normalizeEditionBinding, type EditionHostBinding } from "./device-host-discovery.js";
-import { EditionGrantRejected, EditionHostChanged, EditionHostUnavailable, isEditionRegistration, WorkspaceEditionReader } from "./workspace-edition-reader.js";
+import { EditionGrantRejected, EditionHostChanged, EditionHostUnavailable, isEditionRegistration, normalizeEditionHost, WorkspaceEditionReader } from "./workspace-edition-reader.js";
 import type { ResolveInjectionsRequest } from "../client/index.js";
+import type { FixedCompileInput } from "./fixed-compile.js";
 
 export const INSTALLED_ROLE_SCHEMA = "starry.installed-role";
 const digest = /^[a-f0-9]{64}$/;
 const operation = /^[A-Za-z0-9][A-Za-z0-9-]{0,127}$/;
 type Grant = { kind: "grant"; payload: unknown };
+export interface DevicePairingGrant {
+  kind: "grant";
+  payload: { schemaVersion: 1; host: Readonly<EditionHostBinding>; clientId: string; credential: string };
+}
 type CredentialRecord = Grant | { kind: "api-key" };
 
 /** Structural subset of the DSH credentials record service (not environment fallback refs). */
@@ -64,14 +69,13 @@ export class DeviceRoleRuntime {
   #stepRecords = new WeakMap<DeviceRoleStep, string>();
   readonly #profileId: string;
   readonly #credentials: DeviceCredentials;
-  readonly #core: InjectionCoreWorker;
+
   readonly #discover: typeof discoverEditionHost;
 
-  constructor(profileId: string, credentials: DeviceCredentials, core = new InjectionCoreWorker(),
-    discover = discoverEditionHost) {
+  constructor(profileId: string, credentials: DeviceCredentials, discover = discoverEditionHost) {
     this.#profileId = profileId;
     this.#credentials = credentials;
-    this.#core = core;
+
     this.#discover = discover;
     this.credentialKey = `starry/workspace-device-${fingerprint(profileId)}`;
   }
@@ -91,20 +95,55 @@ export class DeviceRoleRuntime {
     return next;
   }
 
+  /** Discovery is read-only and does not take a ticket. Preserve cancellation across the owner's prompts. */
+  async preflightPairing(host: EditionHostBinding, signal?: AbortSignal): Promise<AbortSignal> {
+    const current = this.signal(signal);
+    await this.discoverPairingHost(normalizeEditionBinding(host), current);
+    return current;
+  }
+
+  private async discoverPairingHost(identity: EditionHostBinding, signal: AbortSignal) {
+    signal.throwIfAborted();
+    const address = normalizeEditionHost(await this.#discover(identity, signal));
+    signal.throwIfAborted();
+    // An invitation describes one exact running Host. Rediscovery of an already
+    // stored pairing is separate and may follow that Host to a different port.
+    if (address.origin !== identity.origin || address.workspaceId !== identity.workspaceId ||
+        address.instanceId !== identity.instanceId || address.componentsDigest !== identity.componentsDigest) {
+      throw new Error("Discovered Workspace Host does not match the invitation");
+    }
+    return address;
+  }
+
   async pair(host: EditionHostBinding, ticket: string, signal?: AbortSignal): Promise<{ pairingId: string }> {
+    // Keep the in-process storage adapter; native authorization supplies its own commit.
+    return this.finishPairing(host, ticket, signal, async (record, current) => {
+      await this.#credentials.modifyRecord(this.credentialKey, async () => {
+        current.throwIfAborted();
+        return record;
+      });
+    });
+  }
+
+  async pairViaAuthorization(host: EditionHostBinding, ticket: string, signal: AbortSignal,
+    commit: (record: DevicePairingGrant) => Promise<void>): Promise<{ pairingId: string }> {
+    return this.finishPairing(host, ticket, signal, commit);
+  }
+
+  private finishPairing(host: EditionHostBinding, ticket: string, signal: AbortSignal | undefined,
+    commit: (record: DevicePairingGrant, current: AbortSignal) => Promise<void>): Promise<{ pairingId: string }> {
     // Called only by an explicit owner action; each ticket is consumed once.
-    return await this.serialize(async () => {
+    return this.serialize(async () => {
       const current = this.signal(signal);
       const identity = normalizeEditionBinding(host);
-      const address = await this.#discover(identity, current);
+      const address = await this.discoverPairingHost(identity, current);
       const { clientId, credential, grant } = await WorkspaceEditionReader.pair(address, ticket, current);
       const reader = new WorkspaceEditionReader(address, grant);
       await reader.assertRead(current);
       current.throwIfAborted();
-      await this.#credentials.modifyRecord(this.credentialKey, async () => {
-        current.throwIfAborted();
-        return { kind: "grant", payload: { schemaVersion: 1, host: identity, clientId, credential } };
-      });
+      await commit({ kind: "grant", payload: { schemaVersion: 1, host: identity, clientId, credential } }, current);
+      // A successful host commit may itself emit a credential-update event
+      // that aborts this runtime signal. Persistence has already succeeded.
       this.credentialUpdated(this.credentialKey);
       this.#authorized = { digest: fingerprint([identity, clientId, credential]), origin: address.origin, reader };
       return { pairingId: this.pairingId(identity.workspaceId) };
@@ -239,7 +278,7 @@ export class DeviceRoleRuntime {
   }
 
   private async freeze(role: InstalledRoleReference, graph: InstalledRoleGraph, signal: AbortSignal, credentialDigest: string) {
-    const step = { role, graph, signal };
+    const step = Object.freeze({ role: Object.freeze(role), graph, signal });
     this.#stepRecords.set(step, credentialDigest);
     await this.assertStep(step);
     return step;
@@ -264,17 +303,36 @@ export class DeviceRoleRuntime {
     return { bytes, hash: item.sha };
   }
 
-  async resolve(step: DeviceRoleStep, request: Omit<ResolveInjectionsRequest, "assetLocators">, worldInfo?: WorldInfoContext) {
-    await this.assertStep(step);
-    const result = await this.#core.resolve(step.graph.payload, { ...request, assetLocators: step.graph.assetLocators }, worldInfo);
+  async compile(step: DeviceRoleStep, input: FixedCompileInput) {
+    step.signal.throwIfAborted();
+    const expected = this.#stepRecords.get(step);
+    if (!expected) throw new Error("Invalid installed role step");
+    const binding = await this.authorized(step.signal, step.role.pairingId, expected);
+    const result = await binding.reader.compile(step.role.editionId, input, step.signal);
     await this.assertStep(step);
     return result;
+  }
+
+  async resolve(step: DeviceRoleStep, request: Omit<ResolveInjectionsRequest, "assetLocators">, worldInfo?: WorldInfoContext) {
+    step.signal.throwIfAborted();
+    const expected = this.#stepRecords.get(step);
+    if (!expected) throw new Error("Invalid installed role step");
+    const binding = await this.authorized(step.signal, step.role.pairingId, expected);
+    const result = await binding.reader.resolve(step.role.editionId, request, worldInfo, step.signal);
+    await this.assertStep(step);
+    return result;
+  }
+
+  async assertContinuationReady(step: DeviceRoleStep, model: string): Promise<void> {
+    // No new user event was claimed. Ask only for this fixed edition and
+    // current model, then discard matches; never re-inject a previous claim.
+    await this.resolve(step, { model });
   }
 
   dispose(): void {
     this.#closed = true;
     this.#authorized = undefined;
     this.#active.abort(new Error("Device role runtime stopped"));
-    this.#core.reset();
+
   }
 }

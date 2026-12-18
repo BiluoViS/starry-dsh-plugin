@@ -1,5 +1,8 @@
 import { createHash } from "node:crypto";
 import { request } from "node:http";
+import type { ResolveInjectionsRequest } from "../client/index.js";
+import { fixedCompileBody, fixedCompileResult, FixedCompileError, type FixedCompileInput } from "./fixed-compile.js";
+import { validateSnapshotResolveResult, type SnapshotResolveResult, type WorldInfoContext } from "./core-worker.js";
 
 const digest = /^[a-f0-9]{64}(?![\s\S])/;
 const componentHeader = "x-starry-workspace-components";
@@ -244,6 +247,65 @@ export class WorkspaceEditionReader {
     }
   }
 
+  async compile(edition: string, input: FixedCompileInput, signal?: AbortSignal) {
+    signal?.throwIfAborted();
+    if (!digest.test(edition)) throw new Error("Invalid edition digest");
+    const body = fixedCompileBody(input, edition);
+    try {
+      const response = decodeObject(await WorkspaceEditionReader.#request(this.#host,
+        `library/editions/${edition}/compile`, json, 4 << 20, signal, this.#grant, body, {
+          400: new FixedCompileError("本机 Rust 编译拒绝了预设、变量或正则，请检查支持的语法"),
+          401: new EditionGrantRejected(),
+          403: new FixedCompileError("当前配对没有固定版读取权限，请重新配对"),
+          404: new FixedCompileError("原资料库缺少此固定版或不支持编译，请核对版本并更新 Workspace Host"),
+          413: new FixedCompileError("本机编译请求或结果过大，请缩短预设或引用的文本"),
+        }, {
+          408: ["request_timeout"],
+          503: ["native_unavailable", "edition_resolve_busy"],
+        }));
+      signal?.throwIfAborted();
+      return fixedCompileResult(response, input.blocks);
+    } catch (error) {
+      signal?.throwIfAborted();
+      if (error instanceof FixedCompileError || error instanceof EditionGrantRejected) throw error;
+      if (error instanceof Error) {
+        if (error.message === "native_unavailable") throw new FixedCompileError("本机 Rust 编译组件不可用，请检查组件版本并重启 Workspace Host");
+        if (error.message === "request_timeout") throw new FixedCompileError("本机 Rust 编译超时，请稍后重试");
+        if (error.message === "edition_resolve_busy") throw new FixedCompileError("本机 Rust 编译服务忙，请稍后重试");
+      }
+      throw new FixedCompileError("无法完成本机 Rust 编译，请检查原 Workspace Host 和配对版本");
+    }
+  }
+
+  async resolve(edition: string, request: Omit<ResolveInjectionsRequest, "assetLocators">,
+    worldInfo?: WorldInfoContext, signal?: AbortSignal): Promise<SnapshotResolveResult> {
+    signal?.throwIfAborted();
+    if (!digest.test(edition)) throw new Error("Invalid edition digest");
+    // Binding and asset selection are owned by the fixed edition on the paired Host.
+    const { model, probe, alreadyInjected, alreadyInjectedContent, budget, recall } = request;
+    const context = worldInfo === undefined ? undefined : {
+      history: worldInfo.history, appendableDepth: worldInfo.appendableDepth,
+      personaDescription: worldInfo.personaDescription,
+    };
+    const body = JSON.stringify({ request: { model, probe, alreadyInjected, alreadyInjectedContent, budget, recall }, worldInfo: context });
+    if (Buffer.byteLength(body, "utf8") > editionRoleByteLimit) {
+      throw new Error("Workspace edition request exceeds the 32 MiB limit");
+    }
+    const response = decodeObject(await WorkspaceEditionReader.#request(this.#host,
+      `library/editions/${edition}/resolve`, json, editionRoleByteLimit, signal, this.#grant, body, {
+        401: new EditionGrantRejected(),
+        403: "Workspace Host did not authorize this edition resolve",
+        404: "Workspace Host could not find the fixed edition",
+        413: "Workspace edition request exceeds the 32 MiB limit",
+      }, {
+        408: ["request_timeout"],
+        503: ["native_unavailable", "edition_resolve_busy"],
+      }));
+    signal?.throwIfAborted();
+    if (response.ok !== true) throw new Error("Invalid Workspace edition resolve response");
+    return validateSnapshotResolveResult(response.result, worldInfo !== undefined);
+  }
+
   async blob(edition: string, hash: string, length: number, signal?: AbortSignal): Promise<Buffer> {
     if (!digest.test(edition) || !digest.test(hash) || !Number.isSafeInteger(length) || length < 1 || length > 128 << 20) {
       throw new Error("Invalid edition object address");
@@ -261,7 +323,8 @@ export class WorkspaceEditionReader {
   }
 
   static #request(host: EditionHostIdentity, path: string, contentType: string, limit: number,
-    signal?: AbortSignal, grant?: string, body?: string, errors?: Record<number, string | Error>): Promise<Buffer> {
+    signal?: AbortSignal, grant?: string, body?: string, errors?: Record<number, string | Error>,
+    errorCodes?: Record<number, readonly string[]>): Promise<Buffer> {
     return new Promise((resolve, reject) => {
       const deadline = AbortSignal.timeout(30_000);
       const abort = signal ? AbortSignal.any([deadline, signal]) : deadline;
@@ -272,9 +335,12 @@ export class WorkspaceEditionReader {
           ...(body === undefined ? {} : { "content-type": json, "content-length": Buffer.byteLength(body) }) },
       }, res => {
         const length = res.headers["content-length"];
-        if (res.statusCode !== 200 || res.headers[componentHeader] !== host.componentsDigest ||
+        const failureCodes = res.statusCode === undefined ? undefined : errorCodes?.[res.statusCode];
+        const responseLimit = failureCodes === undefined ? limit : Math.min(limit, 8 << 10);
+        if ((res.statusCode !== 200 && failureCodes === undefined) ||
+            res.headers[componentHeader] !== host.componentsDigest ||
             res.headers["content-type"]?.split(";", 1)[0] !== contentType || res.headers["content-encoding"] ||
-            (length !== undefined && (!/^[0-9]+$/.test(length) || Number(length) > limit))) {
+            (length !== undefined && (!/^[0-9]+$/.test(length) || Number(length) > responseLimit))) {
           const message = res.statusCode === undefined || res.headers[componentHeader] !== host.componentsDigest
             ? undefined : errors?.[res.statusCode];
           reject(message instanceof Error ? message :
@@ -286,20 +352,32 @@ export class WorkspaceEditionReader {
         const chunks: Buffer[] = [];
         res.on("data", (chunk: Buffer) => {
           size += chunk.length;
-          if (size > limit) {
+          if (size > responseLimit) {
             reject(new Error("Workspace Host response exceeds its byte bound"));
             res.destroy();
             return;
           }
           chunks.push(chunk);
         });
-        res.on("error", () => reject(new Error("Workspace Host response interrupted")));
+        res.on("error", () => reject(abort.aborted ? abort.reason : new Error("Workspace Host response interrupted")));
         res.on("end", () => {
           if (!res.complete || (length !== undefined && size !== Number(length))) {
             reject(new Error("Workspace Host response incomplete"));
             return;
           }
-          resolve(Buffer.concat(chunks, size));
+          if (abort.aborted) {
+            reject(abort.reason);
+            return;
+          }
+          const bytes = Buffer.concat(chunks, size);
+          if (failureCodes !== undefined) {
+            let code: unknown;
+            try { code = decodeObject(bytes).error; } catch { code = undefined; }
+            reject(new Error(typeof code === "string" && failureCodes.includes(code)
+              ? code : "Workspace Host rejected request or sent an invalid response"));
+            return;
+          }
+          resolve(bytes);
         });
       });
       req.on("error", () => reject(abort.aborted ? abort.reason : new EditionHostUnavailable()));

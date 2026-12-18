@@ -4,13 +4,15 @@
 <h1 align="center">Starry for DeepSeek Harness</h1>
 <p align="center"><strong>English</strong> · <a href="README.zh-CN.md">简体中文</a></p>
 
+Use stock DSH. Prepare the library and read-only invitation with Starry CLI, then pair in the plugin authorization screen. In the sidebar, select an installed character and workspace. To distinguish versions with the same name, paste the complete 64-character `edition_id` returned by the CLI. Load more entries or check the pairing if there is no match. Enter credentials only in the authorization screen. Confirm creation and send the first message manually. Web pages cannot select a version or start a chat on your behalf.
+
 The Starry plugin lets [DeepSeek Harness](https://github.com/deepseek-ai/deepseek-harness) start a chat from a character version installed in a paired local library. It loads the character’s settings, matches worldbook entries, and makes the character’s linked Skills available in the chat. Use the [Starry](https://dustarry.com) panel to browse and save resources.
 
 Role Skills can supply hosted additions separately from their standalone character core. Conditional references stay closed until a trusted host unlock provider is available.
 
 ## Install
 
-To build the package from source, use Git and Node.js 22 or later. Clone this repository and build the TypeScript sources; no Dart toolchain is involved. Snapshot resolution runs in the Starry injection service over `POST /v1/core`, while preset parsing and prompt previews run locally in TypeScript.
+To build the package from source, use Git and Node.js 22 or later. Clone this repository and build the TypeScript sources; no Dart toolchain is involved. Installed roles use the paired Workspace Host. Full previews and live turns use its Rust compiler. You can edit and save settings offline.
 
 Build the package:
 

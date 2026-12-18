@@ -23,6 +23,8 @@
  * network error / a thrown listener → inject nothing and let the step proceed.
  * The middleware must never break the user's conversation.
  */
+import { inspectLastRequest, type HostReplay } from "./prompt-inspection.js";
+import { createMountedReplayReader, type ReplayOwnerScope } from "./mounted-replay-reader.js";
 import { homedir } from "node:os";
 import { createHash } from "node:crypto";
 import { dirname, join } from "node:path";
@@ -50,12 +52,14 @@ import type {
   ResolvedCard,
 } from "../client/index.js";
 import type { BindableSession } from "./inject.js";
-import { lastRoleRecord, roleAppearanceProjection, roleProjection, ROLE_RECORD } from "./role.js";
-import { ROLE_BACKGROUND_ROUTE, serveRoleBackground } from "./role-background.js";
+import { lastRoleRecord, roleAppearanceProjection, roleProjection } from "./role.js";
 import { ROLE_OPERATIONS_ROUTE, RoleOperations, type RoleOperationHost } from "./role-operations.js";
+import { FIXED_ROLE_UNAVAILABLE, nativeFixedRoleStore } from "./native-fixed-role-store.js";
+import { openStarryFixedRoleStore, type StorageDomainExports } from "./fixed-role-storage-domain.js";
+import { ROLE_BACKGROUND_ROUTE, serveRoleBackground } from "./role-background.js";
+import { FixedCompileError } from "./fixed-compile.js";
 import { CONVERSATION_CONFIG_ROUTE, ConversationConfig } from "./conversation-config.js";
-import { inspectLastRequest, type HostReplay } from "./prompt-inspection.js";
-import { DeviceRoleRuntime, isInstalledRoleRecord, readInstalledRole, type DeviceCredentials, type DeviceRoleStep, type InstalledRoleReference } from "./device-role-runtime.js";
+import { DeviceRoleRuntime, isInstalledRoleRecord, readInstalledRole, type DeviceCredentials, type DeviceRoleStep } from "./device-role-runtime.js";
 import { registerWorkspacePairingAuthorization, type WorkspaceAuthorizationHost } from "./device-pairing-flow.js";
 import type { SnapshotResolveResult } from "./core-worker.js";
 import { NativeSkills } from "./native-skills.js";
@@ -279,12 +283,15 @@ export const Config = z.object({
       return [key, schema];
     })),
   endpointFile: z.string().default(""),
+  backgroundHealthProbes: z.boolean().default(false),
   timeoutMs: z.number().min(50).max(5000).default(DEFAULT_TIMEOUT_MS),
 });
 
 export interface Config extends StoredStarrySettings {
   /** Override discovery-file path (defaults per platform). */
   endpointFile?: string;
+  /** Diagnostic polling is opt-in; startup otherwise makes no Gateway requests. */
+  backgroundHealthProbes?: boolean;
   /** Manual base URL fallback when no discovery file exists. */
   /** Manual key fallback (only with baseUrl). */
   /**
@@ -366,22 +373,36 @@ const PENDING_WRITE_INTERVAL_MS = 60_000;
  */
 const HEALTH_INTERVAL_MS = 60_000;
 
+// Cordis 4.2 uses this global key for its public Context.root. Use the
+// host-owned context, not a runtime import of the plugin's Cordis peer.
+const HARNESS_CONTEXT_ROOT = Symbol.for("cordis.root");
+function localRoleProfilePath(ctx: Context): string | undefined {
+  try {
+    const base = (ctx as Context & { [HARNESS_CONTEXT_ROOT]?: { baseUrl?: unknown } })[HARNESS_CONTEXT_ROOT]?.baseUrl;
+    if (typeof base !== "string") return;
+    const url = new URL(base);
+    if (url.protocol !== "file:" || url.host || url.username || url.password || url.search || url.hash) return;
+    return fileURLToPath(url);
+  } catch {
+    return undefined;
+  }
+}
+
 export function apply(ctx: Context, config: Config) {
   const adapter: AdapterCtx = {
     on: ctx.on.bind(ctx) as AdapterCtx["on"],
     logger: ctx.logger,
   };
   void ctx.inject(["connection", "dshHomePath"], webCtx => {
-    const root = ctx as unknown as { root?: { baseUrl?: string }; baseUrl?: string };
-    const profile = root.root?.baseUrl ?? root.baseUrl;
-    if (!profile?.startsWith("file:")) return;
+    const profilePath=localRoleProfilePath(webCtx);
+    if (!profilePath) return;
     const { connection, dshHomePath } = webCtx as unknown as {
       dshHomePath(...segments: string[]): string;
       connection: { fetch: { register(route: {
         path: string; methods: string[]; requestBody: "buffered"; fetch(request: Request): Promise<Response>;
       }): () => void } };
     };
-    const profileKey = createHash("sha256").update(fileURLToPath(profile)).digest("hex");
+    const profileKey = createHash("sha256").update(profilePath).digest("hex");
     const preview = new WebPreview(new WebReleaseCache(dshHomePath("starry", profileKey, "web-release")));
     webCtx.effect(() => connection.fetch.register({
       path: WEB_PREVIEW_ROUTE, methods: ["GET"], requestBody: "buffered",
@@ -497,6 +518,7 @@ export function apply(ctx: Context, config: Config) {
   };
 
   const probeHealth = async (): Promise<void> => {
+    if (config.backgroundHealthProbes !== true) return;
     const endpoint = resolveEndpoint(source(), config, discovery, adapter);
     if (endpoint === null) {
       // No discovery file and no override: Starry has never published itself
@@ -653,56 +675,79 @@ export function apply(ctx: Context, config: Config) {
 
   let conversationConfig: ConversationConfig | undefined;
   let deviceRuntime: DeviceRoleRuntime | undefined;
-  let commitDeviceRole: ((session: BindableSession, id: string, role: InstalledRoleReference, signal: AbortSignal, guard: () => void) => Promise<void>) | undefined;
-  let roleOperations: RoleOperations | undefined;
   const requireDeviceRuntime = () => {
     if (!deviceRuntime) throw new Error("本机角色服务尚未就绪");
     return deviceRuntime;
   };
-  const recoverRoleOperations = () => {
-    if (deviceRuntime && roleOperations) void roleOperations.recover().catch(error =>
-      adapter.logger.warn(`starry: role recovery: ${message(error)}`));
+  let nativeRoleState: ReturnType<typeof nativeFixedRoleStore>|undefined;
+  const runtimeRole=(session:BindableSession,id:string):unknown=>{
+    const history=lastRoleRecord(session);
+    const store=nativeRoleState;
+    if(!store) return FIXED_ROLE_UNAVAILABLE;
+    const owned=store.read(id);
+    if(owned!==undefined) return owned;
+    // Historical records are useful for replay and explicit migration; not a
+    // current live binding or permission to fall through to the Gateway.
+    return isInstalledRoleRecord(history)?FIXED_ROLE_UNAVAILABLE:history;
   };
-  void ctx.inject(["connection", "dshHomePath", "sessionController", "sessionQuery", "agents", "sessions", "workspaceRegistry"],
-    operationCtx => {
-      const profile = (ctx as unknown as { root?: { baseUrl?: string }; baseUrl?: string });
-      const profileUrl = profile.root?.baseUrl ?? profile.baseUrl;
-      if (!profileUrl?.startsWith("file:")) return;
-      const services = operationCtx as unknown as RoleOperationHost & {
-        dshHomePath(): string;
-        connection: { fetch: { register(route: {
-          path: string; methods: string[]; requestBody: "buffered"; fetch(request: Request): Promise<Response>;
-        }): () => void } };
-      };
-      const operations = new RoleOperations(services.dshHomePath(), fileURLToPath(profileUrl), services, undefined, error => adapter.logger.warn(`starry: role draft cleanup: ${message(error)}`), undefined, undefined, {
-        list: (after, signal) => requireDeviceRuntime().list(after, signal),
-        check: async (role, signal) => { await requireDeviceRuntime().beginStep(role, signal); },
-        prepare: async (selection, id, signal) => (await requireDeviceRuntime().prepare(selection.editionId, id, signal, selection.pairingId)).role,
-        confirm: (role, signal) => requireDeviceRuntime().confirmReference(role, signal),
-        referenceOwner: (role, signal) => requireDeviceRuntime().referenceOwner(role, signal),
-        matchInstallDevice: (device, signal, pairing) => requireDeviceRuntime().matchInstallDevice(device, signal, pairing),
-        maintainReference: (role, client, key, action, signal) =>
-          requireDeviceRuntime().maintainReference(role, client, key, action, signal),
-        commit: async (agent, role, signal, guard) => {
-          if (!commitDeviceRole) throw new Error("本机角色会话记录器尚未就绪");
-          await commitDeviceRole(agent.session, agent.id, role, signal, guard);
-        },
-      });
-      roleOperations = operations;
-      operationCtx.effect(() => services.connection.fetch.register({ path: ROLE_OPERATIONS_ROUTE,
-        methods: ["POST"], requestBody: "buffered", fetch: request => operations.serve(request) }));
-      operationCtx.effect(() => () => {
-        operations.dispose();
-        if (roleOperations === operations) roleOperations = undefined;
-      });
-      recoverRoleOperations();
-    });
+  void ctx.inject(["connection","dshHomePath","sessionController","sessionQuery","agents","sessions","workspaceRegistry",
+    "storageDomain","loader"], operationCtx=>{
+    const profilePath=localRoleProfilePath(operationCtx);
+    if(!profilePath) return;
+    const mount=operationCtx as unknown as {
+      dshHomePath():string;
+      connection:{fetch:{register(route:{path:string;methods:["POST"];requestBody:"buffered";
+        fetch(request:Request):Promise<Response>}):()=>void}};
+      loader:{entries():Iterable<{options?:{name?:string};fiber?:{state:number};moduleNamespace?:unknown;
+        parent?:{tree:{import(specifier:string):Promise<unknown>}}}>};
+      storageDomain:Parameters<typeof openStarryFixedRoleStore>[0];
+    } & RoleOperationHost & Parameters<typeof nativeFixedRoleStore>[1];
+    const lifecycle=new AbortController();
+    let operations:RoleOperations|undefined;
+    let stored:Awaited<ReturnType<typeof openStarryFixedRoleStore>>|undefined;
+    let ownerState:ReturnType<typeof nativeFixedRoleStore>|undefined;
+    operationCtx.effect(()=>mount.connection.fetch.register({path:ROLE_OPERATIONS_ROUTE,methods:["POST"],requestBody:"buffered",
+      fetch:request=>operations?.serve(request)??Promise.resolve(Response.json({message:"固定版本服务未就绪"},{status:503}))}));
+    operationCtx.effect(()=>()=>{lifecycle.abort();operations?.dispose();if(nativeRoleState===ownerState) nativeRoleState=undefined;
+      return stored?.close();});
+    void (async ()=>{
+      const rows=[...mount.loader.entries()].filter(row=>row.options?.name==="@deepseek-ai/dsh-storage-domain"&&row.fiber?.state===2);
+      const owner=rows.length===1 ? rows[0] : undefined;
+      const api=owner?.moduleNamespace as StorageDomainExports&{DomainFacility?:Function}|undefined;
+      if(!owner?.parent || !api || typeof api.DomainFacility!=="function" || !(mount.storageDomain instanceof api.DomainFacility) ||
+          typeof api.defineDomain!=="function" || typeof api.domainTable!=="function") throw new Error("owner storage domain unavailable");
+      const zod=await owner.parent.tree.import("zod") as {z:Parameters<typeof openStarryFixedRoleStore>[2]};
+      if(lifecycle.signal.aborted) return;
+      const store=await openStarryFixedRoleStore(mount.storageDomain,api,zod.z);
+      if(lifecycle.signal.aborted) {await store.close();return;}
+      stored=store;
+      const bindings=nativeFixedRoleStore(profilePath,mount,store,lifecycle.signal);
+      ownerState=bindings; nativeRoleState=bindings;
+      operations=new RoleOperations(mount.dshHomePath(),profilePath,mount,undefined,
+        error=>adapter.logger.warn(`starry: role operation: ${message(error)}`),undefined,undefined,{
+          list:(after,signal)=>requireDeviceRuntime().list(after,signal),
+          check:async(role,signal)=>{await requireDeviceRuntime().beginStep(role,signal);},
+          prepare:async(selection,id,signal)=>(await requireDeviceRuntime().prepare(selection.editionId,id,signal,selection.pairingId)).role,
+          confirm:(role,signal)=>requireDeviceRuntime().confirmReference(role,signal),
+          referenceOwner:(role,signal)=>requireDeviceRuntime().referenceOwner(role,signal),
+          matchInstallDevice:(device,signal,pairing)=>requireDeviceRuntime().matchInstallDevice(device,signal,pairing),
+          maintainReference:(role,client,key,action,signal)=>requireDeviceRuntime().maintainReference(role,client,key,action,signal),
+          commit:(agent,role,signal,guard,parked)=>bindings.commit(role,agent.id,requireDeviceRuntime(),signal,guard,parked?agent.id:undefined),
+          owned:{
+            read:(id,header,op)=>op?bindings.intended(id,op,header):bindings.read(id,undefined,header),
+            reserve:bindings.reserve,
+            summary:bindings.summary,
+          },
+        });
+      // Restart loads read state from public Store. An interrupted mutation is
+      // resumed only when the native DSH owner asks the same operation status.
+    })().catch(error=>{if(!lifecycle.signal.aborted) adapter.logger.warn(`starry: role storage unavailable: ${message(error)}`);});
+  });
   void ctx.inject(["dshHomePath"], stateCtx => {
-    const root = ctx as unknown as { root?: { baseUrl?: string }; baseUrl?: string };
-    const profile = root.root?.baseUrl ?? root.baseUrl;
-    if (!profile?.startsWith("file:")) return;
+    const profilePath = localRoleProfilePath(stateCtx);
+    if (profilePath === undefined) return;
     const scoped = stateCtx as unknown as { dshHomePath(): string };
-    const store = new ConversationConfig(scoped.dshHomePath(), fileURLToPath(profile));
+    const store = new ConversationConfig(scoped.dshHomePath(), profilePath);
     conversationConfig = store;
     stateCtx.effect(() => () => { store.dispose(); if (conversationConfig === store) conversationConfig = undefined; });
   });
@@ -721,16 +766,13 @@ export function apply(ctx: Context, config: Config) {
       catalogCtx.get("agentPresets") as HostSkillPresets | undefined, id, signal);
     catalogCtx.effect(() => () => { hostSkills = undefined; });
   });
-  let replayHost: (() => Promise<HostReplay>) | undefined;
-  void ctx.inject(["loader"], replayCtx => {
-    const root = ctx as unknown as { root?: { baseUrl?: string }; baseUrl?: string };
-    const parent = root.root?.baseUrl ?? root.baseUrl;
-    if (!parent) return;
-    const loader = (replayCtx as unknown as {
-      loader: { internal: { import(specifier: string, parent: string, options: object): Promise<unknown> } };
-    }).loader;
-    replayHost = async () => await loader.internal.import("@deepseek-ai/dsh-session", parent, {}) as HostReplay;
-    replayCtx.effect(() => () => { replayHost = undefined; });
+  let replayReader: ((session: BindableSession, id: string) => Promise<HostReplay>) | undefined;
+  void ctx.inject(["loader", "sessions", "sessionData"], replayCtx => {
+    const scoped = replayCtx as unknown as ReplayOwnerScope;
+    let active = true;
+    const read = createMountedReplayReader(scoped, () => active);
+    replayReader = read;
+    replayCtx.effect(() => () => { active = false; if (replayReader === read) replayReader = undefined; });
   });
   void ctx.inject(["connection", "sessions"], (mediaCtx) => {
     const { connection, sessions } = mediaCtx as unknown as {
@@ -746,15 +788,20 @@ export function apply(ctx: Context, config: Config) {
         if (!store) return Promise.resolve(Response.json({ message: "本地对话配置不可用" }, { status: 503 }));
         return store.serve(request, id => {
           const session = sessions.get(id);
-          return session && isInstalledRoleRecord(lastRoleRecord(session)) ? session : undefined;
+          return session && isInstalledRoleRecord(runtimeRole(session,id)) ? session : undefined;
         }, async (role, signal, sourceId) => {
           if (role.schema !== "starry.installed-role" || sourceId !== null) throw new Error("请先选择本机已安装角色");
           const step = await requireDeviceRuntime().beginStep(role, signal);
           return { ...step.graph.payload.assets[0]!.content, __snapshotVersion: role.editionId };
         }, () => adapter.logger.warn("starry: 本地对话配置操作失败"), async (session, id) => {
-          if (!replayHost) throw new Error("当前宿主回放服务不可用");
-          return inspectLastRequest(session, id, await replayHost());
-        });
+          if (!replayReader) throw new Error("当前宿主未开放真实历史回放；没有发起模型调用。");
+          return inspectLastRequest(session, id, await replayReader(session, id));
+        }, async (role, signal) => {
+          const runtime = requireDeviceRuntime();
+          const step = await runtime.beginStep(role, signal);
+          return { resource: { ...step.graph.payload.assets[0]!.content, __snapshotVersion: role.editionId },
+            compile: input => runtime.compile(step, input) };
+        },runtimeRole);
       },
     }));
     mediaCtx.effect(() => connection.fetch.register({
@@ -762,13 +809,14 @@ export function apply(ctx: Context, config: Config) {
       fetch: request => {
         const runtime = deviceRuntime;
         return serveRoleBackground(request, id => sessions.get(id), undefined, undefined, undefined,
-          undefined, runtime ? (role, signal) => runtime.readBackground(role, signal) : undefined);
+          undefined, runtime ? (role, signal) => runtime.readBackground(role, signal) : undefined,runtimeRole);
       },
     }));
     mediaCtx.effect(() => connection.fetch.register({
       path: SKILL_CATALOG_ROUTE, methods: ["GET"], requestBody: "buffered",
       fetch: request => serveSkillCatalog(request, {
         findSession: id => sessions.get(id),
+        readSelected:runtimeRole,
         configuredDevice: async (role, id, signal) => {
           const runtime = requireDeviceRuntime();
           const step = await runtime.beginStep(role, signal);
@@ -789,15 +837,25 @@ export function apply(ctx: Context, config: Config) {
   });
   let toolLookup: ((name: string, agent?: object) => unknown) | undefined;
   void ctx.inject(["tools", "loader"], cliCtx => {
-    const root = ctx as unknown as { root?: { baseUrl?: string }; baseUrl?: string };
-    const profileUrl = root.root?.baseUrl ?? root.baseUrl;
-    if (!profileUrl) return;
-    const loader = (cliCtx as unknown as { loader: { internal: {
-      import(specifier: string, parent: string, attributes: object): Promise<any>;
-    } } }).loader;
+    const { loader, tools } = cliCtx as unknown as {
+      loader: { entries(): Iterable<{ options?: { name?: string }; fiber?: { state: number }; moduleNamespace?: unknown }> };
+      tools: unknown;
+    };
+    const defineToolOwner = async (specifier: string) => {
+      if (specifier !== "@deepseek-ai/dsh-tools" || typeof loader.entries !== "function") {
+        throw new Error("当前宿主未开放已挂载的 CLI 工具定义入口");
+      }
+      const entries = [...loader.entries()].filter(row => row.options?.name === specifier && row.fiber?.state === 2);
+      const owner = entries.length === 1 ? entries[0]!.moduleNamespace as {
+        ToolsService?: Function; defineTool?: unknown;
+      } | undefined : undefined;
+      if (!owner || typeof owner.ToolsService !== "function" || !(tools instanceof owner.ToolsService) ||
+          typeof owner.defineTool !== "function") throw new Error("当前工具服务未通过原生归属验证");
+      return owner;
+    };
     const controller = new AbortController();
     cliCtx.effect(() => () => { controller.abort(); cliBinary = undefined; });
-    void registerCliTool(cliCtx, specifier => loader.internal.import(specifier, profileUrl, {}), controller.signal)
+    void registerCliTool(cliCtx, defineToolOwner, controller.signal)
       .then(async binary => {
         if (controller.signal.aborted) return;
         cliBinary = binary;
@@ -813,14 +871,19 @@ export function apply(ctx: Context, config: Config) {
     toolsCtx.effect(() => () => { toolLookup = undefined; });
   });
   void ctx.inject(["skills", "loader"], skillsCtx => {
-    const root = ctx as unknown as { root?: { baseUrl?: string }; baseUrl?: string };
-    const profileUrl = root.root?.baseUrl ?? root.baseUrl;
-    if (!profileUrl) return;
-    const loader = (skillsCtx as unknown as { loader: { internal: {
-      import(specifier: string, parent: string, attributes: object): Promise<any>;
-    } } }).loader;
+    const { loader } = skillsCtx as unknown as { loader: {
+      entries(): Iterable<{ options?: { name?: string }; fiber?: { state: number };
+        parent?: { tree: { import(specifier: string): Promise<unknown> } } }>;
+    } };
+    const loadSkillModule = async (specifier: string) => {
+      const owners = [...loader.entries()].filter(row =>
+        row.options?.name === "@deepseek-ai/dsh-skill" && row.fiber?.state === 2);
+      const tree = owners.length === 1 && owners[0]?.parent?.tree;
+      if (!tree) throw new Error("当前配置未挂载唯一的 Skill 服务");
+      return tree.import(specifier);
+    };
     const bridge = new NativeSkills(skillsCtx as ConstructorParameters<typeof NativeSkills>[0],
-      specifier => loader.internal.import(specifier, profileUrl, {}),
+      loadSkillModule,
       (name, agent) => Boolean(toolLookup?.(name, agent)), () => null);
     nativeSkills = bridge;
     if (cliBinary) void bridge.registerCli(cliBinary).catch(error =>
@@ -833,43 +896,22 @@ export function apply(ctx: Context, config: Config) {
   (ctx.on as AdapterCtx["on"])("agent/disposed", ({ agent }: { agent: object }) => {
     void nativeSkills?.remove(agent).catch(error => adapter.logger.warn(`starry: Skill cleanup: ${message(error)}`));
   });
-  void ctx.inject(["credentials", "authorization", "loader"], pairingCtx => {
-    const root = ctx as unknown as { root?: { baseUrl?: string }; baseUrl?: string };
-    const profile = root.root?.baseUrl ?? root.baseUrl;
-    if (!profile?.startsWith("file:")) return;
-    const { credentials, authorization, loader } = pairingCtx as unknown as {
+  void ctx.inject(["credentials", "authorization"], pairingCtx => {
+    const profilePath = localRoleProfilePath(pairingCtx);
+    if (profilePath === undefined) return;
+    const { credentials, authorization } = pairingCtx as unknown as {
       credentials: DeviceCredentials; authorization: WorkspaceAuthorizationHost;
-      loader: { internal?: { import(specifier: string, parent: string, attributes: object): Promise<{
-        appendPluginRecord(session: BindableSession, type: string, data: unknown): void;
-      }> } };
     };
     if (typeof credentials.readRecord !== "function" || typeof credentials.modifyRecord !== "function" ||
         typeof credentials.deleteRecord !== "function") return;
-    const runtime = new DeviceRoleRuntime(fileURLToPath(profile), credentials);
+    const runtime = new DeviceRoleRuntime(profilePath, credentials);
     deviceRuntime = runtime;
-    commitDeviceRole = async (session, id, role, signal, guard) => {
-      const importer = loader.internal;
-      const store = conversationConfig;
-      if (!importer || !store) throw new Error("本机角色会话服务尚未就绪");
-      const step = await runtime.beginStep(role, signal);
-      const { appendPluginRecord } = await importer.import("@deepseek-ai/dsh-session", profile, {});
-      await runtime.assertStep(step);
-      if (deviceRuntime !== runtime) throw new Error("本机角色服务已变更");
-      guard();
-      store.initialize(role, id);
-      guard();
-      appendPluginRecord(session, ROLE_RECORD, role);
-    };
     (pairingCtx.on as AdapterCtx["on"])("credentials/record-updated", (key: string) => runtime.credentialUpdated(key));
     pairingCtx.effect(() => registerWorkspacePairingAuthorization(authorization, runtime));
     pairingCtx.effect(() => () => {
-      if (deviceRuntime === runtime) {
-        deviceRuntime = undefined;
-        commitDeviceRole = undefined;
-      }
+      if (deviceRuntime === runtime) deviceRuntime = undefined;
       runtime.dispose();
     });
-    recoverRoleOperations();
   });
 
   /**
@@ -940,7 +982,8 @@ export function apply(ctx: Context, config: Config) {
   // following pre-step seam. It is deleted in that seam's finally block, so it
   // never becomes a previous-step fallback or a second authority.
   const stepModels = new WeakMap<AgentLike, string>();
-  const deviceSteps = new WeakMap<AgentLike, { runtime: DeviceRoleRuntime; frozen: DeviceRoleStep;
+  // A failed fixed assembly must reject even if its selection vanishes mid-request.
+  const deviceSteps = new WeakMap<AgentLike, null | { runtime: DeviceRoleRuntime; frozen: DeviceRoleStep;
     selection: string; claimed: Parameters<typeof worldInfoHistory>[1]; lore?: SnapshotResolveResult;
     skillService?: NativeSkills; mountedAlways: number }>();
   const turnConfigs = new WeakMap<AbortSignal, { owner: AgentLike; selection: string;
@@ -962,6 +1005,13 @@ export function apply(ctx: Context, config: Config) {
   // ---- character card → system prompt ------------------------------------
   //
   // The loop records changed system prompts on its durable message surface.
+  const rolePromptSection=(name:string,text:string)=>{
+    const prompt=ctx.get("systemPrompt") as {getSectionOrder?(name:"DEPLOYMENT_PERSONA_SUFFIX"):number}|undefined;
+    const order=prompt?.getSectionOrder?.("DEPLOYMENT_PERSONA_SUFFIX");
+    if(typeof order!=="number" || !Number.isSafeInteger(order)) throw new Error("Host prompt section order unavailable");
+    return {name,order,text,interpolate:false};
+  };
+
   // Role presets own every role/persona contribution; Gateway cards remain
   // finished service-rendered text.
   on("system-prompt/assemble", async (assembly: any, context: any, next: any) => {
@@ -987,8 +1037,13 @@ export function apply(ctx: Context, config: Config) {
       stepModels.set(agent, model);
       // A device reference is a separate authorization plane. If it cannot be
       // reopened, pre-step rejects the turn rather than using Gateway/OAuth.
-      const record = lastRoleRecord(agent.session);
+      const record = runtimeRole(agent.session,agent.id);
+      if(record===FIXED_ROLE_UNAVAILABLE) {
+        deviceSteps.set(agent,null);
+        return result;
+      }
       if (isInstalledRoleRecord(record)) {
+        deviceSteps.set(agent, null);
         const role = readInstalledRole(record);
         const runtime = deviceRuntime;
         const store = conversationConfig;
@@ -996,7 +1051,7 @@ export function apply(ctx: Context, config: Config) {
         const signal = context.signal instanceof AbortSignal ? context.signal : undefined;
         const selection = JSON.stringify(role);
         const assertSelected = () => {
-          if (deviceRuntime !== runtime || JSON.stringify(readInstalledRole(lastRoleRecord(agent.session))) !== selection) {
+          if (deviceRuntime !== runtime || JSON.stringify(readInstalledRole(runtimeRole(agent.session,agent.id))) !== selection) {
             throw new Error("会话的本机角色已变化");
           }
         };
@@ -1011,7 +1066,9 @@ export function apply(ctx: Context, config: Config) {
         if (!turn.state) throw new Error("本机角色预设不可用");
         const character = frozen.graph.payload.assets[0]!.content;
         const compiled = turn.compiled ??= await store.compile(turn.state.config, turn.state.defaults, character,
-          { ...turn.state.environment, chat: { ...turn.state.environment.chat, snapshot_version: role.editionId } }, false);
+          { ...turn.state.environment, chat: { ...turn.state.environment.chat, snapshot_version: role.editionId } }, false,
+          input => { assertSelected(); return runtime.compile(frozen, input); });
+        assertSelected();
         if (claimed.length) {
           if (!agent.session.deriveMessages) throw new Error("宿主未提供会话回放");
           const active = source();
@@ -1036,7 +1093,7 @@ export function apply(ctx: Context, config: Config) {
         const loreText = (position: "before" | "after") => turn.lore?.entries
           .filter(entry => entry.placement?.role === "system" && entry.placement.position === position).map(wrapEntryText) ?? [];
         const text = [...loreText("before"), compiled.systemText, ...loreText("after")].filter(value => value.trim()).join("\n\n");
-        if (text) result.sections.push({ name: "starry:conversation-preset", text, interpolate: false });
+        if (text) result.sections.push(rolePromptSection("starry:conversation-preset",text));
         return result;
       }
       // Every previous or malformed role record is history-only, not a Gateway session.
@@ -1050,12 +1107,14 @@ export function apply(ctx: Context, config: Config) {
       for (const warning of warnings) {
         adapter.logger.warn(`starry: card "${card.name}": ${warning}`);
       }
-      if (text.trim()) result.sections.push({ name: "starry:character-card", text, interpolate: false });
+      if (text.trim()) result.sections.push(rolePromptSection("starry:character-card",text));
       return result;
     } catch (error) {
-      if (agent !== undefined && isInstalledRoleRecord(lastRoleRecord(agent.session))) {
-        deviceSteps.delete(agent);
+      if (agent !== undefined && (deviceSteps.has(agent) || isInstalledRoleRecord(runtimeRole(agent.session,agent.id)))) {
+        deviceSteps.set(agent, null);
         await nativeSkills?.remove(agent).catch(() => undefined);
+        adapter.logger.warn(error instanceof FixedCompileError ? error.message : "starry: 本机角色装配未完成，已阻止本轮请求");
+        return result;
       }
       adapter.logger.warn(`starry: card section threw: ${message(error)}; system prompt unchanged`);
       return result;
@@ -1076,20 +1135,31 @@ export function apply(ctx: Context, config: Config) {
       try {
         if (decision?.kind !== "enter" || !Array.isArray(decision.messages)) return decision;
         if (agent === undefined) return decision;
-        const record = lastRoleRecord(agent.session);
+        const record = runtimeRole(agent.session,agent.id);
         const device = deviceSteps.get(agent);
-        if (device || isInstalledRoleRecord(record)) {
+        if (record===FIXED_ROLE_UNAVAILABLE || device !== undefined || isInstalledRoleRecord(record)) {
           try {
             if (!device || device.runtime !== deviceRuntime || JSON.stringify(readInstalledRole(record)) !== device.selection) {
               throw new Error("已安装角色当前不可用");
             }
             await device.runtime.assertStep(device.frozen);
             if (device.skillService && device.skillService !== nativeSkills) throw new Error("本机 Skill 服务已改变");
-            if (!device.claimed.length) return decision;
+            if (!device.claimed.length) {
+              // next() returns the host decision. Gate only the enter that
+              // would dispatch; return unchanged for non-model decisions above.
+              const model = stepModels.get(agent);
+              if (model === undefined) throw new Error("Fixed edition continuation lacks the step model");
+              await device.runtime.assertContinuationReady(device.frozen, model);
+              if (device.runtime !== deviceRuntime || JSON.stringify(readInstalledRole(runtimeRole(agent.session,agent.id))) !== device.selection ||
+                  (device.skillService && device.skillService !== nativeSkills)) {
+                throw new Error("Fixed edition continuation changed during native readiness");
+              }
+              return decision;
+            }
             const instructions = await device.skillService?.renderAlways(agent) ?? [];
             if (instructions.length !== device.mountedAlways) throw new Error("已安装角色的 Skill 已变化");
             await device.runtime.assertStep(device.frozen);
-            if (JSON.stringify(readInstalledRole(lastRoleRecord(agent.session))) !== device.selection) {
+            if (JSON.stringify(readInstalledRole(runtimeRole(agent.session,agent.id))) !== device.selection) {
               throw new Error("会话的已安装角色已变化");
             }
             const withSkills = [...instructions.map(skill => ({ id: crypto.randomUUID(), role: "user",
@@ -1184,14 +1254,11 @@ export function apply(ctx: Context, config: Config) {
   // reason `apply` must not return a disposer of its own (see below).
   //
   // `unref` keeps a background diagnostic from holding the process open at exit.
-  void probeHealth();
-  const healthTimer = setInterval(() => void probeHealth(), HEALTH_INTERVAL_MS);
-  healthTimer.unref?.();
-  const effect = (ctx as unknown as {
-    effect?: (fn: () => () => void) => unknown;
-  }).effect;
-  if (typeof effect === "function") {
-    effect.call(ctx, () => () => clearInterval(healthTimer));
+  if (config.backgroundHealthProbes === true) {
+    void probeHealth();
+    const healthTimer = setInterval(() => void probeHealth(), HEALTH_INTERVAL_MS);
+    healthTimer.unref?.();
+    ctx.effect(() => () => clearInterval(healthTimer));
   }
 
   // The host owns this fiber's effects and listeners; apply returns no disposer.

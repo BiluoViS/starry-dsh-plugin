@@ -10,6 +10,8 @@ const clientSource = readFileSync(new URL("../client/index.js", import.meta.url)
 
 function loadClient(savedUrl, stored = new Map(), desktop = null, runtime = {}) {
   let api;
+  let summaries;
+  const access = runtime.accessBaseline ?? {};
   if (savedUrl) stored.set("@starry/dsh-plugin/web-url:v2", savedUrl);
   const listeners = new Map();
   const refs = [];
@@ -35,14 +37,23 @@ function loadClient(savedUrl, stored = new Map(), desktop = null, runtime = {}) 
     structuredClone,
     AbortController,
     console,
-    fetch: runtime.fetch,
+    fetch: async (url, options) => {
+      if (summaries && url === 'api/starry.role-operations') {
+        const request = JSON.parse(options.body);
+        if (request.action === 'summaries') {
+          const items = await summaries(request.sessionIds);
+          return { ok: true, json: async () => ({ items }) };
+        }
+      }
+      return runtime.fetch(url, options);
+    },
     document: runtime.document,
     ResizeObserver: runtime.ResizeObserver,
     Date: runtime.Date || Date,
     performance,
     window: {
       dshDesktop: desktop,
-      __DSH_REMOTE_ACCESS__: runtime.accessBaseline,
+      __DSH_REMOTE_ACCESS__: access,
       crypto: runtime.crypto,
       indexedDB: runtime.indexedDB,
       location: runtime.location,
@@ -83,7 +94,35 @@ function loadClient(savedUrl, stored = new Map(), desktop = null, runtime = {}) 
       } },
     },
   });
-  return Object.assign(api, { stored, listeners, refs, cleanups });
+  return Object.assign(api, { stored, listeners, refs, cleanups, access,
+    respond(read) { summaries = read; },
+  });
+}
+
+const revision = 'f'.repeat(64);
+function installed(titleAtSelection = 'Ada', editionId = 'a'.repeat(64), pairingId = 'b'.repeat(64)) {
+  return { status: 'active', editionId, pairingId, titleAtSelection, targetRevision: revision };
+}
+const recovery = { status: 'recovery' };
+const flushSummaries = () => new Promise(resolve => setTimeout(resolve, 5));
+async function mountSummaries(api, pending, list, rows, workspaces = { items: [] }) {
+  api.access.owner = true;
+  api.respond(ids => ids.map(sessionId => ({ sessionId, ...(rows[sessionId] ?? { status: 'unbound' }) })));
+  const original = list.getSnapshot;
+  list.getSnapshot = function () {
+    const snapshot = original.call(this);
+    const byId = Object.fromEntries(Object.entries(snapshot.byId).map(([id, row]) => [id, { id, ...row }]));
+    return { ...snapshot, ids: snapshot.ids ?? Object.keys(byId), byId };
+  };
+  list.subscribe ??= () => () => {};
+  let membershipChanged;
+  pending.find(entry => entry.services.join() === 'sessions,workspaces').apply({
+    sessions: { list }, workspaces: { list: { getSnapshot: () => workspaces, subscribe(fn) {
+      membershipChanged = fn; return () => {};
+    } } },
+  });
+  await flushSummaries();
+  return membershipChanged;
 }
 
 function registerClient(api) {
@@ -91,6 +130,7 @@ function registerClient(api) {
   const pendingSettings = [];
   const cleanups = [];
   const ctx = {
+    on: (event, listener) => api.listeners.set(event, listener),
     slots: testSlots(registrations),
     effect: effect => { const cleanup = effect(); if (cleanup) cleanups.push(cleanup); return cleanup; },
     inject: (services, apply) => pendingSettings.push({ services, apply: values => apply({ ...ctx, ...values }) }),
@@ -229,58 +269,39 @@ test("native Starry row settings keep redacted credentials when saving the budge
   assert.deepEqual(writes[2], [[{ op: "unset", path: ["baseUrl"] }, { op: "unset", path: ["apiKey"] }], 7]);
 });
 
-test("cold role summaries hydrate in bounded batches and retry a rejected host read", async () => {
-  const intervals = [], reads = [], pending = new Map();
-  let observer, released = false, rejectThree = true;
+test("cold role summaries batch at 50 and retry failed reads on authority refresh", async () => {
+  const timers = [], reads = [];
+  let observer, released = false;
   const api = loadClient(null, new Map(), null, {
-    setInterval: fn => { intervals.push(fn); return intervals.length; },
+    accessBaseline: { owner: true },
+    setTimeout: (fn, ms) => ms === 5000 ? setTimeout(fn, ms) : timers.push(fn),
   });
   const { pendingSettings, cleanups } = registerClient(api);
-  const snapshot = { ids: ["one", "two", "three", "ordinary"], byId: {
-    one: { id: "one" }, two: { id: "two" }, three: { id: "three" },
-    ordinary: { id: "ordinary", projectionValues: { "starry.role": null } },
-  }, projectionsBySession: {} };
-  pendingSettings.find(entry => entry.services.join() === "sessions").apply({
-    sessions: {
-      list: {
-        getSnapshot: () => snapshot,
-        subscribe: fn => { observer = fn; return () => { released = true; }; },
-      },
-      refreshProjections: id => {
-        reads.push(id);
-        if (id === "three" && rejectThree) {
-          rejectThree = false;
-          throw new Error("host projections temporarily unavailable");
-        }
-        return new Promise(resolve => pending.set(id, () => {
-          snapshot.byId[id].projectionValues = { "starry.role": "角色", "starry.role-appearance": {} };
-          observer();
-          resolve();
-        }));
-      },
-      using: () => { throw new Error("cold summaries must not activate a session"); },
-    },
+  const ids = Array.from({ length: 51 }, (_, i) => `session-${i}`);
+  const snapshot = { ids, byId: Object.fromEntries(ids.map(id => [id, { id }])) };
+  api.respond(batch => {
+    reads.push(batch);
+    if (reads.length === 1) throw new Error('temporarily unavailable');
+    return batch.map(sessionId => ({ sessionId, status: 'unbound' }));
   });
-  assert.deepEqual(reads, ["one", "two"]);
-  pending.get("one")();
-  pending.get("two")();
-  await new Promise(resolve => setImmediate(resolve));
-  assert.deepEqual(reads, ["one", "two", "three"]);
-  observer();
-  assert.equal(reads.length, 3, "a rejected read waits for the retry interval");
-  intervals[0]();
-  assert.deepEqual(reads, ["one", "two", "three", "three"]);
-  pending.get("three")();
-  await new Promise(resolve => setImmediate(resolve));
-  observer();
-  intervals[0]();
-  assert.equal(reads.length, 4, "settled role summaries and ordinary sessions are not read repeatedly");
+  pendingSettings.find(entry => entry.services.join() === 'sessions,workspaces').apply({
+    workspaces: { list: { getSnapshot: () => ({ items: [] }), subscribe: () => () => {} } },
+    sessions: { list: { getSnapshot: () => snapshot, subscribe: fn => {
+      observer = fn; return () => { released = true; };
+    } }, using: assert.fail },
+  });
+  const pump = async () => { timers.shift()(); await new Promise(resolve => setImmediate(resolve)); };
+  await pump(); await pump();
+  assert.deepEqual(reads, [ids.slice(0, 50), ids.slice(50)]);
+  observer(); assert.equal(timers.length, 0);
+  api.listeners.get('connection/reset')();
+  await pump(); await pump();
+  assert.deepEqual(reads.slice(2).flat(), ids);
+  observer(); assert.equal(timers.length, 0);
   cleanups.forEach(fn => fn());
   assert.equal(released, true);
-  snapshot.ids.push("late");
-  snapshot.byId.late = { id: "late" };
-  observer();
-  assert.equal(reads.length, 4, "unloading stops further reads");
+  snapshot.ids.push('late'); snapshot.byId.late = { id: 'late' };
+  observer(); assert.equal(timers.length, 0);
 });
 
 test("changing role version rereads config immediately and discards the prior response", async () => {
@@ -550,7 +571,7 @@ function findElement(node, predicate) {
   return predicate(node) ? node : findElement(node.props?.children, predicate);
 }
 
-test("config version navigation stays in place and works before local config loads", () => {
+test("config version navigation stays in place and works before local config loads", async () => {
   const states = [];
   let index = 0;
   const api = loadClient(null, new Map(), null, { react: {
@@ -563,11 +584,10 @@ test("config version navigation stays in place and works before local config loa
     },
   } });
   const { registrations, pendingSettings, ctx } = registerClient(api);
-  const role = { kind: "installed_role", id: "a".repeat(64), pairingId: "b".repeat(64) };
+  const list = { getSnapshot: () => ({ byId: { one: {} } }) };
+  await mountSummaries(api, pendingSettings, list, { one: installed() });
   pendingSettings.find(entry => entry.services.join() === "slots,sessions,uiWorkspace,layout,workspaces").apply({
-    ...ctx, sessions: { list: { getSnapshot: () => ({ byId: { one: { projectionValues: {
-      "starry.role": "Ada", "starry.role-appearance": role,
-    } } } }) } }, workspaces: { list: {} }, uiWorkspace: { selection: {} },
+    ...ctx, sessions: { list }, workspaces: { list: {} }, uiWorkspace: { selection: {} },
   });
   const entry = registrations.get("conversation.view:starry-conversation-config");
   const panel = entry.renderer(entry.options.inject("one"));
@@ -589,7 +609,7 @@ test("config version navigation stays in place and works before local config loa
   assert.equal(states[1].preset.name, "unsaved");
 });
 
-test("role version entries select recovery once without mounting the legacy editor", () => {
+test("role version entries select recovery once without mounting the legacy editor", async () => {
   const states = [], effects = [], opened = [];
   let index = 0;
   const api = loadClient(null, new Map(), null, { react: {
@@ -612,6 +632,7 @@ test("role version entries select recovery once without mounting the legacy edit
   }])) };
   const source = value => ({ getSnapshot: () => value, subscribe: () => () => {} });
   const sessions = { list: source(snapshot) };
+  await mountSummaries(api, pendingSettings, sessions.list, { one: recovery, blank: recovery });
   const workspaces = { list: source({ items: [{ id: "workspace", sessionIds: snapshot.ids }],
     archivedSessionIds: [] }) };
   const uiWorkspace = { selection: source({ sessionId: "one" }), openSession: id => opened.push(id) };
@@ -628,7 +649,7 @@ test("role version entries select recovery once without mounting the legacy edit
   const config = registrations.get("conversation.view:starry-conversation-config");
   const panel = config.renderer(config.options.inject("one"));
   assert.equal(panel.type, "section", "cloud history does not mount writable account settings");
-  const target = { key: JSON.stringify([identity.backendId, identity.accountId, identity.id]), sessionId: "one" };
+  const target = { key: JSON.stringify(['recovery', 'one']), sessionId: "one" };
   menus.get("starry.role.actions").resolve(target)[1].run();
   assert.equal(ctx.selected, null);
   const navigation = registrations.get("conversation.session.header.utilities:starry-config-navigation");
@@ -642,7 +663,8 @@ test("role version entries select recovery once without mounting the legacy edit
   navigation.renderer(navProps("one"));
   assert.equal(ctx.selectedViews.length, 1, "returning to chat does not reopen the config tab");
   assert.ok(findElement(panel, node => node.type?.name === "StarryRoleManagement"));
-  menus.get("starry.role.actions").resolve({ ...target, sessionId: "blank" })[1].run();
+  assert.equal(menus.get("starry.role.actions").resolve({ ...target, sessionId: "blank" }).length, 0);
+  menus.get("starry.role.actions").resolve({ key: JSON.stringify(['recovery', 'blank']), sessionId: "blank" })[1].run();
   assert.equal(ctx.selected, "starry-conversation-config", "blank sessions reuse the same configuration component");
   const blankPanel = config.renderer(config.options.inject("blank"));
   states.length = 0; index = 0;
@@ -831,6 +853,58 @@ test("an incomplete current preview keeps the editor visible and can be retried"
   assert.ok(findElement(success, node => node.type === "pre" && node.props.children.includes("预览正文")));
   findElement(success, node => node.type === "button" && node.props.children.includes("关闭预览")).props.onClick();
   assert.equal(findElement(render(), node => node.props?.className === "starry-config-preview"), null);
+  cleanup();
+});
+
+test("a failed Rust preview clears stale output without closing the editor", async () => {
+  let previewCount = 0;
+  const { states, effects, render } = configHarness({
+    fetch: async (_url, options) => {
+      if (!options.body) return { ok: true, json: async () => view };
+      if (++previewCount === 1) return { ok: true, json: async () => ({ preset: "old", warnings: [], blocks: [] }) };
+      return { ok: false, json: async () => ({ message: "本机 Rust 编译组件不可用" }) };
+    },
+  });
+  const view = states[0];
+  const flush = () => new Promise(resolve => setImmediate(resolve));
+  const preview = () => findElement(render(), item => item.type === "button" && item.props.children.includes("当前配置预览"));
+  const cleanup = effects.at(-1)();
+  await flush();
+  preview().props.onClick();
+  await flush();
+  assert.equal(states[6].preset, "old");
+  preview().props.onClick();
+  await flush();
+  assert.equal(states[6], null);
+  assert.equal(preview().props.disabled, false);
+  assert.ok(findElement(render(), item => item.props?.role === "status" && item.props.children.includes("本机 Rust 编译组件不可用")));
+  cleanup();
+});
+
+test("fixed edition labels local JavaScript rule samples and results separately from Rust preview", async () => {
+  const { states, effects, render, requests } = configHarness({
+    fetch: async (_url, options) => ({ ok: true, json: async () => options.body ? { text: "离线替换" } : view }),
+  });
+  const view = states[0];
+  view.applied.rules = [{ name: "示例", pattern: "a", flags: "g", replacement: "b", enabled: true }];
+  const flush = () => new Promise(resolve => setImmediate(resolve));
+  const cleanup = effects.at(-1)();
+  await flush();
+  states[2] = "rules";
+  const button = label => findElement(render(), item => item.type === "button" && item.props.children.includes(label));
+  assert.ok(button("试跑规则"));
+  assert.equal(button("离线试跑（JavaScript）"), null);
+  view.fixedEdition = true;
+  assert.equal(button("试跑规则"), null);
+  assert.ok(findElement(render(), item => item.type === "label" && item.props.children.includes("离线 JavaScript 样例")));
+  assert.ok(findElement(render(), item => item.type === "small" && item.props.children.some(child => /不能验证固定版 Rust/.test(child))));
+  button("离线试跑（JavaScript）").props.onClick();
+  await flush();
+  assert.equal(JSON.parse(requests.at(-1).body).action, "test");
+  const status = findElement(render(), item => item.props.role === "status" &&
+    findElement(item, inner => inner.type === "strong" && inner.props.children.includes("JavaScript 离线结果（非 Rust）")));
+  assert.ok(status);
+  assert.ok(findElement(status, item => item.type === "pre" && item.props.children.includes("离线替换")));
   cleanup();
 });
 
@@ -1057,7 +1131,7 @@ test("config menus delegate popup, keyboard and focus behavior to native DSH pri
   assert.equal(selected, 1);
 });
 
-test("legacy version management offers only explicit installed selection and never cloud snapshots", () => {
+test("legacy version management offers only explicit installed selection and never cloud snapshots", async () => {
   let selection;
   const api = loadClient(null, new Map(), null, {
     accessBaseline: { owner: true }, react: {
@@ -1068,13 +1142,11 @@ test("legacy version management offers only explicit installed selection and nev
     },
   });
   const { registrations, pendingSettings, ctx } = registerClient(api);
+  const list = { getSnapshot: () => ({ byId: { one: { projectionValues: { 'starry.role': 'Ada' } } } }) };
+  await mountSummaries(api, pendingSettings, list, { one: recovery });
   pendingSettings.find(entry => entry.services.join() === "slots,sessions,uiWorkspace,layout,workspaces").apply({
     ...ctx,
-    sessions: { list: { getSnapshot: () => ({ ids: ["one"], byId: { one: { projectionValues: {
-      "starry.role": "Ada", "starry.role-appearance": {
-        id: "character", library: "account:0123456789abcdef0123456789abcdef", pendingRecovery: true,
-      },
-    } } } }) } },
+    sessions: { list },
     workspaces: { list: { getSnapshot: () => ({ items: [], archivedSessionIds: [] }) } },
     uiWorkspace: { selection: { getSnapshot: () => ({ sessionId: "one" }) } },
   });
@@ -1138,11 +1210,11 @@ test("confirmed library changes appear without a focus transition and offline ch
     },
   });
   const { registrations, pendingSettings, ctx } = registerClient(api);
+  const list = { getSnapshot: () => ({ byId: { one: { projectionValues: { 'starry.role': 'Original' } } } }) };
+  await mountSummaries(api, pendingSettings, list, { one: recovery });
   pendingSettings.find(entry => entry.services.join() === "slots,sessions,uiWorkspace,layout,workspaces").apply({
     ...ctx,
-    sessions: { list: { getSnapshot: () => ({ ids: ["one"], byId: { one: { projectionValues: {
-      "starry.role": "Original", "starry.role-appearance": { id: "original", pendingRecovery: true },
-    } } } }) } },
+    sessions: { list },
     workspaces: { list: { getSnapshot: () => ({ items: [], archivedSessionIds: [] }) } },
     uiWorkspace: { selection: { getSnapshot: () => ({ sessionId: "one" }) } },
   });
@@ -1207,7 +1279,7 @@ test("confirmed library changes appear without a focus transition and offline ch
   assert.ok(requests.every(request => request.action === "installed-list"));
 });
 
-test("read-only role tab isolates historical metadata across tabs and follows the native content bounds", () => {
+test("read-only role tab isolates historical metadata across tabs and follows the native content bounds", async () => {
   const target = { id: "real-character", library: "account:0123456789abcdef0123456789abcdef" };
   const role = { projectionValues: {
     "starry.role": "Ada", "starry.role-appearance": target,
@@ -1242,9 +1314,11 @@ test("read-only role tab isolates historical metadata across tabs and follows th
   } });
   const { registrations, pendingSettings, ctx } = registerClient(api);
   let selected = "role";
+  const sessions = { getSnapshot: () => list };
+  await mountSummaries(api, pendingSettings, sessions, { role: recovery, another: recovery });
   pendingSettings.find(entry => entry.services.join() === "slots,sessions,uiWorkspace,layout,workspaces").apply({
     ...ctx,
-    sessions: { list: { getSnapshot: () => list } },
+    sessions: { list: sessions },
     workspaces: { list: { getSnapshot: () => ({ items: [], archivedSessionIds: [] }) } },
     uiWorkspace: { selection: { getSnapshot: () => ({ sessionId: selected }) } },
   });
@@ -1330,7 +1404,7 @@ test("read-only role tab isolates historical metadata across tabs and follows th
   assert.ok(findElement(configPanel, node => node.type?.name === "StarryRoleManagement"));
 });
 
-test("durable role projections partition sidebar data without changing workspace ownership", () => {
+test("owner summaries partition sidebar data without changing workspace ownership", async () => {
   const rows = ["ordinary", "role", "blank", "archived"].map(id => ({ id }));
   const subscribers = new Set(), cleanups = [];
   let snapshot = { ids: rows.map(row => row.id), byId: Object.fromEntries(
@@ -1352,7 +1426,8 @@ test("durable role projections partition sidebar data without changing workspace
       useSyncExternalStore: (_subscribe, getSnapshot) => getSnapshot(),
     },
   });
-  const { registrations, pendingSettings, ctx } = registerClient(api);
+  const { registrations, pendingSettings, cleanups: dispose } = registerClient(api);
+  const summaries = { role: installed(), blank: installed(), archived: installed() };
   const opened = [];
   const factories = [];
   let workspaceSnapshot = { items: [{ workspaceId: "workspace", title: "Ada", path: "/roles/Ada",
@@ -1362,6 +1437,7 @@ test("durable role projections partition sidebar data without changing workspace
     return workspaceSnapshot;
   },
     subscribe: () => () => {} };
+  await mountSummaries(api, pendingSettings, source, summaries, workspaceSnapshot);
   pendingSettings.find(entry => entry.services.includes("workspaces") && entry.services.length === 3).apply({
     sessions: { list: source },
     workspaces: { list: workspaces },
@@ -1378,7 +1454,7 @@ test("durable role projections partition sidebar data without changing workspace
   const section = rendered.props.children[0];
   const groups = section.type(section.props).props.children[1].props.children;
   const sectionHeader = section.type(section.props).props.children[0];
-  assert.ok(!sectionHeader.props.children[2], "an unverified owner never sees a role selector");
+  assert.ok(sectionHeader.props.children[2], "the owner can select a role");
   assert.equal(groups.length, 1, "all role sessions in the workspace share one parent");
   const group = groups[0].type(groups[0].props);
   const groupLabel = group.props.children[0].props.children.find(
@@ -1418,13 +1494,20 @@ test("durable role projections partition sidebar data without changing workspace
   snapshot = { ...snapshot, byId: { ...snapshot.byId, role: {
     ...snapshot.byId.role, projectionValues: { "starry.role": null },
   } } };
-  assert.deepEqual(Array.from(native().useSessions(value => value.ids)), ["ordinary", "role"],
-    "projection updates restore ordinary source entries");
+  assert.deepEqual(Array.from(native().useSessions(value => value.ids)), ["ordinary"], 'projections cannot clear a binding');
+  delete summaries.role;
+  api.listeners.get('connection/reset')();
+  await flushSummaries();
+  assert.deepEqual(Array.from(native().useSessions(value => value.ids)), ["ordinary", "role"]);
+  api.access.owner = false;
+  const hidden = section.type(section.props).props.children[0];
+  assert.ok(!hidden.props.children[2], 'an unverified owner never sees a role selector');
+  dispose.forEach(fn => fn());
   for (const cleanup of cleanups) cleanup?.();
   assert.equal(subscribers.size, 0);
 });
 
-function roleMenuHarness() {
+async function roleMenuHarness() {
   const h = (type, props, ...children) => ({ type, props: { ...props, children } });
   const api = loadClient(null, new Map(), null, { react: { createElement: h } });
   const { registrations, pendingSettings, ctx, cleanups } = registerClient(api);
@@ -1440,8 +1523,13 @@ function roleMenuHarness() {
   const denied = new Set(), calls = [], opened = [], menus = new Map(), notices = [];
   let failure = null;
   const source = value => ({ getSnapshot: () => value, subscribe: () => () => {} });
+  let notify;
+  const list = { getSnapshot: () => snapshot, subscribe(fn) { notify = fn; return () => {}; } };
+  await mountSummaries(api, pendingSettings, list, {
+    a: installed(), b: installed(), other: installed('Ada', 'c'.repeat(64)), new: installed(),
+  }, workspace);
   pendingSettings.find(entry => entry.services.length === 3 && entry.services.includes("workspaces")).apply({
-    sessions: { list: source(snapshot) }, workspaces: { list: source(workspace) },
+    sessions: { list }, workspaces: { list: source(workspace) },
     uiWorkspace: {
       openSession: id => opened.push(id),
       archiveSession: async (id, options) => {
@@ -1464,7 +1552,7 @@ function roleMenuHarness() {
       return { getSnapshot: () => !denied.has(id), subscribe: () => () => {} };
     } },
   });
-  const target = { key: JSON.stringify([identity.backendId, identity.accountId, identity.id]), sessionId: "a" };
+  const target = { key: JSON.stringify(['installed_role', 'b'.repeat(64), 'a'.repeat(64)]), sessionId: "a" };
   const dialog = () => registrations.get("shell.overlay:starry-role-delete").renderer();
   const confirm = () => {
     const node = dialog();
@@ -1473,11 +1561,11 @@ function roleMenuHarness() {
     return new Promise(resolve => setImmediate(resolve));
   };
   return { ctx, snapshot, workspace, calls, opened, menus, notices, denied, target, dialog, confirm, cleanups,
-    failOn: id => { failure = id; }, role };
+    failOn: id => { failure = id; }, notify, role };
 }
 
 test("native role menu opens the captured role and requires confirmation before local removal", async () => {
-  const { ctx, target, menus, opened, calls, dialog, confirm, workspace, snapshot, notices } = roleMenuHarness();
+  const { ctx, target, menus, opened, calls, dialog, confirm, workspace, snapshot, notices } = await roleMenuHarness();
   const actions = menus.get("starry.role.actions");
   assert.equal(actions.target, "starry-role");
   assert.equal(actions.resolve({ ...target, sessionId: "other" }).length, 0);
@@ -1508,7 +1596,7 @@ test("native role menu opens the captured role and requires confirmation before 
 });
 
 test("role removal rechecks permission, membership changes and retries only unarchived sessions", async () => {
-  const harness = roleMenuHarness();
+  const harness = await roleMenuHarness();
   const { target, menus, denied, calls, dialog, confirm, snapshot, workspace, role } = harness;
   const contribution = menus.get("starry.role.delete");
   denied.add("b");
@@ -1524,6 +1612,8 @@ test("role removal rechecks permission, membership changes and retries only unar
   denied.clear();
   snapshot.ids.push("new");
   snapshot.byId.new = role("new");
+  harness.notify();
+  await flushSummaries();
   await confirm();
   assert.equal(calls.length, 0, "new sessions outside the confirmation cannot be silently included");
   dialog().props.onClose();
@@ -1539,8 +1629,9 @@ test("role removal rechecks permission, membership changes and retries only unar
   assert.equal(dialog(), null);
 });
 
-test("blank role detail entry lives in the native menu and revalidates its selected session", () => {
-  const { pendingSettings, ctx, cleanups } = registerClient(loadClient());
+test("blank role detail entry lives in the native menu and revalidates its selected session", async () => {
+  const api = loadClient();
+  const { pendingSettings, ctx, cleanups } = registerClient(api);
   let snapshot = { byId: {
     blank: { blank: true, projectionValues: { "starry.role": "Ada" } },
     filled: { blank: false, projectionValues: { "starry.role": "Ada" } },
@@ -1548,6 +1639,8 @@ test("blank role detail entry lives in the native menu and revalidates its selec
   } };
   let archived = [];
   const sessions = { getSnapshot: () => snapshot }, workspaces = { getSnapshot: () => ({ archivedSessionIds: archived }) };
+  const summaries = { blank: installed(), filled: installed() };
+  await mountSummaries(api, pendingSettings, sessions, summaries);
   const opened = [];
   pendingSettings.find(entry => entry.services.length === 3 && entry.services.includes("workspaces")).apply({
     sessions: { list: sessions }, workspaces: { list: workspaces },
@@ -1561,7 +1654,10 @@ test("blank role detail entry lives in the native menu and revalidates its selec
     } },
   });
   assert.equal(contribution.target, "session");
-  assert.deepEqual(Array.from(contribution.observe()), [sessions, workspaces]);
+  const [view, observedWorkspaces] = contribution.observe();
+  assert.notEqual(view, sessions);
+  assert.equal(view.getSnapshot().byId.blank.blank, true);
+  assert.equal(observedWorkspaces, workspaces);
   for (const id of ["filled", "ordinary", "missing"])
     assert.equal(contribution.resolve({ sessionId: id }).length, 0);
   const action = contribution.resolve({ sessionId: "blank" })[0];
@@ -1582,6 +1678,9 @@ test("blank role detail entry lives in the native menu and revalidates its selec
   assert.equal(opened.length, 2, "a stale menu must not open an archived session");
   archived = [];
   snapshot = { byId: { ...snapshot.byId, blank: { blank: true, projectionValues: {} } } };
+  delete summaries.blank;
+  api.listeners.get('connection/reset')();
+  await flushSummaries();
   action.run();
   configure.run();
   assert.equal(opened.length, 2, "a stale menu must not open an ordinary session as a role");
@@ -1589,7 +1688,7 @@ test("blank role detail entry lives in the native menu and revalidates its selec
   assert.equal(registered, false);
 });
 
-test("partition omits dedicated role accounts but preserves mixed unloaded and project workspaces", () => {
+test("partition omits dedicated role accounts but preserves mixed unloaded and project workspaces", async () => {
   const managed = id => `/Users/test/Documents/Starry/角色工作区/${id.repeat(64)}`;
   let workspaceSnapshot = { items: [
     { workspaceId: "roles", path: managed("a"), sessionIds: ["role"] },
@@ -1613,9 +1712,11 @@ test("partition omits dedicated role accounts but preserves mixed unloaded and p
       useEffect: effect => cleanups.push(effect()),
     },
   });
-  const { registrations, pendingSettings } = registerClient(api);
+  const { registrations, pendingSettings, cleanups: dispose } = registerClient(api);
+  const sessions = list(() => snapshot);
+  await mountSummaries(api, pendingSettings, sessions, { role: installed() });
   pendingSettings.find(entry => entry.services.includes("workspaces") && entry.services.length === 3).apply({
-    sessions: { list: list(() => snapshot) },
+    sessions: { list: sessions },
     workspaces: { list: list(() => workspaceSnapshot) },
     uiWorkspace: { openSession() {} },
   });
@@ -1629,6 +1730,7 @@ test("partition omits dedicated role accounts but preserves mixed unloaded and p
     workspace.workspaceId === "roles" ? { ...workspace, sessionIds: ["role", "ordinary"] } : workspace) };
   assert.deepEqual(Array.from(native().useWorkspaces(value => value.items), value => value.workspaceId),
     ["roles", "mixed", "unknown", "project"]);
+  dispose.forEach(fn => fn());
   for (const cleanup of cleanups) cleanup?.();
   assert.equal(subscribers.size, 0);
 });
@@ -1754,7 +1856,7 @@ test("one native search filters both partitions and excludes remote role hits fr
   } };
   const workspaces = { items: [{ workspaceId: "w", sessionIds: ["r", "a"] }],
     pinnedSessionIds: [], archivedSessionIds: [] };
-  const { registrations, pendingSettings } = registerClient(loadClient(null, new Map(), null, { react: {
+  const api = loadClient(null, new Map(), null, { react: {
     useEffect: () => {},
     useMemo: (compute, deps) => {
       const index = memoIndex++;
@@ -1768,9 +1870,12 @@ test("one native search filters both partitions and excludes remote role hits fr
       return [state[index], next => { state[index] = next; }];
     },
     useRef: value => { const index = refIndex++; return refs[index] ||= { current: value }; },
-  } }));
+  } });
+  const { registrations, pendingSettings } = registerClient(api);
+  const sessions = { getSnapshot: () => snapshot, subscribe: () => () => {} };
+  await mountSummaries(api, pendingSettings, sessions, { r: installed() }, workspaces);
   pendingSettings.find(entry => entry.services.length === 3 && entry.services.includes("workspaces")).apply({
-    sessions: { list: { getSnapshot: () => snapshot, subscribe: () => () => {} } },
+    sessions: { list: sessions },
     workspaces: { list: { getSnapshot: () => workspaces, subscribe: () => () => {} } }, uiWorkspace: {},
   });
   const result = { items: [{ sessionId: "r", snippet: "moon" }, { sessionId: "a", snippet: "moon" }], hasMore: true };
@@ -1811,7 +1916,7 @@ test("one native search filters both partitions and excludes remote role hits fr
   assert.deepEqual(result.items.map(item => item.sessionId), ["r", "a"], "remote result is not mutated");
 });
 
-test("role groups use backend, account and card across workspaces, retaining collapse on restore", () => {
+test("verified editions group across workspaces and keep collapse without trusting legacy preferences", async () => {
   const target = { library: "account:0123456789abcdef0123456789abcdef", id: "character-a",
     backendId: "https://api.starry.example", accountId: "1001" };
   const role = (id, title, updatedAt, character = target) => ({
@@ -1838,8 +1943,14 @@ test("role groups use backend, account and card across workspaces, retaining col
     useSyncExternalStore: (_subscribe, read) => read(),
   } });
   const { registrations, pendingSettings } = registerClient(api);
+  let notify;
+  const sessions = { getSnapshot: () => snapshot, subscribe(fn) { notify = fn; return () => {}; } };
+  const same = installed('同名角色');
+  await mountSummaries(api, pendingSettings, sessions, {
+    a1: same, a2: same, a3: same, c1: same, b1: installed('同名角色', 'c'.repeat(64)),
+  }, workspaceSnapshot);
   pendingSettings.find(entry => entry.services.includes("workspaces") && entry.services.length === 3).apply({
-    sessions: { list: { getSnapshot: () => snapshot, subscribe: () => () => {} } },
+    sessions: { list: sessions },
     workspaces: { list: { getSnapshot: () => workspaceSnapshot, subscribe: () => () => {} } },
     uiWorkspace: { openSession: () => {} },
   });
@@ -1862,9 +1973,8 @@ test("role groups use backend, account and card across workspaces, retaining col
   for (const id of ["wa", "wc"]) {
     stored.set("@starry/dsh-plugin/role-workspace:" + JSON.stringify([id, target.library, target.id]), "closed");
   }
-  stored.set("@starry/dsh-plugin/role-workspace:" + JSON.stringify(["a1", target.library, target.id]), "open");
   const node = shared.type(shared.props);
-  assert.equal(node.props.open, true, "an open preference follows a session that has since been attached");
+  assert.equal(node.props.open, true, "a legacy workspace preference cannot collapse a different fixed edition");
   const iconSlot = node.props.children[0].props.children.find(
     child => child?.props?.className === "starry-role-slot starry-role-person",
   );
@@ -1878,6 +1988,8 @@ test("role groups use backend, account and card across workspaces, retaining col
     byId: { ...snapshot.byId, a3: role("a3", "新会话", 5) } };
   workspaceSnapshot = { ...workspaceSnapshot, items: workspaceSnapshot.items.map(workspace =>
     workspace.workspaceId === "wa" ? { ...workspace, sessionIds: [...workspace.sessionIds, "a3"] } : workspace) };
+  notify();
+  await flushSummaries();
   groups = render();
   const extended = groups.find(group => group.props.group.sessions.length === 4);
   assert.equal(extended.props.group.key, shared.props.group.key, "new conversations reuse the parent");
@@ -1892,7 +2004,7 @@ test("role groups use backend, account and card across workspaces, retaining col
   assert.ok(groups.every(group => group.props.group.sessions.every(session => session.id !== "other")));
 });
 
-function roleCreationHarness(runtime = {}) {
+async function roleCreationHarness(runtime = {}) {
   const role = (id, name, card, updatedAt) => ({
     id, workspaceId: card === "ada" ? "wa" : "wb", updatedAt,
     displayTitle: id, retainedBy: {}, projectionValues: {
@@ -1919,14 +2031,21 @@ function roleCreationHarness(runtime = {}) {
     permissionCalls.push([id, action]);
     return state.allowed;
   };
-  const { registrations, pendingSettings } = registerClient(loadClient(null, new Map(), null, {
+  const api = loadClient(null, new Map(), null, {
     ...runtime, react: { useEffect: () => {}, ...runtime.react },
-  }));
+  });
+  const { registrations, pendingSettings } = registerClient(api);
+  const summaries = Object.fromEntries(snapshot.ids.map(id => [id, recovery]));
+  let notify, membershipChanged;
+  const list = { getSnapshot: () => snapshot, subscribe(fn) { notify = fn; return () => {}; } };
+  if (runtime.accessBaseline?.owner !== false) {
+    membershipChanged = await mountSummaries(api, pendingSettings, list, summaries, state.workspaceSnapshot);
+  }
   pendingSettings.find(entry => entry.services.length === 1 && entry.services[0] === "uiWorkspace").apply({
     uiWorkspace: { openSession: id => opened.push(id) },
   });
   pendingSettings.find(entry => entry.services.length === 3 && entry.services.includes("workspaces")).apply({
-    sessions: { list: { getSnapshot: () => snapshot, subscribe: () => () => {} } },
+    sessions: { list },
     workspaces: { list: { getSnapshot: () => state.workspaceSnapshot, subscribe: () => () => {} } },
     uiWorkspace: { openSession: id => opened.push(id) },
   });
@@ -1937,13 +2056,25 @@ function roleCreationHarness(runtime = {}) {
     renderFactorySlot: (name, props) => ({ type: name, props }),
   }).props.children[0];
   return { state, snapshot, adaWorkspace, bobWorkspace, permissionCalls, opened, useWorkspaceAccess,
+    summaries, notify,
+    async announce(id, summary, workspace) {
+      summaries[id] = summary;
+      if (!snapshot.byId[id]) {
+        snapshot.ids.push(id); snapshot.byId[id] = { id };
+        state.workspaceSnapshot.items.find(row => row.workspaceId === workspace).sessionIds.push(id);
+        notify();
+        membershipChanged();
+      }
+      api.listeners.get('connection/reset')();
+      await flushSummaries();
+    },
     groups: () => section.type(section.props).props.children[1].props.children,
     picker: () => section.type(section.props).props.children[0].props.children[2],
   };
 }
 
 test("owner installed picker pages fixed editions and opens a committed session in the selected workspace", async () => {
-  assert.ok(!roleCreationHarness({ accessBaseline: { owner: false } }).picker());
+  assert.ok(!(await roleCreationHarness({ accessBaseline: { owner: false } })).picker());
   const hooks = [], calls = [];
   const a = "a".repeat(64), b = "b".repeat(64), pair = "c".repeat(64);
   let index = 0, active = false, first = true, corruptPreview = true;
@@ -1957,19 +2088,21 @@ test("owner installed picker pages fixed editions and opens a committed session 
     },
     useRef(value) { return !active ? { current: value } : (hooks[index++] ??= { current: value }); },
   };
-  const owner = roleCreationHarness({ react, accessBaseline: { owner: true }, crypto: webcrypto,
-    setTimeout: cb => setImmediate(cb), fetch: async (url, init) => {
+  const owner = await roleCreationHarness({ react, accessBaseline: { owner: true }, crypto: webcrypto,
+    setTimeout: (cb, ms) => ms >= 2000 ? setTimeout(cb, ms) : setImmediate(cb), fetch: async (url, init) => {
       assert.equal(url, "api/starry.role-operations"); assert.equal(init.credentials, "same-origin");
       const input = JSON.parse(init.body); calls.push(input);
       let result;
       if (input.action === "installed-list") result = { roles: [{ id: input.cursor ? b : a, title: "固定角色" }], next: input.cursor ? "" : a, pairingId: pair };
-      else if (input.action === "status") result = { status: "committed", sessionId: "installed-session" };
+      else if (input.action === "status") result = { status: "committed", sessionId: "installed-session", targetRevision: revision };
       else if (input.kind === "update") result = { status: "prepared", installed: true, titleAtSelection: "本机角色", priorTitle: "云端角色", snapshotId: corruptPreview ? b : a };
-      else if (input.action === "apply") result = { status: "committed", sessionId: "cloud-session" };
+      else if (input.action === "apply") result = { status: "committed", sessionId: "cloud-session", targetRevision: revision };
       else if (first) { first = false; throw new Error("暂时无法连接"); }
       else result = { status: "preparing" };
       return { ok: true, json: async () => result };
     } });
+  await owner.announce('installed-session', installed('固定角色', b, pair), 'wb');
+  await owner.announce('cloud-session', recovery, 'wa');
   const picker = owner.picker(); active = true;
   const render = () => { index = 0; return picker.type(picker.props).props.children; };
   const flush = () => new Promise(setImmediate);
@@ -1977,8 +2110,21 @@ test("owner installed picker pages fixed editions and opens a committed session 
   button.props.onClick(); await flush();
   render()[1].props.children[2].props.onClick(); await flush();
   const form = render()[1]; assert.equal(form.props.footer.props.disabled, true);
-  form.props.children[0].props.children[1].props.onChange({ target: { value: b } });
   form.props.children[3].props.children[1].props.onChange({ target: { value: "wb" } });
+  const enter = value => render()[1].props.children[6].props.children[1].props.onChange({ target: { value } });
+  for (const value of [a.slice(0, 8), "d".repeat(64), b + "0"]) {
+    enter(value);
+    assert.equal(render()[1].props.footer.props.disabled, true);
+    render()[1].props.footer.props.onClick();
+  }
+  enter(" " + b + " ");
+  assert.equal(render()[1].props.children[0].props.children[1].props.value, b);
+  assert.equal(render()[1].props.footer.props.disabled, false);
+  render()[1].props.children[0].props.children[1].props.onChange({ target: { value: a } });
+  assert.equal(render()[1].props.footer.props.disabled, true, "same title cannot substitute a different edition");
+  render()[1].props.footer.props.onClick();
+  assert.equal(calls.length, 2, "no new request before explicit confirmation");
+  enter(b);
   render()[1].props.footer.props.onClick(); await flush();
   assert.match(render()[1].props.children[4].props.children[0], /暂时无法连接/);
   render()[1].props.footer.props.onClick(); await flush(); await flush();
@@ -2004,6 +2150,7 @@ test("owner installed picker pages fixed editions and opens a committed session 
   assert.ok(!calls.some(x => x.action === "apply"));
   const intent = calls.at(-1);
   assert.deepEqual(intent, { action: "start", kind: "update", requestId: intent.requestId, sourceId: "cloud-session", installed: { pairingId: pair, editionId: a } });
+  owner.summaries['cloud-session'] = installed('本机角色', a, pair);
   confirmation.props.footer.props.onClick(); await flush();
   assert.deepEqual(calls.at(-1), { action: "apply", requestId: intent.requestId });
   assert.deepEqual(owner.opened, ["installed-session"], "updating the current session never navigates or creates another session");
@@ -2013,25 +2160,27 @@ test("owner installed picker pages fixed editions and opens a committed session 
 // without pretending to reconcile React Hooks or render the real GUI.
 const roleCreateElement = tree => findElement(tree, child => child.type?.name === "StarryRoleCreateButton");
 
-test("installed sidebar roles group by fixed edition and pairing, not title, source account or workspace", () => {
-  const h = roleCreationHarness();
+test("installed sidebar roles group by fixed edition and pairing, not title, source account or workspace", async () => {
+  const h = await roleCreationHarness();
   const a = "a".repeat(64), b = "b".repeat(64), c = "c".repeat(64);
   for (const [id, pair, edition, workspace] of [["l1", a,b,h.adaWorkspace], ["l2",a,b,h.bobWorkspace], ["l3",a,c,h.adaWorkspace], ["l4",c,b,h.adaWorkspace]]) {
     h.snapshot.ids.push(id); workspace.sessionIds.push(id);
+    h.summaries[id] = installed('Ada', edition, pair);
     h.snapshot.byId[id] = { id, displayTitle: "对话", retainedBy: {}, projectionValues: { "starry.role": "Ada", "starry.role-appearance": { kind: "installed_role", pairingId: pair, id: edition } } };
   }
+  h.notify(); await flushSummaries();
   const groups = h.groups().filter(row => row.props.group.installed);
   assert.equal(groups.length, 3);
   const row = groups.find(item => item.props.group.sessions.length === 2), group = row.props.group;
   assert.equal(group.title, "Ada"); assert.match(group.source, /设备 aaaaaaaa · 版本 bbbbbbbb/);
-  assert.equal(group.identity, null, "no cloud source for menus, titles or covers");
+  assert.equal(Object.hasOwn(group, 'identity'), false, "no cloud source for menus, titles or covers");
   assert.deepEqual(Array.from(group.sessions, s => s.id).sort(), ["l1", "l2"]);
   const tree = row.type(row.props); assert.equal(roleCreateElement(tree), null);
-  assert.equal(findElement(tree, node => node.props?.target?.kind === "starry-role"), null);
+  assert.equal(findElement(tree, node => node.props?.target?.kind === "starry-role").props.target.value.key, group.key);
 });
 
-test("workspace deletion preserves role keys and history while only unmounting its creation child", () => {
-  const h = roleCreationHarness();
+test("workspace deletion preserves isolated recovery keys and history without creation", async () => {
+  const h = await roleCreationHarness();
   const initial = h.groups();
   const ada = initial.find(group => group.props.group.title === "Ada");
   const bob = initial.find(group => group.props.group.title === "Bob");
@@ -2046,7 +2195,8 @@ test("workspace deletion preserves role keys and history while only unmounting i
   const unchangedBob = removed.find(group => group.key === bob.key);
   assert.ok(detachedAda, "deleted workspaces retain the same role parent key");
   assert.equal(detachedAda.type, ada.type);
-  assert.deepEqual(Array.from(detachedAda.props.group.sessions, session => session.id), ["ada-history", "ada-old"]);
+  assert.deepEqual(Array.from(detachedAda.props.group.sessions, session => session.id), ["ada-history"]);
+  assert.ok(removed.some(row => row.key !== ada.key && row.props.group.sessions[0].id === 'ada-old'));
   const detachedTree = detachedAda.type(detachedAda.props);
   assert.equal(roleCreateElement(detachedTree), null);
   assert.deepEqual(h.permissionCalls, [], "deleted workspace does not call permission Hook");
@@ -2071,15 +2221,15 @@ test("workspace deletion preserves role keys and history while only unmounting i
   assert.equal(h.snapshot.byId["ada-history"].workspaceId, "wa", "sidebar does not rewrite stored session ownership");
 });
 
-test("invalid workspace IDs, archived roles and unresolved identities never mount creation permission Hooks", () => {
+test("invalid workspace IDs, archived roles and unresolved identities never mount creation permission Hooks", async () => {
   for (const workspaceId of [undefined, null, "", 0]) {
-    const h = roleCreationHarness();
+    const h = await roleCreationHarness();
     h.state.workspaceSnapshot.items = [{ ...h.adaWorkspace, workspaceId }, h.bobWorkspace];
     const ada = h.groups().find(group => group.props.group.title === "Ada");
     assert.equal(roleCreateElement(ada.type(ada.props)), null, `invalid workspace ID: ${String(workspaceId)}`);
     assert.deepEqual(h.permissionCalls, []);
   }
-  const h = roleCreationHarness();
+  const h = await roleCreationHarness();
   h.state.allowed = false;
   const ada = h.groups().find(group => group.props.group.title === "Ada");
   const create = roleCreateElement(ada.type(ada.props));
@@ -2102,7 +2252,7 @@ test("invalid workspace IDs, archived roles and unresolved identities never moun
   assert.deepEqual(h.permissionCalls, [], "unresolved roles do not request workspace creation access");
 });
 
-test("role folder expands in batches and opens creation and version management outside the sidebar", () => {
+test("role folder expands in batches and keeps recovery separate from the installed edition", async () => {
   const ids = Array.from({ length: 12 }, (_, i) => `r${i}`);
   const snapshot = { ids: [...ids, "blank"], byId: Object.fromEntries([...ids, "blank"].map((id, i) =>
     [id, { id, blank: id === "blank", displayTitle: `Conversation ${i}`, updatedAt: 100 - i,
@@ -2142,6 +2292,8 @@ test("role folder expands in batches and opens creation and version management o
     },
     uiWorkspace: { openSession: id => { calls.push(`open:${id}`); } },
   };
+  const summaries = Object.fromEntries(snapshot.ids.map(id => [id, installed()]));
+  await mountSummaries(api, pendingSettings, services.sessions.list, summaries, workspace);
   pendingSettings.find(entry => entry.services.join() === "uiWorkspace").apply(services);
   pendingSettings.find(entry => entry.services.includes("workspaces") && entry.services.length === 3).apply(services);
   const sidebar = renderSidebar(registrations, {
@@ -2163,7 +2315,7 @@ test("role folder expands in batches and opens creation and version management o
   assert.equal(rows(node).length, 6, "five content rows plus the blank row");
   const untitled = rows(node).find(row => row.props.title === "新对话");
   assert.equal(untitled.props.children[0].props.children[0], "新对话");
-  assert.match(untitled.props.children[0].props.children[1].props.children, /待恢复/);
+  assert.ok(!untitled.props.children[0].props.children[1], 'old pending projection must not override an active binding');
   assert.equal(untitled.props.children[0].props.title, "新对话 · Documents");
   assert.ok(rows(node).some(row => row.props.title === "已保存的标题"));
   overflow(node).props.onClick();
@@ -2196,6 +2348,12 @@ test("role folder expands in batches and opens creation and version management o
   allowed = false;
   const deniedCreate = findElement(render(), child => child.type?.name === "StarryRoleCreateButton");
   assert.equal(deniedCreate, null);
+  summaries.r0 = recovery;
+  api.listeners.get('connection/reset')();
+  await flushSummaries();
+  const isolated = section.type(section.props).props.children[1].props.children.find(g => !g.props.group.installed);
+  assert.equal(isolated.props.group.sessions.length, 1);
+  assert.match(JSON.stringify(rows(isolated.type(isolated.props))), /待恢复/);
 });
 
 test("web role starts are explicitly retired before a host request or navigation", async () => {
@@ -2248,6 +2406,8 @@ test("only the trusted live Web document can confirm its opaque selection, witho
   } });
   let byId = { one: row("one"), two: row("two"), other: row("other") };
   byId.other.projectionValues["starry.role-appearance"].pairingId = "d".repeat(64);
+  const active = { status: 'active', editionId: installed, pairingId, titleAtSelection: 'Selected', targetRevision: revision };
+  const summaries = { one: active, two: active, other: { ...active, pairingId: 'd'.repeat(64) } };
   const preferences = new Map();
   const store = snapshot => ({ getSnapshot: snapshot, subscribe: () => () => {} });
   const api = loadClient(null, preferences, null, {
@@ -2262,7 +2422,8 @@ test("only the trusted live Web document can confirm its opaque selection, witho
           titleAtSelection: "Verified target title", priorTitle: "Verified existing title" });
       }
       if (command.action === "apply") throw new Error("lost write response");
-      return Response.json({ status: "committed", sessionId: "two" });
+      summaries.two = { ...active, editionId: next, targetRevision: 'e'.repeat(64) };
+      return Response.json({ status: "committed", sessionId: "two", targetRevision: summaries.two.targetRevision });
     },
     react: {
       createElement: (type, props, ...children) => ({ type, props: { ...props, children } }),
@@ -2276,8 +2437,10 @@ test("only the trusted live Web document can confirm its opaque selection, witho
     },
   });
   const { registrations, pendingSettings, ctx } = registerClient(api);
+  const list = store(() => ({ ids: Object.keys(byId), byId }));
+  await mountSummaries(api, pendingSettings, list, summaries);
   pendingSettings.find(entry => entry.services.join() === "slots,sessions,uiWorkspace,layout,workspaces").apply({
-    sessions: { list: store(() => ({ ids: Object.keys(byId), byId })) },
+    sessions: { list },
     workspaces: { list: store(() => ({ items: [], archivedSessionIds: [] })) },
     uiWorkspace: { selection: store(() => ({ sessionId: "one" })) },
   });
@@ -2365,7 +2528,8 @@ test("only the trusted live Web document can confirm its opaque selection, witho
   const stale = proposalForDocument();
   fromFrame(stale);
   await tick();
-  fromFrame(step(stale, "select", { choice: choices.choices[1].choice }));
+  assert.deepEqual(Array.from(choices.choices, row => row.title), ['Native one']);
+  fromFrame(step(stale, "select", { choice: choices.choices[0].choice }));
   await tick();
   findElement(panel(), node => node.type === "iframe").props.onLoad();
   fromFrame(step(stale, "confirm", { preview: preview.preview }));
@@ -2375,7 +2539,7 @@ test("only the trusted live Web document can confirm its opaque selection, witho
   const expired = proposalForDocument();
   fromFrame(expired);
   await tick();
-  fromFrame(step(expired, "select", { choice: choices.choices[1].choice }));
+  fromFrame(step(expired, "select", { choice: choices.choices[0].choice }));
   await tick();
   now = expired.expiresAt + 480000;
   fromFrame(step(expired, "confirm", { preview: preview.preview }));

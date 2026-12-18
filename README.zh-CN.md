@@ -4,13 +4,15 @@
 <h1 align="center">Starry for DeepSeek Harness</h1>
 <p align="center"><a href="README.md">English</a> · <strong>简体中文</strong></p>
 
+使用原版 DSH。通过 Starry CLI 准备资料库和只读邀请，在插件授权页完成配对。打开侧栏的「选择本机已安装角色」，选择版本与工作区。若有 CLI 返回的 `edition_id`，可粘贴完整的 64 位 ID 核对同名角色。找不到时请加载更多或检查当前配对。只在授权页输入配对凭证。确认创建会话后手动发送首条消息。网页不能替你选择版本或创建会话。
+
 在 [DeepSeek Harness](https://github.com/deepseek-ai/deepseek-harness) 中，可从已配对资料库选择已安装的角色版本发起对话。插件会载入角色设定、匹配相关世界书条目，并提供角色绑定的 Skill。侧栏的 [Starry](https://dustarry.com) 网页用于浏览和保存资源。
 
 角色 Skill 可单独声明宿主行为增量，避免重复载入角色核心；接通可信宿主解锁源之前，条件参考文件保持关闭。
 
 ## 安装
 
-目前可从源码打包。准备 Git 和 Node.js 22 或更新版本，克隆本仓库并编译 TypeScript 源码；不需要 Dart 工具链。快照解析在运行中的 Starry 注入服务里通过 `POST /v1/core` 完成，预设解析和提示预览在本地由 TypeScript 执行。
+目前可从源码打包。准备 Git 和 Node.js 22 或更新版本，克隆本仓库并编译 TypeScript 源码；不需要 Dart 工具链。已安装角色通过配对的 Workspace Host 解析。完整预览和正式回合使用同一 Rust 编译入口，离线时仍可编辑和保存配置。
 
 在本仓库打包：
 

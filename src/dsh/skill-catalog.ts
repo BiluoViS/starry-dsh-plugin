@@ -51,6 +51,7 @@ export async function listHostSessionSkills(
 }
 export interface SkillCatalogServices {
   findSession(id: string): BindableSession | undefined;
+  readSelected?(session:BindableSession,id:string):unknown;
   configured?(role: ConversationRole, id: string): Promise<ConfiguredSkill[]>;
   configuredDevice?(role: InstalledRoleReference, id: string, signal: AbortSignal): Promise<ConfiguredSkill[]>;
   cli(id: string): Promise<ConfiguredSkill[]>;
@@ -75,7 +76,8 @@ export async function serveSkillCatalog(request: Request, services: SkillCatalog
   if (!session) return reply({ message: "会话不存在" }, 404);
   const warnings: string[] = [];
   const message = (error: unknown) => error instanceof Error ? error.message : String(error);
-  const record = lastRoleRecord(session);
+  const readSelected=services.readSelected??lastRoleRecord;
+  const record = readSelected(session,id);
   const selection = JSON.stringify(record);
   let role: ConversationRole | null = null, edition: InstalledRoleReference | null = null;
   try {
@@ -96,7 +98,7 @@ export async function serveSkillCatalog(request: Request, services: SkillCatalog
   catch (error) { warnings.push(`宿主 Skill：${message(error)}`); }
   request.signal.throwIfAborted();
   try {
-    if (services.findSession(id) !== session || selection !== JSON.stringify(lastRoleRecord(session))) {
+    if (services.findSession(id) !== session || selection !== JSON.stringify(readSelected(session,id))) {
       return reply({ message: "会话角色已变化，请刷新 Skill 列表" }, 409);
     }
   } catch (error) { return reply({ message: message(error) }, 409); }

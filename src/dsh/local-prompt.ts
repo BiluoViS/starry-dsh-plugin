@@ -3,9 +3,8 @@
  *
  * The injection service owns snapshot resolution. These two operations are
  * pure text work the DSH UI needs even when the service is not running, so they
- * live here instead of behind an HTTP call. They mirror the service's Dart
- * implementation: same field catalogue, same aliases, same `if::`/`getvar::`
- * semantics and the same warning set.
+ * live here instead of behind an HTTP call. Fixed editions use the paired
+ * Workspace Host for preview and delivery, never this path as a fallback.
  */
 
 const MAX_PROMPT_TEXT_LENGTH = 24_000;
@@ -13,7 +12,6 @@ const MAX_MACRO_EXPANSIONS = 32_768;
 
 import { randomUUID } from "node:crypto";
 
-type Json = null | boolean | number | string | Json[] | { [key: string]: Json };
 type Input = Record<string, unknown>;
 
 export type PromptRole = "system" | "user" | "assistant";

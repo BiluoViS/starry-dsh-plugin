@@ -1,10 +1,12 @@
 import type { Context } from "@deepseek-ai/cordis";
-import { ensureCli, runCli } from "./cli-runtime.js";
+import { cliExecutableDigest, findVerifiedLocalCli, runCli } from "./cli-runtime.js";
 import type { HostImporter } from "./native-skills.js";
 
 export async function registerCliTool(ctx: Context, importer: HostImporter, signal: AbortSignal): Promise<string> {
+  const local = await findVerifiedLocalCli();
+  if (!local) throw new Error("无已校验本地 Starry CLI；需要时请显式运行插件的 install-cli 命令。");
+  const { binary, sha256 } = local;
   const { defineTool } = await importer("@deepseek-ai/dsh-tools");
-  const binary = await ensureCli();
   signal.throwIfAborted();
   const tools = (ctx as unknown as { tools: { register(definition: unknown): () => void } }).tools;
   ctx.effect(() => tools.register(defineTool({
@@ -23,9 +25,13 @@ export async function registerCliTool(ctx: Context, importer: HostImporter, sign
       render: (_args: unknown, value: unknown) => JSON.stringify(value),
     },
     timeoutMs: 660_000,
-    execute: async (args: { argv: string[]; workingDirectory?: string }, exec: { signal: AbortSignal }) =>
-      await runCli(binary, args.argv, { cwd: args.workingDirectory,
-        signal: AbortSignal.any([signal, exec.signal]) }),
+    execute: async (args: { argv: string[]; workingDirectory?: string }, exec: { signal: AbortSignal }) => {
+      const checkedSignal = AbortSignal.any([signal, exec.signal]);
+      checkedSignal.throwIfAborted();
+      if (await cliExecutableDigest(binary) !== sha256) throw new Error("本机 Starry CLI 已改变；请重新校验。");
+      checkedSignal.throwIfAborted();
+      return await runCli(binary, args.argv, { cwd: args.workingDirectory, signal: checkedSignal });
+    },
   })));
   return binary;
 }

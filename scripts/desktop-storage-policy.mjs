@@ -1,39 +1,8 @@
-#!/usr/bin/env node
-/**
- * Prepare the narrowly scoped host fix required by DSH 0.2.2.
- * Reads the installed archive, but never changes or re-signs an application.
- * The patch must be applied to the host bundle before packaging by its owner.
- */
 import { createHash, randomUUID } from "node:crypto";
-import { readFileSync, writeFileSync } from "node:fs";
-import { resolve } from "node:path";
-import { fileURLToPath } from "node:url";
+import { readFileSync } from "node:fs";
 import { runInNewContext } from "node:vm";
 import { EventEmitter } from "node:events";
 import assert from "node:assert/strict";
-
-const assignment = "partition = `dsh-sidebar-browser-${randomUUID()}`;";
-const replacement = [
-  'const starryPrefix = "@starry/dsh-plugin:";',
-  "if (workspace.startsWith(starryPrefix)) {",
-  "\tconst origin = workspace.slice(starryPrefix.length);",
-  "\tconst url = new URL(origin);",
-  '\tif (!["http:", "https:"].includes(url.protocol) || url.origin !== origin || url.username || url.password) throw new Error("desktop browser: invalid Starry origin");',
-  '\tpartition = `persist:starry-site-${createHash("sha256").update(origin).digest("hex")}`;',
-  "} else {",
-  `\t${assignment}`,
-  "}",
-].join("\n\t\t\t");
-
-export function patchDesktopBrowserStorage(source) {
-  if (source.includes('partition = `persist:starry-site-')) return source;
-  if (source.split(assignment).length !== 2 ||
-      !source.includes('var DesktopBrowserGuests = class') ||
-      !/import \{[^}]*createHash[^}]*\} from "node:crypto";/.test(source)) {
-    throw new Error("Unrecognized desktop browser source; refusing to guess");
-  }
-  return source.replace(assignment, replacement);
-}
 
 export function readDesktopMain(archive) {
   const bytes = readFileSync(archive);
@@ -51,10 +20,10 @@ export function readDesktopMain(archive) {
 }
 
 /** Exercise the actual installed manager with its ownership checks intact. */
-export async function verifyDesktopStorage(source, { persistent = true } = {}) {
+export async function verifyDesktopStorage(source) {
   const start = source.indexOf("var DesktopBrowserGuests = class");
   const end = source.indexOf("//#endregion", start);
-  if (start < 0 || end < 0) throw new Error("Guest manager boundary not found");
+  if (start !== source.lastIndexOf('var DesktopBrowserGuests = class') || start < 0 || end < 0) throw new Error("Guest manager boundary not found");
   const sessions = new Map();
   const Manager = runInNewContext(
     source.slice(start, end) + "\nDesktopBrowserGuests;",
@@ -85,14 +54,8 @@ export async function verifyDesktopStorage(source, { persistent = true } = {}) {
   assert.equal(lease.partition, consentLease.partition);
   assert.notEqual(lease.lease, consentLease.lease);
   const restartedLease = second.acquire(owner, identity);
-  if (persistent) {
-    assert.match(lease.partition, /^persist:starry-site-[a-f0-9]{64}$/);
-    assert.equal(lease.partition, restartedLease.partition);
-    assert.throws(() => first.acquire(owner, identity + "/foreign-path"));
-  } else {
-    assert.match(lease.partition, /^dsh-sidebar-browser-/);
-    assert.notEqual(lease.partition, restartedLease.partition);
-  }
+  assert.match(lease.partition, /^dsh-sidebar-browser-/);
+  assert.notEqual(lease.partition, restartedLease.partition);
   assert.notEqual(lease.lease, restartedLease.lease);
   assert.notEqual(lease.partition,
     second.acquire(owner, "@starry/dsh-plugin:http://127.0.0.1:6193").partition);
@@ -121,49 +84,4 @@ export async function verifyDesktopStorage(source, { persistent = true } = {}) {
   assert.equal(first.leases.has(lease.lease), true, "closing consent keeps the role page alive");
   assert.equal(first.leases.has(consentLease.lease), false);
   assert.equal(first.partitions.get(identity), lease.partition);
-}
-
-export function desktopStoragePatch(source) {
-  const patched = patchDesktopBrowserStorage(source);
-  if (patched === source) throw new Error("Host storage policy is already persistent");
-  const lines = source.split("\n");
-  const index = lines.findIndex(line => line.includes(assignment));
-  const start = Math.max(0, index - 3);
-  const end = Math.min(lines.length, index + 4);
-  const before = lines.slice(start, index).map(line => " " + line);
-  const after = lines.slice(index + 1, end).map(line => " " + line);
-  return [
-    "--- a/lib/main.js",
-    "+++ b/lib/main.js",
-    `@@ -${start + 1},${end - start} +${start + 1},${end - start + 8} @@`,
-    ...before,
-    "-" + lines[index],
-    ...replacement.split("\n").map((line, index) => "+" + (index === 0 ? "\t\t\t" : "") + line),
-    ...after,
-    "",
-  ].join("\n");
-}
-
-if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
-  try {
-    const args = process.argv.slice(2);
-    const value = flag => args.includes(flag) ? args[args.indexOf(flag) + 1] : undefined;
-    const archive = value("--archive") ??
-      "/Applications/DeepSeek Harness.app/Contents/Resources/app.asar";
-    const source = readDesktopMain(archive);
-    const patched = patchDesktopBrowserStorage(source);
-    await verifyDesktopStorage(patched);
-    const output = value("--patch-file");
-    if (output) writeFileSync(output, desktopStoragePatch(source));
-    console.log(JSON.stringify({
-      state: source === patched ? "already-persistent" : "host-patch-required",
-      verified: ["restart partition identity", "origin isolation", "ordinary workspace isolation", "lease ownership", "guest sandbox"],
-      ...(output ? { patch: resolve(output) } : {}),
-      installedApplicationChanged: false,
-      electronRestartRetentionVerified: false,
-    }, null, 2));
-  } catch (error) {
-    console.error(error instanceof Error ? error.message : String(error));
-    process.exitCode = 1;
-  }
 }

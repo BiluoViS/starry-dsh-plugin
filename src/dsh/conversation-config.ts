@@ -1,9 +1,10 @@
 import { createHash, randomUUID } from "node:crypto";
 import { closeSync, fsyncSync, mkdirSync, openSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
-import { InjectionCoreWorker, isPromptRole, type PresetMessage, type PromptRole, type UnplacedEntry } from "./core-worker.js";
+import { InjectionCoreWorker, isPromptRole, type LocalPromptResult, type PresetMessage, type PromptRole, type UnplacedEntry } from "./core-worker.js";
 import { flattenText, USER_PLACEHOLDER_VALUE, type BindableSession } from "./inject.js";
 import { conversationRole, lastRoleRecord, type ConversationRole } from "./role.js";
+import { FixedCompileError, projectFixedCompile, type FixedCompiler } from "./fixed-compile.js";
 import type { inspectLastRequest } from "./prompt-inspection.js";
 import { INSTALLED_ROLE_SCHEMA, isInstalledRoleRecord, readInstalledRole, type InstalledRoleReference } from "./device-role-runtime.js";
 
@@ -262,7 +263,7 @@ export class ConversationConfig {
           return !bundledFingerprints.has(fingerprint) && !supersededPresets.has(fingerprint);
         }),
       starter: starterOverride(local.value.starter) }, sessionRevision: session.revision,
-      libraryRevision: local.revision, role: role.titleAtSelection,
+      libraryRevision: local.revision, role: role.titleAtSelection, fixedEdition: role.schema === INSTALLED_ROLE_SCHEMA,
       scope: hash(this.directory(role)), selection: hash(JSON.stringify(role)) };
   }
 
@@ -334,7 +335,7 @@ export class ConversationConfig {
   }
 
   async compile(config: AppliedConfig, defaults: Variable[], character: string | Record<string, unknown> | null,
-    environment: PromptEnvironment = { now: new Date().toISOString(), chat: {} }, catalogue = true) {
+    environment: PromptEnvironment = { now: new Date().toISOString(), chat: {} }, catalogue = true, fixed?: FixedCompiler) {
     const user = config.persona?.name ?? USER_PLACEHOLDER_VALUE;
     const values = Object.fromEntries([...defaults, ...config.variables].map(item => [item.name, item.value]));
     const chosen = preset(config.preset);
@@ -344,7 +345,7 @@ export class ConversationConfig {
         ...(typeof __snapshotVersion === "string" ? { snapshot_version: __snapshotVersion } : {}) } };
     const warnings: string[] = [];
     let description = config.persona?.description ?? "";
-    if (description) {
+    if (description && !fixed) {
       const result = await this.core.prompt({ texts: [description], ...base });
       description = result.texts[0]!;
       warnings.push(...result.warnings);
@@ -356,11 +357,24 @@ export class ConversationConfig {
       : block.kind !== "role" && block.kind !== "custom" && (typeof sources[block.kind] !== "string" || !(sources[block.kind] as string).trim()) ? "empty"
       : !block.text.trim() ? "empty" : "enabled" }));
     const blocks = states.filter(block => block.status === "enabled");
-    const result = await this.core.prompt({ texts: blocks.map(block => block.text), ...base,
-      card: character === null ? null : { nickname: "", description: "", personality: "", ...fields }, description, catalogue });
+    // The editor catalogue stays available offline. A full fixed-edition preview
+    // and real assembly both compile in one paired Rust call, never locally.
+    const rules = config.rules.filter(rule => rule.enabled);
+    let result: LocalPromptResult;
+    if (fixed) {
+      const edition = base.chat.snapshot_version;
+      if (typeof edition !== "string" || !/^[a-f0-9]{64}$/.test(edition)) throw new FixedCompileError("未选择有效的本机固定版");
+      const input = projectFixedCompile({ blocks, user, description, variables: values, chat: base.chat, now: base.now, rules }, edition);
+      const compiled = await fixed(input);
+      description = compiled.description;
+      result = compiled;
+    } else {
+      result = await this.core.prompt({ texts: blocks.map(block => block.text), ...base,
+        card: character === null ? null : { nickname: "", description: "", personality: "", ...fields }, description, catalogue });
+    }
     warnings.push(...result.warnings);
     let texts = result.texts;
-    for (const rule of config.rules.filter(rule => rule.enabled)) {
+    for (const rule of fixed ? [] : rules) {
       try {
         const editable = blocks.flatMap((block, index) => block.kind === "role" ? [] : [index]);
         const replaced = (await this.core.prompt({ texts: editable.map(index => texts[index]!), rule })).texts;
@@ -393,7 +407,10 @@ export class ConversationConfig {
   async serve(request: Request, find: (id: string) => BindableSession | undefined,
     card: (role: DialogueRole, signal: AbortSignal, sourceId: string | null) => Promise<Record<string, unknown>>,
     warn: () => void = () => undefined,
-    inspect?: (session: BindableSession, id: string) => Promise<ReturnType<typeof inspectLastRequest>>): Promise<Response> {
+    inspect?: (session: BindableSession, id: string) => Promise<ReturnType<typeof inspectLastRequest>>,
+    openFixed?: (role: InstalledRoleReference, signal: AbortSignal) =>
+      Promise<{ resource: Record<string, unknown>; compile: FixedCompiler }>,
+    readSelected: (session:BindableSession,id:string)=>unknown=lastRoleRecord): Promise<Response> {
     const reply = (value: object, status = 200) => Response.json(value, {
       status, headers: { "cache-control": "no-store", "x-content-type-options": "nosniff" },
     });
@@ -401,7 +418,7 @@ export class ConversationConfig {
     if (!id || !sessionId(id)) return reply({ message: "会话标识无效" }, 400);
     try {
       const selectedRole = (session: BindableSession): DialogueRole | null => {
-        const record = lastRoleRecord(session);
+        const record = readSelected(session,id);
         return isInstalledRoleRecord(record) ? readInstalledRole(record) : conversationRole(session);
       };
       const session = find(id);
@@ -461,13 +478,19 @@ export class ConversationConfig {
       if (body.action === "preview" || body.action === "convert") {
         const sourceId = body.action === "convert" ? text(body.cardId, 64).trim() : null;
         if (sourceId) requireValue(/^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/.test(sourceId), "角色卡 ID 无效");
-        const resource = await card(role, request.signal, sourceId);
+        const fixedPreview = body.action === "preview" && role.schema === INSTALLED_ROLE_SCHEMA;
+        const fixed = fixedPreview && openFixed ? await openFixed(role, request.signal).catch(() => null) : null;
+        if (fixedPreview && !fixed) throw new FixedCompileError("完整预览需要原 Workspace Host、有效配对和本机 Rust 组件；仍可离线编辑保存");
+        const resource = fixed ? fixed.resource : await card(role, request.signal, sourceId);
         check();
         if (body.action === "convert") return reply({ persona: persona(resource) });
         const current = this.runtime(role, id);
         const config = body.value === undefined ? current.config : applied(body.value);
         const result = await this.compile(config, body.defaults === undefined ? current.defaults : variables(body.defaults),
-          resource, promptEnvironment(session!, id));
+          resource, promptEnvironment(session!, id), !fixed, fixed ? input => {
+            check();
+            return fixed.compile(input);
+          } : undefined);
         check();
         return reply(result);
       }
@@ -475,6 +498,7 @@ export class ConversationConfig {
     } catch (error) {
       if (error instanceof InvalidConfig || error instanceof SyntaxError) return reply({ message: error instanceof InvalidConfig ? error.message : "JSON 配置无效" }, 400);
       if (error instanceof ChangedConfig) return reply({ message: error.message }, 409);
+      if (error instanceof FixedCompileError) return reply({ message: error.message }, 503);
       if (!request.signal.aborted) warn();
       return reply({ message: "无法读写或预览配置，请确认角色资源可用后重试" }, 503);
     }

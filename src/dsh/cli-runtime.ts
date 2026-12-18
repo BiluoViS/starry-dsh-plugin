@@ -1,15 +1,16 @@
 import { spawn } from "node:child_process";
 import { createHash, randomUUID } from "node:crypto";
-import { constants } from "node:fs";
-import { access, chmod, mkdir, readFile, realpath, rename, rm, writeFile } from "node:fs/promises";
+import { constants, createReadStream } from "node:fs";
+import { access, chmod, mkdir, readFile, realpath, rename, rm, stat, writeFile } from "node:fs/promises";
 import { homedir } from "node:os";
-import { delimiter, dirname, isAbsolute, join, posix, win32 } from "node:path";
+import { delimiter, dirname, isAbsolute, join, posix, relative, win32 } from "node:path";
 import { StringDecoder } from "node:string_decoder";
 import { setTimeout as delay } from "node:timers/promises";
 import { gunzipSync } from "node:zlib";
+import { releaseInputs } from './release-inputs.js';
 
 const REPOSITORY = "BiluoViS/starry-cli";
-export const CLI_RELEASE = "v1.1.0";
+export const CLI_RELEASE = releaseInputs.cli;
 export const CLI_SKILL_NAMES = ["starry-character", "starry-worldbook", "starry-assets", "starry-community"] as const;
 const MAX_ARCHIVE = 128 * 1024 * 1024;
 const MAX_OUTPUT = 16 * 1024 * 1024;
@@ -21,6 +22,7 @@ export interface CliOptions {
   platform?: NodeJS.Platform;
   arch?: string;
   fetch?: typeof fetch;
+  requireVerifiedManaged?: boolean;
 }
 export interface CliResult { exitCode: number; stdout: string; stderr: string }
 
@@ -212,6 +214,50 @@ export async function findInstalledCli(options: CliOptions = {}): Promise<string
   return undefined;
 }
 
+export async function cliExecutableDigest(path: string): Promise<string> {
+  const info = await stat(path);
+  if (!info.isFile() || info.size <= 0 || info.size > MAX_ARCHIVE) throw new Error("Invalid local CLI executable");
+  const hash = createHash("sha256");
+  let size = 0;
+  for await (const chunk of createReadStream(path)) {
+    size += (chunk as Buffer).length;
+    if (size > MAX_ARCHIVE) throw new Error("Invalid local CLI executable size");
+    hash.update(chunk);
+  }
+  if (size !== info.size) throw new Error("Local CLI executable changed during verification");
+  return hash.digest("hex");
+}
+
+/** Read-only startup. Do not execute PATH candidates or download an archive. */
+export async function findVerifiedLocalCli(options: CliOptions = {}): Promise<{ binary: string; sha256: string } | undefined> {
+  const env = options.env ?? process.env;
+  const validDigest = (value: unknown): value is string =>
+    typeof value === "string" && /^[a-f0-9]{64}$/.test(value);
+  if (env.STARRY_CLI_BIN) {
+    if (!isAbsolute(env.STARRY_CLI_BIN) || !validDigest(env.STARRY_CLI_SHA256)) {
+      throw new Error("显式 CLI 路径必须同时提供校验后的 STARRY_CLI_SHA256");
+    }
+    const binary = await realpath(env.STARRY_CLI_BIN);
+    if (await cliExecutableDigest(binary) !== env.STARRY_CLI_SHA256) throw new Error("显式 CLI 摘要不匹配");
+    return { binary: await verifyCli(binary, options), sha256: env.STARRY_CLI_SHA256 };
+  }
+  const root = cliInstallRoot(options);
+  const current = await readOptional(join(root, "current.json"));
+  if (!current) return undefined;
+  const pointer = JSON.parse(current) as { binary?: unknown; release?: unknown; sha256?: unknown; binarySha256?: unknown } | null;
+  if (!pointer || pointer.release !== CLI_RELEASE || !validDigest(pointer.sha256) ||
+      !validDigest(pointer.binarySha256) || typeof pointer.binary !== "string" || !isAbsolute(pointer.binary)) return undefined;
+  const target = cliTarget(options);
+  if (pointer.sha256 !== pinnedArchive(target)) throw new Error('已安装 CLI 发行摘要不匹配');
+  const executable = target.startsWith("windows-") ? "starry-cli.exe" : "starry-cli";
+  const versions = await realpath(join(root, "versions"));
+  const expectedName = `${CLI_RELEASE}-${target}-${pointer.sha256.slice(0, 16)}`;
+  const binary = await realpath(pointer.binary);
+  if (relative(versions, binary) !== join(expectedName, executable) ||
+      await cliExecutableDigest(binary) !== pointer.binarySha256) throw new Error("已安装 CLI 摘要或目录不匹配");
+  return { binary: await verifyCli(binary, options, true), sha256: pointer.binarySha256 };
+}
+
 async function download(url: string, maximum: number, fetcher: typeof fetch): Promise<Buffer> {
   const response = await fetcher(url, { signal: AbortSignal.timeout(120_000),
     headers: { Accept: "application/octet-stream" } });
@@ -270,8 +316,22 @@ function processAlive(pid: number): boolean {
   }
 }
 
+function pinnedArchive(target: string): string {
+  const digest = releaseInputs.archives[target as keyof typeof releaseInputs.archives];
+  if (!digest) throw new Error('Missing CLI release pin');
+  return digest;
+}
+
+/** Shared by the manual installer and prepack. Confirm the persisted pointer, not just the download. */
+export async function ensureVerifiedCli(options: CliOptions = {}): Promise<string> {
+  const binary = await ensureCli({ ...options, requireVerifiedManaged: true });
+  const verified = await findVerifiedLocalCli(options);
+  if (verified?.binary !== binary) throw new Error("安装后的 CLI 不是当前已验证版本");
+  return binary;
+}
+
 export async function ensureCli(options: CliOptions = {}): Promise<string> {
-  const found = await findInstalledCli(options);
+  const found = options.requireVerifiedManaged ? (await findVerifiedLocalCli(options))?.binary : await findInstalledCli(options);
   if (found) return found;
   const root = cliInstallRoot(options), lock = join(root, "install.lock");
   await mkdir(root, { recursive: true, mode: 0o700 });
@@ -290,7 +350,7 @@ export async function ensureCli(options: CliOptions = {}): Promise<string> {
   }
   const staging = join(root, `.install-${randomUUID()}`);
   try {
-    const existing = await findInstalledCli(options);
+    const existing = options.requireVerifiedManaged ? (await findVerifiedLocalCli(options))?.binary : await findInstalledCli(options);
     if (existing) return existing;
     const target = cliTarget(options), prefix = `starry-cli-${target}`, asset = `${prefix}.tar.gz`;
     const base = `https://github.com/${REPOSITORY}/releases/download/${CLI_RELEASE}`;
@@ -300,6 +360,7 @@ export async function ensureCli(options: CliOptions = {}): Promise<string> {
     if (matches.length !== 1) throw new Error("Release has no unique platform checksum");
     const digest = matches[0]!.trim().split(/\s+/)[0]!;
     if (!/^[0-9a-f]{64}$/.test(digest)) throw new Error("Invalid release checksum");
+    if (options.requireVerifiedManaged && digest !== pinnedArchive(target)) throw new Error('CLI release checksum drift');
     const bytes = await download(`${base}/${asset}`, MAX_ARCHIVE, fetcher);
     if (createHash("sha256").update(bytes).digest("hex") !== digest) throw new Error("CLI release checksum mismatch");
     await mkdir(staging, { mode: 0o700 });
@@ -310,7 +371,8 @@ export async function ensureCli(options: CliOptions = {}): Promise<string> {
     await chmod(binary, 0o755);
     const manifest = JSON.parse(await readFile(join(directory, "release-manifest.json"), "utf8"));
     const version = JSON.parse((await runCli(binary, ["--version"], { env: options.env, timeoutMs: 5000 })).stdout).data;
-    if (manifest.version !== CLI_RELEASE.slice(1) || manifest.releaseId !== CLI_RELEASE ||
+    if ((options.requireVerifiedManaged && version?.sourceCommit !== releaseInputs.cliCommit) ||
+        manifest.version !== CLI_RELEASE.slice(1) || manifest.releaseId !== CLI_RELEASE ||
         version?.releaseId !== CLI_RELEASE || version.sourceDirty !== "false" || manifest.source?.dirty !== false ||
         typeof manifest.source.baseCommit !== "string" || !/^[0-9a-f]{40}$/.test(manifest.source.baseCommit) ||
         typeof manifest.source.sourceDigest !== "string" || !/^[0-9a-f]{64}$/.test(manifest.source.sourceDigest) ||
@@ -323,6 +385,7 @@ export async function ensureCli(options: CliOptions = {}): Promise<string> {
       await chmod(join(directory, host), 0o755);
     }
     await verifyCli(binary, options);
+    const binarySha256 = await cliExecutableDigest(binary);
     const versions = join(root, "versions");
     await mkdir(versions, { recursive: true, mode: 0o700 });
     const installed = join(versions, `${CLI_RELEASE}-${target}-${digest.slice(0, 16)}`);
@@ -330,15 +393,56 @@ export async function ensureCli(options: CliOptions = {}): Promise<string> {
     try { await rename(directory, installed); }
     catch (error) {
       if (!["EEXIST", "ENOTEMPTY"].includes((error as NodeJS.ErrnoException).code ?? "")) throw error;
+      if (await cliExecutableDigest(join(installed, executable)) !== binarySha256) {
+        throw new Error("Existing CLI binary differs from the verified archive");
+      }
       await verifyCli(join(installed, executable), options);
     }
     const absolute = await verifyCli(join(installed, executable), options);
     const pointer = join(staging, "current.json");
-    await writeFile(pointer, JSON.stringify({ binary: absolute, release: CLI_RELEASE, sha256: digest }) + "\n", { mode: 0o600 });
+    await writeFile(pointer, JSON.stringify({ binary: absolute, release: CLI_RELEASE, sha256: digest, binarySha256 }) + "\n", { mode: 0o600 });
     await rename(pointer, join(root, "current.json"));
     return absolute;
   } finally {
     await rm(staging, { recursive: true, force: true });
     await rm(lock, { force: true });
   }
+}
+
+/** Explicitly pins the workspace distribution's native CLI for Host discovery.
+ * It is not an alternate source of global Starry skills or CLI tool downloads.
+ * The engineering and standalone packages may use different layouts.
+ */
+export async function verifiedWorkspaceDiscoveryCli(options:CliOptions={}):Promise<string|undefined> {
+  const env=options.env??process.env;
+  const path=env.STARRY_DISCOVERY_WORKSPACE_PROGRAMS;
+  const expected=env.STARRY_DISCOVERY_WORKSPACE_PROGRAMS_SHA256;
+  if(path===undefined && expected===undefined) return (await findVerifiedLocalCli(options))?.binary;
+  if(!path||!isAbsolute(path)||!expected||!/^[a-f0-9]{64}$/.test(expected)) throw new Error("运行包发现配置需要绝对清单路径和固定校验值");
+  const file=await realpath(path);
+  if(file!==path||!file.endsWith("workspace-programs.json")) throw new Error("运行包清单不在预期的原目录");
+  const raw=await packageText(file);
+  if(createHash("sha256").update(raw,"utf8").digest("hex")!==expected) throw new Error("运行包清单校验失败");
+  const m=JSON.parse(raw);
+  const platform=options.platform??process.platform,arch=options.arch??process.arch;
+  // Node reports win32; workspace manifests and the native Go CLI use windows.
+  const os=platform==="win32"?"windows":platform;
+  if(m?.schema_version!==1 || m.platform!==os || m.architecture!==arch ||
+    typeof m.release!=="string" || !/^starry-agent-[0-9]+\.[0-9]+\.[0-9]+$/.test(m.release) ||
+    !Array.isArray(m.files) || m.files.length>256) throw new Error("运行包格式与当前 DSH 平台不匹配");
+  const name=platform==="win32"?"starry-cli.exe":"starry-cli";
+  const key=`components/${m.release}/bin/${name}`;
+  const rows=m.files.filter((row:unknown)=>row!==null && typeof row==="object" && (row as {path?:unknown}).path===key);
+  const row=rows[0];
+  if(rows.length!==1||row.executable!==true||!/^[a-f0-9]{64}$/.test(row.sha256)||
+    !Number.isSafeInteger(row.size)||row.size<1||row.size>MAX_ARCHIVE) throw new Error("运行包未声明经过校验的本机 CLI");
+  const binary=join(dirname(file),...key.split("/"));
+  if(await realpath(binary)!==binary || (await stat(binary)).size!==row.size || await cliExecutableDigest(binary)!==row.sha256)
+    throw new Error("本机 CLI 不匹配固定的运行包清单");
+  await access(binary,constants.X_OK);
+  const checked=await runCli(binary,["--version"],{env,timeoutMs:5000});
+  const data=JSON.parse(checked.stdout)?.data;
+  if(checked.exitCode!==0 || data?.deviceHostDiscovery!==1 || data.os!==os ||
+    data.arch!==(arch==="x64"?"amd64":arch)) throw new Error("运行包 CLI 不支持所需的工作区识别");
+  return binary;
 }

@@ -4,6 +4,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
 import { ConversationConfig, defaultRolePreset, promptEnvironment } from "../lib/dsh/conversation-config.js";
+import { fixedCompileBody, FixedCompileError } from "../lib/dsh/fixed-compile.js";
 import { ROLE_RECORD } from "../lib/dsh/role.js";
 import { selectionRecord } from "./role-fixtures.mjs";
 
@@ -194,6 +195,7 @@ test("配置路由拒绝普通会话、过期选择和无效规则；预览与�
     const response = await serve("role");
     assert.equal(response.status, 200);
     const view = await response.json();
+    assert.equal(view.fixedEdition, false);
     assert.equal(view.variables.find(entry => entry.name === "char.name").value, "Ada");
     const draftCatalogue = await serve("role", { action: "variables", selection: view.selection,
       value: config, defaults: [{ name: "weather", value: "{{char.name}}的天气" }] });
@@ -264,5 +266,65 @@ test("未观测原生分段时可独立回放实际请求，不读取角色资�
     assert.deepEqual(await response.json(), { actual, actualError: null });
     assert.equal(resourceReads, 0);
     assert.equal(store.view(identity, "role").sessionRevision, null);
+  });
+});
+
+test("固定版完整预览和回合共用编译结果，离线可编辑但绝不降级到本地展开", async () => {
+  await usingStore(async store => {
+    const installed = { schema: "starry.installed-role", schemaVersion: 1, pairingId: "2".repeat(64),
+      editionId: "1".repeat(64), titleAtSelection: "Ada", operationId: "test-preview" };
+    const session = { snapshotEvents: () => [{ type: ROLE_RECORD, data: installed }], deriveMessages: () => [
+      { role: "user", source: { kind: "user" }, content: [{ type: "text", text: "hello" }, { type: "image", text: "private" }] },
+      { role: "assistant", source: { kind: "model" }, content: [{ type: "text", text: "bye" }, { type: "tool-call", text: "private" }] },
+      { role: "user", source: { kind: "skill-invocation" }, content: [{ type: "text", text: "private" }] },
+    ] };
+    const request = (body, open) => store.serve(new Request("https://dsh.example/api/starry.conversation-config?session=role",
+      body ? { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) } : {}),
+    () => session, async () => { throw new Error("offline"); }, undefined, undefined, open);
+    const view = await (await request()).json();
+    const selection = view.selection;
+    assert.ok(selection);
+    assert.equal(view.fixedEdition, true);
+    const localTest = await request({ action: "test", selection, rule: config.rules[0], sample: "Ada 与 旅人" },
+      async () => assert.fail("editor rule test must not open a paired Host"));
+    assert.equal(localTest.status, 200);
+    assert.deepEqual(await localTest.json(), { text: "Ada／旅人" });
+    const value = structuredClone(config);
+    value.preset.blocks[0].text = "{{lastCharMessage}}";
+    value.preset.blocks[1].text = "{{lastUserMessage}}";
+    value.rules.push({ ...value.rules[0], name: "停用", enabled: false });
+    const body = { action: "preview", selection, value };
+    const offline = await request(body);
+    assert.equal(offline.status, 503);
+    assert.match((await offline.json()).message, /离线编辑保存/);
+    assert.equal((await request({ action: "variables", selection, value })).status, 200);
+    const seen = [];
+    const resource = { name: "Ada", __snapshotVersion: installed.editionId };
+    const compile = async input => {
+      seen.push(JSON.parse(fixedCompileBody(input, installed.editionId)));
+      return { texts: input.blocks.map(({ kind }) => "Rust 造访 " + kind), description: "Rust 人设", warnings: ["提示"] };
+    };
+    const response = await request(body, async role => {
+      assert.deepEqual(role, installed);
+      return { resource, compile };
+    });
+    assert.equal(response.status, 200);
+    const preview = await response.json();
+    const turn = await store.compile(value, [], resource, promptEnvironment(session, "role"), false, compile);
+    assert.equal(preview.systemText, turn.systemText);
+    assert.match(preview.systemText, /Rust 造访 custom/);
+    assert.equal(preview.description, "Rust 人设");
+    assert.deepEqual(preview.warnings, ["提示"]);
+    assert.equal(seen.length, 2);
+    for (const payload of seen) {
+      assert.deepEqual(payload.chat, { last_char_message: "bye" });
+      assert.equal(payload.rules.length, 1);
+      assert.deepEqual(payload.variables, {});
+      assert.doesNotMatch(JSON.stringify(payload), /lastUserMessage|private|hello/);
+    }
+    const failed = await request(body, async () => ({ resource,
+      compile: async () => { throw new FixedCompileError("本机 Rust 编译组件不可用"); } }));
+    assert.equal(failed.status, 503);
+    assert.match((await failed.json()).message, /Rust 编译组件不可用/);
   });
 });

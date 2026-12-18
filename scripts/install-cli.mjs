@@ -1,7 +1,7 @@
-import { ensureCli } from "../lib/dsh/cli-runtime.js";
+import { ensureVerifiedCli } from "../lib/dsh/cli-runtime.js";
 
 try {
-  const binary = await ensureCli();
+  const binary = await ensureVerifiedCli();
   console.log(`Starry CLI ready: ${binary}`);
 } catch (error) {
   console.error(`Starry CLI installation failed: ${error.message}`);

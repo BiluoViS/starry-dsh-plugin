@@ -57,6 +57,7 @@ export async function serveRoleBackground(
   expectedHash: ((role: ConversationRole) => Promise<string | undefined>) | undefined,
   fetchMedia: typeof fetch = fetch,
   readDevice?: (role: InstalledRoleReference, signal: AbortSignal) => Promise<{ bytes: Uint8Array; hash: string } | null>,
+  readSelected: (session:BindableSession,id:string)=>unknown=lastRoleRecord,
 ): Promise<Response> {
   const headers: Record<string, string> = { "cache-control": "no-store", "x-content-type-options": "nosniff" };
   const empty = (status: number) => new Response(null, { status, headers });
@@ -73,7 +74,7 @@ export async function serveRoleBackground(
       });
   };
   try {
-    const record = lastRoleRecord(session);
+    const record = readSelected(session,id);
     if (isInstalledRoleRecord(record)) {
       // Both the local-only and refresh requests read the same fixed Host
       // edition. No OAuth, cloud cache, caller-provided digest or URL here.
@@ -84,7 +85,7 @@ export async function serveRoleBackground(
       const image = await readDevice(role, request.signal);
       request.signal.throwIfAborted();
       if (findSession(id) !== session) return empty(404);
-      const current = lastRoleRecord(session);
+      const current = readSelected(session,id);
       if (!isInstalledRoleRecord(current) || JSON.stringify(readInstalledRole(current)) !== selected) return empty(404);
       if (image === null) return empty(204);
       if (!(image.bytes instanceof Uint8Array) || image.bytes.byteLength === 0 || image.bytes.byteLength > BACKGROUND_MAX_BYTES ||
@@ -98,7 +99,7 @@ export async function serveRoleBackground(
     if (recovery) {
       const cached = await cache.loadRecoveryBackground(recovery);
       request.signal.throwIfAborted();
-      const current = recoveryRoleIdentity(lastRoleRecord(session));
+      const current = recoveryRoleIdentity(readSelected(session,id));
       if (findSession(id) !== session || !current || current.backendId !== recovery.backendId ||
           current.accountId !== recovery.accountId || current.characterId !== recovery.characterId) return empty(404);
       return cached ? deliver(cached) : empty(204);

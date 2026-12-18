@@ -59,36 +59,62 @@
     "lint": "node scripts/lint.mjs",
     "lint:selftest": "node scripts/lint.mjs --self-test",
     "test": "node --test \"test/*.test.mjs\"",
-    "prepack": "npm run build && node scripts/verify-cli-release.mjs",
+    "verify:candidate": "npm run build && node scripts/verify-release-inputs.mjs --workspace",
+    "prepack": "npm run build && node scripts/verify-release-inputs.mjs && node scripts/verify-stock-host.mjs && node scripts/verify-cli-release.mjs",
     "install-cli": "node scripts/install-cli.mjs",
     "restart-dsh": "node scripts/restart-dsh.mjs"
   },
   "peerDependencies": {
     "@deepseek-ai/cordis": ">=0.x",
-    "@deepseek-ai/dsh-session": "^0.2.2-rc.3",
-    "@deepseek-ai/dsh-tools": "^0.2.2-rc.3",
+    "@deepseek-ai/dsh-session": "0.3.0-rc.3",
+    "@deepseek-ai/dsh-tools": "0.3.0-rc.3",
     "@deepseek-ai/dsh-scope": "*",
     "@deepseek-ai/dsh-skill": "*",
     "@deepseek-ai/dsh-skill-filesystem": "*",
-    "@deepseek-ai/dsh-settings": "^0.2.2-rc.5",
     "@deepseek-ai/schemastery": "^3.19.0",
-    "react": "^18.2.0"
+    "react": "^18.2.0",
+    "@deepseek-ai/dsh-session-store": "0.3.0-rc.3",
+    "@deepseek-ai/dsh-storage-domain": "0.3.0-rc.3",
+    "zod": "4.6.6",
+    "@deepseek-ai/dsh-session-data": "0.3.0-rc.3"
   },
   "peerDependenciesMeta": {
     "@deepseek-ai/dsh-session": {
       "optional": true
     },
-    "@deepseek-ai/dsh-tools": { "optional": true },
-    "@deepseek-ai/dsh-scope": { "optional": true },
-    "@deepseek-ai/dsh-skill": { "optional": true },
-    "@deepseek-ai/dsh-skill-filesystem": { "optional": true },
-    "@deepseek-ai/dsh-settings": { "optional": true },
-    "@deepseek-ai/schemastery": { "optional": true }
+    "@deepseek-ai/dsh-tools": {
+      "optional": true
+    },
+    "@deepseek-ai/dsh-scope": {
+      "optional": true
+    },
+    "@deepseek-ai/dsh-skill": {
+      "optional": true
+    },
+    "@deepseek-ai/dsh-skill-filesystem": {
+      "optional": true
+    },
+    "@deepseek-ai/schemastery": {
+      "optional": true
+    },
+    "@deepseek-ai/dsh-session-store": {
+      "optional": true
+    },
+    "@deepseek-ai/dsh-storage-domain": {
+      "optional": true
+    },
+    "zod": {
+      "optional": true
+    },
+    "@deepseek-ai/dsh-session-data": {
+      "optional": true
+    }
   },
   "devDependencies": {
     "@deepseek-ai/cordis": "4.0.1",
     "@deepseek-ai/schemastery": "3.18.1",
     "@types/node": "^22.0.0",
-    "typescript": "^5.0.0"
+    "typescript": "^5.0.0",
+    "zod": "4.6.6"
   }
 }

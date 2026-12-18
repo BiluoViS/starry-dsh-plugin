@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
-import test, { before } from "node:test";
+import test, { after, before } from "node:test";
 import { createServer } from "node:http";
+import { listenFixture, closeFixture } from "./http-fixture-listener.mjs";
 import { createHash, generateKeyPairSync, sign } from "node:crypto";
 import { access, mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
@@ -17,10 +18,12 @@ import { InjectionCoreWorker } from "../lib/dsh/core-worker.js";
 import { startCoreFixture } from "./core-fixture-server.mjs";
 import { archiveBytes } from "./role-fixtures.mjs";
 
+let closeCoreFixture;
 before(async () => {
-  const core = await startCoreFixture({ after: () => {} });
+  const core = await startCoreFixture({ after: close => { closeCoreFixture = close; } });
   InjectionCoreWorker.defaultEndpoint = () => core.endpoint;
 });
+after(() => closeCoreFixture?.());
 
 const cardId = "20000000-0000-4000-8000-000000000001";
 const bookId = "20000000-0000-4000-8000-000000000002";
@@ -256,9 +259,9 @@ async function fixture(t) {
     res.statusCode = 404;
     return json({});
   });
-  await new Promise(resolve => server.listen(0, "127.0.0.1", resolve));
+  await listenFixture(server);
   state.origin = "http://127.0.0.1:" + server.address().port;
-  t.after(async () => { server.closeAllConnections(); await new Promise(resolve => server.close(resolve)); });
+  t.after(() => closeFixture(server));
   state.open = async raw => {
     const url = new URL(raw);
     state.pkce = url.searchParams;
@@ -399,11 +402,15 @@ test("wrong account, issuer callback and cancelled consent cannot publish creden
 test("snapshot runtime prepares once, freezes both seams, never sends probe or alreadyInjected to API", async t => {
   const state = await fixture(t);
   const root = await mkdtemp(join(tmpdir(), "starry-runtime-"));
-  t.after(() => rm(root, { recursive: true, force: true }));
+  const runtimes = [];
+  t.after(async () => {
+    for (const instance of runtimes) instance.dispose();
+    await rm(root, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
+  });
   const auth = new PluginOAuth("desktop", state.origin, memoryCredentials());
   await auth.authorize(state.open, "1001");
   const runtime = new LocalRoleRuntime(root, auth);
-  t.after(() => runtime.dispose());
+  runtimes.push(runtime);
   const selection = { version: 2, title: "Ada", backendId: state.origin, accountId: "1001",
     assetLocators: [card], expectedVersions: { [card]: "5" } };
   const [role, duplicate] = await Promise.all([runtime.prepare(selection), runtime.prepare(selection)]);
@@ -433,7 +440,7 @@ test("snapshot runtime prepares once, freezes both seams, never sends probe or a
   }
   assert.equal(state.requests.length, before, "both core resolves are local, without repeated auth or payload reads");
   const restarted = new LocalRoleRuntime(root, auth);
-  t.after(() => restarted.dispose());
+  runtimes.push(restarted);
   assert.match((await restarted.resolve(await restarted.beginStep(role), {})).card.systemText, /PERSONA_LOCAL_ONLY/);
   assert.deepEqual((await runtime.prepare(selection)).snapshot, role.snapshot);
   assert.equal(downloads(), 1, "cache reuse does not re-download the archive");

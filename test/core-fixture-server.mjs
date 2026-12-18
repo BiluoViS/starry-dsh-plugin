@@ -7,7 +7,7 @@
  * one character asset, one worldbook asset, constant entries and probe keys.
  */
 import { createServer } from "node:http";
-import { once } from "node:events";
+import { listenFixture, closeFixture } from "./http-fixture-listener.mjs";
 import { createHash } from "node:crypto";
 
 const digest = (text) => createHash("sha256").update(text).digest("hex");
@@ -138,11 +138,10 @@ export async function startCoreFixture(t, { handler = fixtureCoreEnvelope, delay
     response.writeHead(200, { "content-type": "application/json" });
     response.end(JSON.stringify(envelope));
   });
-  server.listen(0, "127.0.0.1");
-  await once(server, "listening");
+  await listenFixture(server);
   // Never keep a test process alive just because the fixture is listening.
   server.unref();
-  t.after(() => new Promise((resolve) => server.close(resolve)));
+  t.after(() => closeFixture(server));
   return {
     endpoint: { baseUrl: `http://127.0.0.1:${server.address().port}`, apiKey: "fixture-key" },
     requests,

@@ -131,12 +131,12 @@ test('cold runtime resumes registration and refreshes expired grants without rep
   const binding = { ...config, workspaceRoot: process.cwd() };
   let located = config;
   const locate = async () => located;
-  const first = new DeviceRoleRuntime('dsh-profile', credentials, undefined, locate);
+  const first = new DeviceRoleRuntime('dsh-profile', credentials, locate);
   const { pairingId } = await first.pair(binding, 'test-one-time');
   const stored = entries.get(first.credentialKey);
   assert.deepEqual(stored.payload, { schemaVersion: 1, host: binding, ...registration });
   first.dispose();
-  const cold = new DeviceRoleRuntime('dsh-profile', credentials, undefined, locate);
+  const cold = new DeviceRoleRuntime('dsh-profile', credentials, locate);
   t.after(() => cold.dispose());
   const renewals = () => calls.filter(([url]) => url.endsWith('/local-clients/renew')).length;
   switches.page = { items: [], next_cursor: '' };
@@ -231,7 +231,7 @@ test('diagnoses fixed-version failure only from a matching status at the paired 
 
 test('refuses another Host, redirects and URL aliases without leaking the grant', async t => {
   const { config, reader, switches, calls } = await fixture(t);
-  for (const origin of ['http://localhost:2345', 'http://2130706433:2345', 'http://127.0.0.1:2345/@other', 'http://user@127.0.0.1:2345']) {
+  for (const origin of ['http://192.0.2.1:2345', 'http://localhost:2345', 'http://2130706433:2345', 'http://127.0.0.1:2345/@other', 'http://user@127.0.0.1:2345']) {
     assert.throws(() => new WorkspaceEditionReader({ ...config, origin }, grant), /loopback/);
   }
   switches.changeInstance = true;

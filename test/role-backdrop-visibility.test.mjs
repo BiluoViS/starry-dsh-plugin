@@ -16,6 +16,7 @@ for (const kind of ["installed", "recovery", "old-projection", "no-appearance"])
     const requests = [];
     const sandbox = { react: { createElement: (type, props, ...children) => ({ type, props, children }) },
       Button: "button", useRoleSummary: () => summary, appearance: () => target, isRoleSession: () => true,
+      roleTitle: row => row.projectionValues["starry.role"],
       window: { __DSH_REMOTE_ACCESS__: { owner: false } }, fetch: (...args) => requests.push(args) };
     runInNewContext(source.slice(start, end), sandbox);
     const details = sandbox.StarryRolePageContent({ sessionId: "existing" });
