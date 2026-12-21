@@ -726,6 +726,8 @@ export function apply(ctx: Context, config: Config) {
       operations=new RoleOperations(mount.dshHomePath(),profilePath,mount,undefined,
         error=>adapter.logger.warn(`starry: role operation: ${message(error)}`),undefined,undefined,{
           list:(after,signal)=>requireDeviceRuntime().list(after,signal),
+          installTarget:signal=>requireDeviceRuntime().installTarget(signal),
+          ensureCharacter:(target,client,account,key,signal,installing)=>requireDeviceRuntime().ensureCharacter(target,client,account,key,signal,installing),
           check:async(role,signal)=>{await requireDeviceRuntime().beginStep(role,signal);},
           prepare:async(selection,id,signal)=>(await requireDeviceRuntime().prepare(selection.editionId,id,signal,selection.pairingId)).role,
           confirm:(role,signal)=>requireDeviceRuntime().confirmReference(role,signal),

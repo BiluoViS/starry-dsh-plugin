@@ -186,6 +186,40 @@ export class WorkspaceEditionReader {
     }
   }
 
+  async editionReady(editionId: string, signal: AbortSignal): Promise<boolean> {
+    if (!digest.test(editionId)) throw new Error("无效的固定版本");
+    await this.identify(signal);
+    const response = decodeObject(await WorkspaceEditionReader.#request(this.#host, `library/editions/${editionId}`,
+      json, 16 << 10, signal, this.#grant, undefined, undefined, undefined, 300_000));
+    if (response.edition_id !== editionId) throw new Error("设备库返回了不同的固定版本");
+    if (response.status === "ready") return true;
+    if (response.status === "missing" || response.status === "pending") return false;
+    if (response.status === "damaged") throw new Error("本机固定版本损坏，请在原资料库修复该版本后重试");
+    throw new Error("设备库未确认固定版本状态");
+  }
+
+  async installCharacter(registration: EditionRegistration, accountId: string, editionId: string,
+    requestKey: string, signal: AbortSignal): Promise<void> {
+    if (!digest.test(editionId) || !digest.test(requestKey) || !/^[0-9]{1,64}$/.test(accountId)) {
+      throw new Error("角色安装参数无效");
+    }
+    const host = this.#host;
+    await this.identify(signal);
+    const body = JSON.stringify({ client_id: registration.clientId, credential: registration.credential,
+      workspace_id: host.workspaceId, instance_id: host.instanceId, account_id: accountId,
+      edition_id: editionId, request_key: requestKey });
+    const result = decodeObject(await WorkspaceEditionReader.#request(host, "local-clients/edition-install", json,
+      16 << 10, signal, undefined, body, {
+        401: "设备登记或账号授权已失效，请核对原资料库的配对与登录状态",
+        403: "角色已保存到账号库。请在 Starry 设置 → DSH 固定版授权中核对 DSH 角色选择器显示的登记，开启引用维护和角色安装后重试。",
+        404: "角色交付不可用或本机资料库不支持安装，请核对账号和 Workspace Host 版本",
+        409: "设备账号或安装状态已改变，请核对后重试",
+        413: "角色资源超出本机安装限制",
+        507: "设备存储空间不足，请清理空间后重试",
+      }, undefined, 30 * 60_000));
+    if (result.edition_id !== editionId || result.status !== "ready") throw new Error("设备库未确认目标固定版安装完成");
+  }
+
   async roles(after = "", signal?: AbortSignal): Promise<{ roles: { id: string; title: string }[]; next: string }> {
     if (after && !digest.test(after)) throw new Error("Invalid installed role cursor");
     await this.identify(signal);
@@ -324,9 +358,9 @@ export class WorkspaceEditionReader {
 
   static #request(host: EditionHostIdentity, path: string, contentType: string, limit: number,
     signal?: AbortSignal, grant?: string, body?: string, errors?: Record<number, string | Error>,
-    errorCodes?: Record<number, readonly string[]>): Promise<Buffer> {
+    errorCodes?: Record<number, readonly string[]>, timeoutMs = 30_000): Promise<Buffer> {
     return new Promise((resolve, reject) => {
-      const deadline = AbortSignal.timeout(30_000);
+      const deadline = AbortSignal.timeout(timeoutMs);
       const abort = signal ? AbortSignal.any([deadline, signal]) : deadline;
       const req = request(`${host.origin}${root}${path}`, {
         method: body === undefined ? "GET" : "POST", agent: false, signal: abort,

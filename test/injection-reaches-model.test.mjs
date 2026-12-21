@@ -38,6 +38,7 @@ import { mkdtempSync, rmSync, writeFileSync, existsSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { writeHttpSeamAssets } from "./http-seam-assets.mjs";
+import { withEmptyOwnerDomain } from "./gateway-owner-fixture.mjs";
 
 import { apply } from "../lib/dsh/index.js";
 import { availableInjectionTokens, resolveInjections, RESOLVE_INJECTIONS_PATH } from "../lib/client/index.js";
@@ -64,6 +65,7 @@ const CURRENT_STEP_MODEL = "deepseek-v3-current-step";
 let service;
 let serviceExited = false;
 let scratch = "";
+let owner;
 const originalFetch = globalThis.fetch;
 const resolveRequests = [];
 
@@ -212,7 +214,10 @@ before(async () => {
     return await originalFetch(input, init);
   };
 
-  apply(makeCtx(), { endpointFile: discoveryFile, injectRatio: 0.7 });
+  const ctx = makeCtx();
+  owner = withEmptyOwnerDomain(ctx, scratch);
+  apply(ctx, { endpointFile: discoveryFile, injectRatio: 0.7 });
+  await owner.ready();
 
   assert.ok(seams.has("system-prompt/assemble"), "card seam did not register");
   assert.ok(seams.has("agent/pre-step"), "worldbook seam did not register");
@@ -220,6 +225,7 @@ before(async () => {
 
 after(async () => {
   if (SKIP) return;
+  await owner?.close();
   globalThis.fetch = originalFetch;
   if (service?.pid !== undefined && !serviceExited) {
     if (process.platform === "win32") {
@@ -468,11 +474,13 @@ test("a tool continuation claims nothing and injects nothing", async () => {
  * The two wired boundary fields, driven through the production seams against the
  * real service -- the only place that can show they actually travel.
  */
-test("the recall override reaches the service on the worldbook call only", async () => {
+test("the recall override reaches the service on the worldbook call only", async t => {
   // A fresh apply with the knobs set, so this pins what the seam SENDS rather
   // than what a helper returns in isolation.
   const localSeams = new Map();
   const ctx = makeCtx();
+  const localOwner = withEmptyOwnerDomain(ctx, scratch);
+  t.after(() => localOwner.close());
   ctx.on = (event, listener) => {
     localSeams.set(event, listener);
     return () => {};
@@ -483,6 +491,7 @@ test("the recall override reaches the service on the worldbook call only", async
     recallMinScore: 0.3,
     recallMaxCandidates: 2,
   });
+  await localOwner.ready();
 
   const agent = makeAgent();
   const cardSeam = localSeams.get("system-prompt/assemble");

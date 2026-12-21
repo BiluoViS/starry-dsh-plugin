@@ -4,7 +4,9 @@
 <h1 align="center">Starry for DeepSeek Harness</h1>
 <p align="center"><a href="README.md">English</a> · <strong>简体中文</strong></p>
 
-使用原版 DSH。通过 Starry CLI 准备资料库和只读邀请，在插件授权页完成配对。打开侧栏的「选择本机已安装角色」，选择版本与工作区。若有 CLI 返回的 `edition_id`，可粘贴完整的 64 位 ID 核对同名角色。找不到时请加载更多或检查当前配对。只在授权页输入配对凭证。确认创建会话后手动发送首条消息。网页不能替你选择版本或创建会话。
+在插件授权页配对本机资料库。打开 DSH 角色选择器核对登记 ID，由本机所有者在 Starry 设置的「DSH 固定版授权」中开启引用维护；若要自动安装，还需为同一登录账号开启角色安装。安装授权仅在当前 Host 进程和账号会话有效。
+
+在 DSH 官方 Starry 面板的「广场 / 我的」选择角色，点击「在 DSH 内打开」并确认一次。系统按需获取、安装并打开对应固定版会话，不自动发送消息。也可在侧栏手动选择本机已安装角色和工作区，粘贴 CLI 返回的完整 `edition_id` 核对同名版本。只在授权页输入配对凭证。
 
 在 [DeepSeek Harness](https://github.com/deepseek-ai/deepseek-harness) 中，可从已配对资料库选择已安装的角色版本发起对话。插件会载入角色设定、匹配相关世界书条目，并提供角色绑定的 Skill。侧栏的 [Starry](https://dustarry.com) 网页用于浏览和保存资源。
 

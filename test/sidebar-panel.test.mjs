@@ -16,6 +16,7 @@ function loadClient(savedUrl, stored = new Map(), desktop = null, runtime = {}) 
   const listeners = new Map();
   const refs = [];
   const cleanups = [];
+  let hookScope;
   const jsx = (type, props, key) => ({ type, props, ...(key === undefined ? {} : { key: String(key) }) });
   const react = { useState: value => [
     typeof value === "function" ? value() : value,
@@ -77,7 +78,14 @@ function loadClient(savedUrl, stored = new Map(), desktop = null, runtime = {}) 
       },
       __ModuleLoader__: { load: entry => {
         api = entry.factory(name => {
-          if (name === "react") return { ...react, ...runtime.react };
+          if (name === "react") {
+            const hooks = { ...react, ...runtime.react };
+            for (const name of ["useState", "useRef", "useEffect", "useLayoutEffect"]) {
+              const fallback = hooks[name];
+              hooks[name] = (...args) => (hookScope?.[name] ?? fallback)(...args);
+            }
+            return hooks;
+          }
           if (name === "react-dom") return { createPortal: (child, container) => ({ child, container }) };
           if (name === "react/jsx-runtime") return { jsx, jsxs: jsx, Fragment: "Fragment" };
           if (name === "@deepseek-ai/dsh-client-ui-primitives") return {
@@ -95,6 +103,12 @@ function loadClient(savedUrl, stored = new Map(), desktop = null, runtime = {}) 
     },
   });
   return Object.assign(api, { stored, listeners, refs, cleanups, access,
+    withHooks(hooks, render) {
+      const previous = hookScope;
+      hookScope = hooks;
+      try { return render(); }
+      finally { hookScope = previous; }
+    },
     respond(read) { summaries = read; },
   });
 }
@@ -149,7 +163,75 @@ function registerClient(api) {
     } }),
   }, () => null);
   assert.equal(api.apply(ctx), undefined, "Cordis apply must not return a disposer");
-  return { registrations, pendingSettings, ctx, cleanups };
+  return { api, registrations, pendingSettings, ctx, cleanups };
+}
+
+// A scoped render/commit fixture, not a React or DOM reconciler. In particular,
+// attach the overlay anchor before committing its layout effect, as React does.
+function hookFixture(api) {
+  let cursor = 0, pending = [];
+  const slots = [];
+  function effect(callback, deps) {
+    const index = cursor++;
+    const previous = slots[index];
+    if (deps && previous?.deps && deps.length === previous.deps.length &&
+      deps.every((value, i) => Object.is(value, previous.deps[i]))) return;
+    pending.push(() => {
+      previous?.dispose?.();
+      slots[index] = { deps, dispose: callback() };
+    });
+  }
+  return {
+    render(element) {
+      cursor = 0; pending = [];
+      return api.withHooks({
+        useState(initial) {
+          const index = cursor++;
+          slots[index] ??= { value: typeof initial === "function" ? initial() : initial };
+          const slot = slots[index];
+          slot.set ??= next => { slot.value = typeof next === "function" ? next(slot.value) : next; };
+          return [slot.value, slot.set];
+        },
+        useRef(initial) { return slots[cursor++] ??= { current: initial }; },
+        useEffect: effect, useLayoutEffect: effect,
+      }, () => element.type(element.props));
+    },
+    commit() { for (const run of pending.splice(0)) run(); },
+    dispose() { for (const slot of slots) slot?.dispose?.(); },
+  };
+}
+
+function mountWebWindow(api, registrations, usePanelInfo, className = ".PIRFFq_frame") {
+  const overlay = registrations.get("shell.overlay:starry-web-window");
+  const component = { type: overlay.renderer, props: { ...overlay.options.inject(), usePanelInfo } };
+  const hooks = hookFixture(api);
+  const frame = { matches: selector => selector === className };
+  const initial = hooks.render(component);
+  assert.equal(initial.props.children[1], null, "the portal waits for the host frame");
+  initial.props.children[0].props.ref.current = {
+    closest: selector => selector === "[data-shell-overlay]" ? { parentElement: frame } : null,
+  };
+  hooks.commit();
+  return {
+    seat() {
+      const portal = hooks.render(component).props.children[1];
+      hooks.commit();
+      if (!portal) return null;
+      assert.equal(portal.container, frame);
+      return portal.child;
+    },
+    dispose: hooks.dispose,
+  };
+}
+
+function webPageComponent(api, registrations, id = "starry") {
+  const window = mountWebWindow(api, registrations, select => select({ activePanelId: id }));
+  return window.seat().props.children;
+}
+
+function renderWebPage(api, registrations, id) {
+  const page = webPageComponent(api, registrations, id);
+  return page.type(page.props);
 }
 
 function testSlots(registrations, native = {}) {
@@ -1233,7 +1315,7 @@ test("confirmed library changes appear without a focus transition and offline ch
   const text = () => JSON.stringify(render());
   // Render the real iframe alongside the owner picker. Its guest can request
   // a refresh, but the offered rows must still come from the Host read.
-  const frame = registrations.get("main:starry").renderer().props.children.find(node => node?.type === "iframe");
+  const frame = renderWebPage(api, registrations).props.children.find(node => node?.type === "iframe");
   const child = { postMessage() {} };
   frame.props.ref.current = { contentWindow: child };
   const fromWeb = (origin, source, extra) => api.listeners.get("message")({
@@ -2362,7 +2444,7 @@ test("web role starts are explicitly retired before a host request or navigation
     assetLocators: ["account:alice#character/ada"], expectedVersions: {} };
   const api = loadClient("https://starry.example/", new Map(), null, { fetch: async () => { calls.push("unexpected HTTP"); } });
   const { registrations, pendingSettings } = registerClient(api);
-  const page = registrations.get("main:starry").renderer();
+  const page = renderWebPage(api, registrations);
   const frame = page.props.children.at(-1);
   const replies = [];
   const child = { postMessage: value => {
@@ -2394,9 +2476,80 @@ test("web role starts are explicitly retired before a host request or navigation
   assert.equal(replies.length, count, "foreign requests are ignored");
 });
 
+test("custom origins and non-owners cannot request device installation", async () => {
+  for (const [origin, owner] of [["https://starry.example", true], ["https://dustarry.com", false]]) {
+    const calls = [];
+    const api = loadClient(origin + "/", new Map(), null, { accessBaseline: { owner },
+      fetch: async () => { calls.push("fetch"); throw Error("unexpected installation"); } });
+    const { registrations, pendingSettings } = registerClient(api);
+    pendingSettings.find(entry => entry.services.join() === "uiWorkspace").apply({ uiWorkspace: { openSession: () => calls.push("open") } });
+    const frame = renderWebPage(api, registrations).props.children.at(-1);
+    let host;
+    const child = { postMessage: value => { if (value.type === "starry.host.connect") host = value.host; } };
+    frame.props.ref.current = { contentWindow: child };
+    frame.props.onLoad();
+    assert.equal(host.roleOpen, undefined);
+    api.listeners.get("message")({ source: child, origin, data: { type: "starry.role.open-in-dsh", version: 1,
+      requestId: "denied", hostInstance: host.instanceId, accountId: "1001", editionId: "a".repeat(64), requestKey: "b".repeat(64), title: "Test" } });
+    await new Promise(setImmediate);
+    assert.deepEqual(calls, []);
+  }
+});
+
+test("the DSH host opens a paired installed edition for the embedded Starry page", async () => {
+  const calls = [];
+  let instance, capability;
+  const editionId = "a".repeat(64);
+  const api = loadClient("https://dustarry.com/", new Map(), null, {
+    accessBaseline: { owner: true },
+    setTimeout: (callback, delay) => setTimeout(callback, Math.min(delay, 5)),
+    fetch: async (_, options) => {
+      const command = JSON.parse(options.body);
+      calls.push(command);
+      if (command.action === "install-and-open") return Response.json({ status: "preparing", stage: "installing", message: "正在准备角色…" });
+      if (command.action === "status") return Response.json({ status: "committed", sessionId: "opened-session" });
+      throw new Error("unexpected operation");
+    },
+  });
+  const { registrations, pendingSettings } = registerClient(api);
+  const page = renderWebPage(api, registrations);
+  const frame = page.props.children.at(-1);
+  const replies = [], stages = [];
+  const child = { postMessage: value => {
+    if (value.type === "starry.host.connect") { instance = value.host.instanceId; capability = value.host.roleOpen; }
+    if (value.type === "starry.role.open-in-dsh.progress") stages.push(value.stage);
+    if (value.type === "starry.role.open-in-dsh.result") replies.push(value);
+  } };
+  frame.props.ref.current = { contentWindow: child };
+  frame.props.onLoad();
+  const operation = pendingSettings.find(entry => entry.services.join() === "uiWorkspace");
+  assert.equal(capability, "install-v1");
+  const receive = api.listeners.get("message");
+  const deliver = data => receive({ source: child, origin: "https://dustarry.com", data });
+  const request = { type: "starry.role.open-in-dsh", version: 1, requestId: "open-1",
+    hostInstance: instance, accountId: "1001", editionId, requestKey: "b".repeat(64), title: "猫羽芽" };
+  deliver({ ...request, hostInstance: "other-instance" });
+  receive({ source: child, origin: "https://other.example", data: request });
+  assert.deepEqual(calls, []);
+  deliver(request);
+  await new Promise(setImmediate);
+  assert.equal(replies.at(-1).ok, false, "missing navigation cannot report success");
+  assert.deepEqual(calls, [], "missing navigation cannot create a session");
+  replies.length = 0;
+  operation.apply({ uiWorkspace: { openSession: id => { calls.push("open:" + id); } } });
+  deliver(request);
+  deliver(request);
+  await new Promise(resolve => setTimeout(resolve, 60));
+  assert.equal(replies.length, 2);
+  assert.equal(replies.every(reply => reply.ok === true && reply.sessionId === "opened-session"), true);
+  assert.deepEqual(stages, ["installing"]);
+  assert.deepEqual(calls.filter(call => call.action === "install-and-open"), [{
+    action: "install-and-open", requestId: "open-1", accountId: "1001", editionId, requestKey: request.requestKey,
+  }]);
+  assert.equal(calls.at(-1), "open:opened-session");
+});
+
 test("only the trusted live Web document can confirm its opaque selection, without a native dialog", async () => {
-  const hooks = new Map();
-  let scope, cursor;
   let now = Date.now();
   class Clock extends Date { static now() { return now; } }
   const fetches = [];
@@ -2427,13 +2580,6 @@ test("only the trusted live Web document can confirm its opaque selection, witho
     },
     react: {
       createElement: (type, props, ...children) => ({ type, props: { ...props, children } }),
-      useState(initial) {
-        const i = cursor++, owner = scope;
-        if (!(i in owner)) owner[i] = typeof initial === "function" ? initial() : initial;
-        return [owner[i], value => { owner[i] = value; }];
-      },
-      useRef(initial) { return scope[cursor++] ||= { current: initial }; },
-      useEffect(effect) { const i = cursor++; if (!(i in scope)) scope[i] = effect(); },
     },
   });
   const { registrations, pendingSettings, ctx } = registerClient(api);
@@ -2444,12 +2590,14 @@ test("only the trusted live Web document can confirm its opaque selection, witho
     workspaces: { list: store(() => ({ items: [], archivedSessionIds: [] })) },
     uiWorkspace: { selection: store(() => ({ sessionId: "one" })) },
   });
-  function render(name, type, props) {
-    if (!hooks.has(name)) hooks.set(name, []);
-    scope = hooks.get(name); cursor = 0;
-    return type(props);
-  }
-  const panel = () => render("panel", registrations.get("main:starry").renderer);
+  ctx.layout.selectPanel("starry");
+  const overlay = mountWebWindow(api, registrations, select => select(ctx.layout.panelInfo.getSnapshot()), ".mP3x-q_frame");
+  const pageHooks = hookFixture(api);
+  const panel = () => {
+    const page = pageHooks.render(overlay.seat().props.children);
+    pageHooks.commit();
+    return page;
+  };
   const origin = "https://dustarry.com";
   let instance, result, preview, choices, capability;
   function fromFrame(data, source = child, from = origin) {
@@ -2485,8 +2633,10 @@ test("only the trusted live Web document can confirm its opaque selection, witho
   assert.equal(capability, "binding-v1");
   const proposal = proposalForDocument();
   ctx.selected = null;
+  panel();
   fromFrame(proposal);
   ctx.selected = "starry";
+  panel();
   fromFrame(proposal, child, "https://other.example");
   fromFrame(proposal, {});
   fromFrame({ ...proposal, sourceId: "one" });
@@ -2556,7 +2706,7 @@ test("desktop uses the supported native guest, while web keeps its iframe", () =
   const { registrations } = registerClient(api);
   for (const [id, path] of [["starry", "/"], ["starry-cluster", "/cluster"],
     ["starry-square", "/square"], ["starry-me", "/me"], ["starry-profile", "/profile"]]) {
-    const page = registrations.get(`main:${id}`).renderer();
+    const page = renderWebPage(api, registrations, id);
     assert.equal(page.props.children.some(child => child?.type === "iframe"), false);
     const native = page.props.children.at(-1);
     assert.equal(typeof native.type, "function");
@@ -2605,7 +2755,7 @@ test("desktop remembers by default, restores once, clears on logout and preserve
       react, crypto: webcrypto, indexedDB, location: host, setInterval: callback => { timer = callback; return 1; },
       Date: class extends Date { static now() { return clock; } },
     });
-    const page = registerClient(api).registrations.get("main:starry").renderer();
+    const page = renderWebPage(api, registerClient(api).registrations);
     const native = page.props.children.at(-1);
     renderingGuest = true;
     function render() { cursor = 0; refCursor = 0; effects.length = 0; return native.type(native.props); }
@@ -2744,7 +2894,7 @@ async function deviceRetryFixture(t, initialReply) {
       useEffect(effect) { if (rendering) rendering.effects.push(effect); },
     },
   });
-  const native = registerClient(api).registrations.get("main:starry").renderer().props.children.at(-1);
+  const native = renderWebPage(api, registerClient(api).registrations).props.children.at(-1);
   async function mount() {
     const owner = { states: [], refs: [], effects: [], stateCursor: 0, refCursor: 0, timer: null };
     function render() {
@@ -2922,7 +3072,7 @@ test("native guest bootstraps its lease, preserves its page during OAuth, caches
   const { registrations } = registerClient(api);
   let editionHints = 0;
   api.listeners.set("starry.device.editions-changed", () => editionHints++);
-  const component = registrations.get("main:starry").renderer().props.children.at(-1);
+  const component = renderWebPage(api, registrations).props.children.at(-1);
   active = true;
   const render = () => {
     stateIndex = 0; refIndex = 0; effects.length = 0;
@@ -3035,7 +3185,7 @@ test("native guest bootstraps its lease, preserves its page during OAuth, caches
 test("iframe declares its host and retries failed thumbnails without crossing origins", () => {
   const api = loadClient("https://starry.example/");
   const { registrations } = registerClient(api);
-  const page = registrations.get("main:starry").renderer();
+  const page = renderWebPage(api, registrations);
   const frame = page.props.children.find(child => child?.type === "iframe");
   const sent = [];
   const contentWindow = { postMessage: (message, origin) => sent.push({ message, origin }) };
@@ -3088,7 +3238,7 @@ test("the production consent component bootstraps a second lease and releases it
     scopes.get(name).effects = [];
     return element.type(element.props);
   }
-  const pageComponent = { type: registrations.get("main:starry").renderer, props: {} };
+  const pageComponent = webPageComponent(api, registrations);
   let page = render("page", pageComponent);
   const pageCleanup = scopes.get("page").effects.map(effect => effect());
   const primaryComponent = page.props.children.at(-1);
@@ -3132,8 +3282,8 @@ test("the production consent component bootstraps a second lease and releases it
 });
 
 test("the panel restores the configured webpage without receiving a gateway key", () => {
-  const { registrations } = registerClient(loadClient("https://starry.example/library"));
-  const page = registrations.get("main:starry").renderer();
+  const { api, registrations } = registerClient(loadClient("https://starry.example/library"));
+  const page = renderWebPage(api, registrations);
   const frame = page.props.children.find(child => child?.type === "iframe");
   assert.equal(frame.props.src, "https://starry.example/library");
   assert.equal(frame.props.title, "Starry");
@@ -3141,13 +3291,312 @@ test("the panel restores the configured webpage without receiving a gateway key"
   assert.equal(frame.props.sandbox.includes("allow-top-navigation"), false);
 });
 
+test("one overlay iframe survives panel/chat switches and stops retrying only after a matching navigation ack", t => {
+  const timers = new Set();
+  const api = loadClient("https://starry.example/", new Map(), null, {
+    crypto: webcrypto,
+    setInterval(callback) { timers.add(callback); return callback; },
+    clearInterval(callback) { timers.delete(callback); },
+  });
+  const { ctx, registrations } = registerClient(api);
+  const select = id => ctx.layout.selectPanel(id);
+  const panelInfo = project => project(ctx.layout.panelInfo.getSnapshot());
+  const overlay = mountWebWindow(api, registrations, panelInfo);
+  const unknown = mountWebWindow(api, registrations, panelInfo, ".unknown_frame");
+  const page = hookFixture(api);
+  t.after(() => { page.dispose(); overlay.dispose(); unknown.dispose(); });
+  assert.equal(overlay.seat(), null, "starting in chat does not mount the guest");
+  select("starry");
+  assert.equal(unknown.seat(), null, "unrecognized host frames never get a portal");
+  for (const id of ["starry", "starry-cluster", "starry-square", "starry-me", "starry-profile"]) {
+    const anchor = registrations.get(`main:${id}`).renderer();
+    assert.equal(anchor.props.className, "starry-web-main-anchor");
+    assert.equal(typeof anchor.props.children, "string", "the main fallback is a text-only diagnostic");
+    assert.match(anchor.props.children, /DSH 布局版本/);
+    assert.equal(findElement(anchor, node => node.type === "iframe" || node.type === "webview"), null);
+  }
+  function render() {
+    const seat = overlay.seat();
+    const component = seat.props.children;
+    const tree = page.render(component);
+    const iframe = findElement(tree, node => node.type === "iframe");
+    page.commit();
+    return { seat, component, iframe, tree };
+  }
+  const initial = render();
+  assert.equal(initial.seat.props.hidden, false);
+  const origin = "https://starry.example";
+  const sent = [];
+  const child = { postMessage: (message, target) => sent.push({ message, target }) };
+  initial.iframe.props.ref.current = { contentWindow: child };
+  initial.iframe.props.onLoad();
+  const instance = sent[0].message.host.instanceId;
+  function navigateMessages() {
+    sent.length = 0;
+    for (const effect of timers) effect();
+    assert.ok(sent.every(item => item.target === origin));
+    return sent.flatMap(({ message }) => message.type === "starry.host.navigate" ? [message] : []);
+  }
+  function retained(next) {
+    assert.equal(next.component.type, initial.component.type);
+    assert.equal(next.component.key, initial.component.key);
+    assert.equal(next.iframe.key, initial.iframe.key);
+    assert.equal(next.iframe.props.src, initial.iframe.props.src);
+    assert.equal(next.iframe.props.ref, initial.iframe.props.ref);
+  }
+  select("starry-cluster");
+  retained(render());
+  const cluster = navigateMessages()[0];
+  assert.equal(cluster.path, "/cluster");
+  assert.equal(cluster.hostInstance, instance);
+  select(null);
+  const hidden = render();
+  retained(hidden);
+  assert.equal(hidden.seat.props.hidden, true);
+  assert.equal(hidden.seat.props.inert, "");
+  assert.equal(hidden.component.props.active, false);
+  assert.deepEqual(navigateMessages(), []);
+  select("starry-square");
+  const squarePage = render();
+  retained(squarePage);
+  assert.equal(squarePage.seat.props.hidden, false);
+  assert.equal(squarePage.seat.props.inert, undefined);
+  const square = navigateMessages()[0];
+  assert.equal(square.path, "/square");
+  assert.equal(square.hostInstance, instance);
+  assert.notEqual(square.requestId, cluster.requestId);
+  const ack = { ...square, type: "starry.host.navigated", accepted: true };
+  function receive(data, source = child, from = origin) {
+    api.listeners.get("message")({ source, origin: from, data });
+  }
+  receive({ ...ack, hostInstance: "another-document" });
+  receive({ ...ack, requestId: cluster.requestId });
+  receive({ ...ack, path: "/cluster" });
+  receive({ ...ack, accepted: undefined });
+  receive(ack, {});
+  receive(ack, child, "https://other.example");
+  assert.equal(navigateMessages()[0].requestId, square.requestId, "invalid acks do not stop retries");
+  receive(ack);
+  assert.deepEqual(navigateMessages(), [], "matching ack stops retries");
+  select("starry-me");
+  retained(render());
+  const me = navigateMessages()[0];
+  assert.equal(me.path, "/me");
+  receive({ ...me, type: "starry.host.navigated", accepted: false });
+  assert.deepEqual(navigateMessages(), [], "an explicit refusal also stops retries");
+  assert.match(findElement(render().tree, node => node.props?.role === "alert").props.children, /网页未切换/);
+});
+
+test("native overlay retains its guest across sidebar and chat switches and rebuilds only on refresh or address change", async t => {
+  const origin = "https://starry.example";
+  const acquired = [], released = [], bootstraps = [], sent = [];
+  const polls = new Set(), guestTimeouts = new Set(), messageListeners = new Set();
+  const desktop = { protocolVersion: 1, browser: {
+    async acquire(identity) {
+      acquired.push(identity);
+      return { lease: `overlay-${acquired.length}`, partition: "approved-partition" };
+    },
+    async release(lease) { released.push(lease); },
+    onOpenRequested: () => () => {},
+  } };
+  const api = loadClient(`${origin}/`, new Map(), desktop, {
+    crypto: webcrypto,
+    setInterval(callback) { polls.add(callback); return callback; },
+    clearInterval(callback) { polls.delete(callback); },
+  });
+  const { ctx, registrations } = registerClient(api);
+  const overlay = mountWebWindow(api, registrations, select => select(ctx.layout.panelInfo.getSnapshot()));
+  const page = hookFixture(api);
+  let native, element, webview, guest;
+  function disposeNative() {
+    webview?.props.ref(null);
+    native?.dispose();
+    webview = null;
+  }
+  t.after(() => { disposeNative(); page.dispose(); overlay.dispose(); });
+  const settle = () => new Promise(resolve => setImmediate(resolve));
+  function makeGuest(blankUrl) {
+    let url = blankUrl;
+    const events = new Map();
+    const child = {
+      addEventListener: (_name, listener) => messageListeners.add(listener),
+      removeEventListener: (_name, listener) => messageListeners.delete(listener),
+      postMessage(message, target) { sent.push({ message, target }); },
+    };
+    return {
+      child, events, getURL: () => url,
+      async loadURL(destination) { bootstraps.push(destination); url = destination; },
+      addEventListener: (name, listener) => events.set(name, listener),
+      removeEventListener: name => events.delete(name),
+      executeJavaScript: async script => {
+        if (!script.includes('"type":"starry.host.navigate"')) return null;
+        return runInNewContext(script, {
+          window: child, location: { origin: new URL(url).origin },
+          setTimeout(callback) { guestTimeouts.add(callback); return callback; },
+          clearTimeout(callback) { guestTimeouts.delete(callback); },
+        });
+      },
+    };
+  }
+  async function render() {
+    const seat = overlay.seat();
+    const tree = page.render(seat.props.children);
+    page.commit();
+    const next = tree.props.children.at(-1);
+    if (!element || next.type !== element.type || next.key !== element.key) {
+      disposeNative();
+      native = hookFixture(api);
+    }
+    element = next;
+    let view = native.render(element);
+    native.commit();
+    await settle();
+    if (!webview) {
+      view = native.render(element);
+      native.commit();
+      assert.equal(view.type, "webview");
+      guest = makeGuest(view.props.src);
+      view.props.ref(guest);
+      guest.events.get("dom-ready")(); // Approved lease's about:blank bootstrap.
+      guest.events.get("dom-ready")(); // Starry's top-level document is ready.
+    }
+    webview = view;
+    await settle();
+    return { seat, tree, key: element.key, url: element.props.url, src: view.props.src,
+      lease: view.props.name, partition: view.props.partition };
+  }
+  const routes = () => sent.filter(({ message }) => message.type === "starry.host.navigate");
+  function receive(data, source = guest.child, from = origin) {
+    for (const listener of [...messageListeners]) listener({ source, origin: from, data });
+  }
+  async function poll() {
+    for (const callback of polls) callback();
+    await settle();
+  }
+  ctx.layout.selectPanel("starry");
+  const initial = await render();
+  assert.ok(initial.key, "the native guest has a reconciliation key");
+  function retained(next) {
+    for (const field of ["key", "url", "src", "lease", "partition"]) {
+      assert.equal(next[field], initial[field], `${field} does not change while switching panels`);
+    }
+    assert.equal(guest.getURL(), `${origin}/`);
+    assert.deepEqual(bootstraps, [`${origin}/`]);
+    assert.deepEqual(acquired, [`@starry/dsh-plugin:${origin}`]);
+    assert.deepEqual(released, []);
+  }
+
+  assert.equal(routes().length, 0);
+  ctx.layout.selectPanel("starry-cluster");
+  retained(await render());
+  const [{ message: cluster, target }] = routes();
+  const handshake = sent.find(({ message }) => message.type === "starry.host.connect").message;
+  assert.equal(target, origin);
+  assert.equal(cluster.version, 1);
+  assert.equal(cluster.path, "/cluster");
+  assert.equal(handshake.host.runtime, "webview");
+  assert.equal(cluster.hostInstance, `${initial.lease}-2`);
+  assert.equal(cluster.hostInstance, handshake.host.instanceId);
+  assert.match(cluster.requestId, /^[\da-f-]{36}$/i);
+  const ack = { ...cluster, type: "starry.host.navigated", accepted: true };
+  receive({ ...ack, requestId: "stale-request" });
+  receive(ack, {});
+  receive(ack, guest.child, "https://wrong.example");
+  assert.equal(guestTimeouts.size, 1, "wrong request ID, source and origin cannot finish the guest request");
+  receive({ ...ack, hostInstance: "stale-document" });
+  await settle();
+  await poll();
+  assert.equal(routes().length, 2, "wrong host instance does not complete navigation");
+  receive({ ...ack, path: "/square" });
+  await settle();
+  await poll();
+  assert.equal(routes().length, 3, "wrong path does not complete navigation");
+  assert.ok(routes().every(({ message }) => message.requestId === cluster.requestId));
+  receive(ack);
+  await settle();
+  await poll();
+  assert.equal(routes().length, 3, "matching ack stops retries");
+
+  ctx.layout.selectPanel(null);
+  const hidden = await render();
+  retained(hidden);
+  assert.equal(hidden.seat.props.hidden, true);
+  assert.equal(hidden.seat.props.inert, "");
+  await poll();
+  ctx.layout.selectPanel("starry-cluster");
+  const shown = await render();
+  retained(shown);
+  assert.equal(shown.seat.props.hidden, false);
+  assert.equal(shown.seat.props.inert, undefined);
+  await poll();
+  assert.equal(routes().length, 3, "chat and returning to the same acknowledged column send no navigation");
+
+  ctx.layout.selectPanel("starry-square");
+  retained(await render());
+  assert.equal(routes().length, 4);
+  const square = routes().at(-1).message;
+  assert.equal(square.path, "/square");
+  assert.equal(square.hostInstance, cluster.hostInstance);
+  assert.notEqual(square.requestId, cluster.requestId);
+  ctx.layout.selectPanel(null);
+  retained(await render());
+  for (const expire of guestTimeouts) { guestTimeouts.delete(expire); expire(); }
+  await settle();
+  await poll();
+  assert.equal(routes().length, 4, "hidden guests do not retry an outstanding route");
+  ctx.layout.selectPanel("starry-square");
+  retained(await render());
+  assert.equal(routes().length, 5);
+  assert.equal(routes().at(-1).message.requestId, square.requestId);
+  receive({ ...square, type: "starry.host.navigated", accepted: false });
+  await settle();
+  await poll();
+  const refused = await render();
+  assert.equal(routes().length, 5, "a matched refusal ends retries without reloading");
+  assert.match(findElement(refused.tree, node => node.props?.role === "alert").props.children, /网页未切换/);
+  retained(refused);
+
+  findElement(refused.tree, node => node.props?.children === "刷新").props.onClick();
+  const refreshed = await render();
+  assert.notEqual(refreshed.key, initial.key);
+  assert.equal(refreshed.url, `${origin}/square`);
+  assert.equal(refreshed.src, "about:blank#overlay-2");
+  assert.deepEqual(released, [initial.lease]);
+  findElement(refreshed.tree, node => node.props?.children === "刷新").props.onClick();
+  const sameUrlRefresh = await render();
+  assert.equal(sameUrlRefresh.url, refreshed.url);
+  assert.notEqual(sameUrlRefresh.key, refreshed.key, "refresh replaces the lease even when the URL is unchanged");
+  assert.equal(sameUrlRefresh.src, "about:blank#overlay-3");
+  assert.deepEqual(released, [initial.lease, refreshed.lease]);
+  findElement(sameUrlRefresh.tree, node => node.props?.children === "网页地址").props.onClick();
+  const edit = await render();
+  findElement(edit.tree, node => node.props?.id === "starry-web-url").props.onChange({ target: { value: "https://other.example/" } });
+  const draft = await render();
+  assert.equal(draft.key, sameUrlRefresh.key, "editing the draft does not replace the guest");
+  findElement(draft.tree, node => node.type === "form").props.onSubmit({ preventDefault() {} });
+  const reconfigured = await render();
+  assert.notEqual(reconfigured.key, sameUrlRefresh.key);
+  assert.equal(reconfigured.url, "https://other.example/square");
+  assert.equal(reconfigured.src, "about:blank#overlay-4");
+  const identity = `@starry/dsh-plugin:${origin}`;
+  assert.deepEqual(acquired, [identity, identity, identity, "@starry/dsh-plugin:https://other.example"]);
+  assert.deepEqual(bootstraps, [`${origin}/`, `${origin}/square`, `${origin}/square`, "https://other.example/square"]);
+  assert.deepEqual(released, [initial.lease, refreshed.lease, sameUrlRefresh.lease]);
+  assert.equal(routes().length, 5, "replacement guests open the selected route directly");
+  const activePolls = polls.size;
+  disposeNative();
+  native = null;
+  assert.deepEqual(released, [initial.lease, refreshed.lease, sameUrlRefresh.lease, reconfigured.lease]);
+  assert.equal(polls.size, activePolls - 1, "unmount stops the native guest's poll");
+});
+
 test("default and unsafe stored addresses open the online Starry site", () => {
   for (const address of [undefined,
     "javascript:alert(1)", "https://user:secret@example.com/",
     "https://example.com/?token=secret", "https://example.com/#secret",
   ]) {
-    const { registrations } = registerClient(loadClient(address));
-    const page = registrations.get("main:starry").renderer();
+    const { api, registrations } = registerClient(loadClient(address));
+    const page = renderWebPage(api, registrations);
     const frame = page.props.children.find(child => child?.type === "iframe");
     assert.equal(frame.props.src, "https://dustarry.com/");
   }
@@ -3160,21 +3609,21 @@ test("the old preview default migrates without discarding other saved addresses"
     ["http://127.0.0.1:6193/", "http://127.0.0.1:6193/", "http://127.0.0.1:6193/"],
   ]) {
     const initial = new Map([["@starry/dsh-plugin/web-url", old]]);
-    const { registrations } = registerClient(loadClient(explicit, initial));
-    const page = registrations.get("main:starry").renderer();
+    const { api, registrations } = registerClient(loadClient(explicit, initial));
+    const page = renderWebPage(api, registrations);
     assert.equal(page.props.children.at(-1).props.src, expected);
   }
 });
 
 test("three sidebar destinations use real routes and footer selects the registered profile panel", () => {
   for (const base of ["https://dustarry.com/", "http://127.0.0.1:6193/", "https://starry.example/#/"]) {
-    const { registrations, ctx } = registerClient(loadClient(base));
+    const { api, registrations, ctx } = registerClient(loadClient(base));
     for (const [id, label, route] of [
       ["starry-cluster", "星团", "/cluster"], ["starry-square", "广场", "/square"],
       ["starry-me", "我的", "/me"],
     ]) {
       assert.equal(registrations.get(`sidebar.panellist:${id}`).options.label(), label);
-      const page = registrations.get(`main:${id}`).renderer();
+      const page = renderWebPage(api, registrations, id);
       const frame = page.props.children.find(child => child?.type === "iframe");
       const url = new URL(frame.props.src);
       assert.equal(url.origin, new URL(base).origin);
@@ -3188,7 +3637,7 @@ test("three sidebar destinations use real routes and footer selects the register
     ctx.layout.selectPanel("starry-me");
     assert.equal(footer.type(footer.props).props["aria-current"], undefined,
       "leaving the profile removes selection even if the button retains focus");
-    const profile = registrations.get("main:starry-profile").renderer();
+    const profile = renderWebPage(api, registrations, "starry-profile");
     assert.equal(profile.props.children.at(-1).props.src, base + "profile");
   }
 });
@@ -3199,7 +3648,7 @@ test("avatar bytes persist, cache hits make no request, account changes and logo
   function mount() {
     const api = loadClient("https://starry.example/", storage);
     const { registrations } = registerClient(api);
-    const page = registrations.get("main:starry").renderer();
+    const page = renderWebPage(api, registrations);
     const frame = page.props.children.at(-1);
     const sent = [];
     const source = { postMessage: (message, origin) => sent.push({ message, origin }) };

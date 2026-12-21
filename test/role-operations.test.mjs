@@ -28,7 +28,17 @@ async function fixture(t) {
   const book = "30000000-0000-4000-8000-000000000001";
   const bookLocator = old.assetLocators[0].split("#")[0] + "#worldbook/" + book;
   const host = {
-    workspaceRegistry: { get: id => id === workspace.id ? workspace : undefined, list: () => workspaces,
+    workspaceRegistry: {
+      get: id => workspaces.find(item => item.id === id),
+      list: () => workspaces,
+      async create(path, _title) {
+        const existing = workspaces.find(item => item.path === path);
+        if (existing) return { id: existing.id };
+        const createdWorkspace = { id: `workspace-${workspaces.length + 1}`, path, sessionIds: [],
+          async attachSession(id) { this.sessionIds.push(id); } };
+        workspaces.push(createdWorkspace);
+        return { id: createdWorkspace.id };
+      },
       archivedSessionIds: archived,
       archiveSession: async id => { if (!archived.includes(id)) archived.push(id); },
       unarchiveSession: async id => { if (archived.includes(id)) archived.splice(archived.indexOf(id), 1); } },
@@ -46,11 +56,12 @@ async function fixture(t) {
     } },
     sessionController: {
       async create({ sessionId, workspaceId }) {
-        assert.equal(workspaceId, workspace.id);
+        const target = workspaces.find(item => item.id === workspaceId);
+        assert.ok(target, "session must belong to a registered workspace");
         const events = [];
         created.push(sessionId);
-        agents.set(sessionId, { id: sessionId, status: "idle", events, session: { snapshotEvents: () => events } });
-        await workspace.attachSession(sessionId);
+        agents.set(sessionId, { id: sessionId, status: "idle", cwd: target.path, events, session: { snapshotEvents: () => events } });
+        await target.attachSession(sessionId);
         return { sessionId };
       },
       async rename({ sessionId, title }) { agents.get(sessionId).title = title; },
@@ -88,7 +99,16 @@ async function fixture(t) {
   let editionDamaged = false;
   let onCheck;
   const device = {
-    list: async () => ({ roles: [{ id: installed.editionId, title: 'Fixed Device Role' }], next: '', pairingId: installed.pairingId }),
+    list: async () => ({ roles: [{ id: installed.editionId, title: 'Fixed Device Role' }], next: '', pairingId: installed.pairingId, clientId: client }),
+    installTarget: async () => ({ pairingId: installed.pairingId, clientId: client }),
+    async ensureCharacter(target, expected, accountId, requestKey, signal) {
+      signal.throwIfAborted();
+      assert.equal(expected, client);
+      assert.equal(accountId, '1001');
+      assert.equal(requestKey, 'c'.repeat(64));
+      if (target.editionId !== installed.editionId) throw new Error('installation denied');
+      receipts.push('checked');
+    },
     async check(role, signal) {
       signal.throwIfAborted();
       assert.equal(role.pairingId, installed.pairingId);
@@ -134,7 +154,7 @@ async function fixture(t) {
   const restart = (cloud = true) => {
     operations?.dispose();
     operations = new RoleOperations(home, "isolated-profile", host, cloud ? () => roleAdapter : undefined, error => assert.fail(String(error)),
-      undefined, () => ["预设「自定义」"], device);
+      async () => join(home, "documents"), () => ["预设「自定义」"], device);
   };
   restart();
   t.after(async () => { operations.dispose(); await rm(home, { recursive: true, force: true }); });
@@ -187,6 +207,42 @@ test("owner device action lists exact versions and writes only the durable refer
     data: { schema: 'starry.installed-role', schemaVersion: 1, ...suite.installed,
       titleAtSelection: 'Fixed Device Role', operationId: 'device-one' } }]);
   assert.equal((await suite.post({ ...intent, installed: { ...suite.installed, editionId: 'b'.repeat(64) } })).http, 409);
+});
+
+test("install-and-open opens only a checked paired edition in its dedicated role workspace", async t => {
+  const suite = await fixture(t);
+  suite.restart(false);
+  const input = { action: 'install-and-open', requestId: 'open-device', accountId: '1001',
+    editionId: suite.installed.editionId, requestKey: 'c'.repeat(64) };
+  assert.ok((await suite.post({ action: 'installed-list' })).clientId);
+  for (const bad of [{ editionId: 'bad' }, { requestId: undefined }, { requestKey: 'xyz' }, { accountId: 1001 },
+    { accountId: 'abc' }, { workspaceId: 'workspace-1' }, { clientId: 'fake' }, { credential: 'fake' }]) {
+    assert.equal((await suite.post({ ...input, ...bad })).http, 400);
+  }
+  await suite.post({ ...input, requestId: 'open-missing', editionId: 'b'.repeat(64) });
+  assert.match((await suite.settled('open-missing')).message, /installation denied/);
+  assert.equal(suite.created.length, 0);
+  const opened = await suite.post(input);
+  await suite.post(input);
+  assert.equal(opened.http, 200);
+  const committed = await suite.settled("open-device");
+  assert.equal(committed.status, "committed");
+  assert.equal(typeof committed.sessionId, "string");
+  assert.equal(suite.created.length, 1);
+  const agent = suite.agents.get(committed.sessionId);
+  assert.equal(agent.events.at(-1).data.operationId, "open-device");
+  assert.match(agent.cwd.replaceAll("\\", "/"), /\/documents\/Starry\/角色工作区\/[a-f0-9]{64}$/);
+  assert.equal(suite.receipts.filter(item => item === 'checked').length, 1);
+  for (const different of [{ accountId: '1002' }, { requestKey: 'f'.repeat(64) }, { editionId: 'b'.repeat(64) }]) {
+    assert.equal((await suite.post({ ...input, ...different })).http, 409);
+  }
+  await suite.post({ ...input, requestId: 'open-again' });
+  const again = await suite.settled("open-again");
+  assert.equal(again.status, "committed");
+  assert.equal(again.sessionId, committed.sessionId);
+  assert.equal(suite.created.length, 1);
+  suite.replaceRegistration();
+  assert.equal((await suite.post(input)).http, 409);
 });
 
 test("current role check reads the persisted version and never mutates session or reference", async t => {

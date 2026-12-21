@@ -226,7 +226,27 @@ export class DeviceRoleRuntime {
     if (selected.digest !== (await this.credential(signal, selected.pairingId)).digest) {
       throw new Error("Workspace Host pairing changed");
     }
-    return { ...page, pairingId: selected.pairingId };
+    return { ...page, pairingId: selected.pairingId, clientId: selected.clientId };
+  }
+
+  async installTarget(parent: AbortSignal) {
+    const { pairingId, clientId } = await this.credential(this.signal(parent));
+    return { pairingId, clientId };
+  }
+
+  async ensureCharacter(target: { pairingId: string; editionId: string }, clientId: string,
+    accountId: string, requestKey: string, parent: AbortSignal, installing?: () => void): Promise<void> {
+    const signal = this.signal(parent);
+    const binding = await this.authorized(signal, target.pairingId);
+    if (binding.clientId !== clientId) throw new Error("本机设备登记已更换，请重新确认");
+    if (!await binding.reader.editionReady(target.editionId, signal)) {
+      const current = await this.authorized(signal, target.pairingId, binding.digest);
+      installing?.();
+      await current.reader.installCharacter(current, accountId, target.editionId, requestKey, signal);
+      const checked = await this.authorized(signal, target.pairingId, binding.digest);
+      if (!await checked.reader.editionReady(target.editionId, signal)) throw new Error("设备库回读未找到已就绪的目标固定版");
+    }
+    if ((await this.credential(signal, target.pairingId)).digest !== binding.digest) throw new Error("设备配对已变更，请重试");
   }
 
   async prepare(editionId: string, operationId: string, parent?: AbortSignal, confirmedPairing?: string): Promise<DeviceRoleStep> {

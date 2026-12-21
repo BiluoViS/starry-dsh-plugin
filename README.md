@@ -4,7 +4,9 @@
 <h1 align="center">Starry for DeepSeek Harness</h1>
 <p align="center"><strong>English</strong> · <a href="README.zh-CN.md">简体中文</a></p>
 
-Use stock DSH. Prepare the library and read-only invitation with Starry CLI, then pair in the plugin authorization screen. In the sidebar, select an installed character and workspace. To distinguish versions with the same name, paste the complete 64-character `edition_id` returned by the CLI. Load more entries or check the pairing if there is no match. Enter credentials only in the authorization screen. Confirm creation and send the first message manually. Web pages cannot select a version or start a chat on your behalf.
+Pair the local library in the plugin authorization screen. Match the registration ID in the DSH character picker with the entry in Starry's device settings. The library owner enables reference maintenance and, for automatic installation, authorizes installation for the same signed-in account. Installation permission lasts only for the current Host process and account session.
+
+In the official Starry panel, select a character in Square or My Library, click **Open in DSH**, and confirm once. Starry acquires and installs the edition as needed, then opens the conversation without sending a message. You can also select an installed character and workspace in the sidebar and check the full `edition_id` from the CLI. Enter pairing credentials only in the authorization screen.
 
 The Starry plugin lets [DeepSeek Harness](https://github.com/deepseek-ai/deepseek-harness) start a chat from a character version installed in a paired local library. It loads the character’s settings, matches worldbook entries, and makes the character’s linked Skills available in the chat. Use the [Starry](https://dustarry.com) panel to browse and save resources.
 
