@@ -44,7 +44,7 @@ If a character cannot run, use “检查当前版本” (Check current version) 
 
 For local development, use `npm run build` and `node --test test/core-worker.test.mjs`. The plugin's HTTP envelope is covered by loopback fixtures. To run the optional real injection service test, explicitly set `STARRY_TEST_DART` and `STARRY_SERVICE_DIR` to a compatible local checkout.
 
-`npm pack` checks the HTTP client contract and the pinned CLI release. A compatible running Workspace Host is required for installed-role resolution.
+`npm pack` checks the HTTP client contract and the pinned CLI release. A compatible running, paired Workspace Host is required for installed-role resolution and Rust compilation. Full previews and actual turns cannot fall back to an offline compiler; editing and saving remain available offline.
 
 ## License
 

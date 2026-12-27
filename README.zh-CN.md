@@ -44,7 +44,7 @@ macOS/Linux 需要同批兼容的 [Starry CLI](https://github.com/BiluoViS/starr
 
 本地开发使用 `npm run build` 和 `node --test test/core-worker.test.mjs`。插件 HTTP 契约由回环夹具覆盖；如需实测注入服务，显式设置 `STARRY_TEST_DART` 和 `STARRY_SERVICE_DIR` 为兼容的本机检出版本。
 
-`npm pack` 校验 HTTP 客户端契约和当前平台固定 CLI 发行包。安装版解析需要兼容的 Workspace Host 服务。
+`npm pack` 校验 HTTP 客户端契约和当前平台固定 CLI 发行包。安装版解析与实际编译需要兼容且已配对的 Workspace Host 服务。完整预览和实际回合不降级至离线编译器，离线仍可编辑和保存。
 
 ## 许可证
 

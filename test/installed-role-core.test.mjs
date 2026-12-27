@@ -4,7 +4,12 @@ import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
 import { createServer } from 'node:http';
 import { once } from 'node:events';
-import { readFile } from 'node:fs/promises';
+import { readFile, mkdtemp, rm } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { pathToFileURL } from 'node:url';
+import { apply } from '../lib/dsh/index.js';
+import { ROLE_RECORD } from '../lib/dsh/role.js';
 import { WorkspaceEditionReader } from '../lib/dsh/workspace-edition-reader.js';
 import { loadInstalledRole } from '../lib/dsh/installed-role.js';
 import { DeviceRoleRuntime, readInstalledRole } from '../lib/dsh/device-role-runtime.js';
@@ -456,4 +461,77 @@ test('fixed compile rejects invalid output, native failure, stale pairing and ca
     response.end(JSON.stringify(compileSuccess));
   };
   await assert.rejects(runtime.compile(prepared, request), /pairing changed/);
+});
+
+// Exercise the production listeners themselves. The separate live consumer
+// fixture connects the real reader to App's native Rust endpoints.
+test('production fixed assembly rejects native failures and deselection; readiness gates continuations', async t => {
+  const home = await mkdtemp(join(tmpdir(), 'starry-compile-hook-'));
+  const seams = new Map(), cleanup = [], logs = [];
+  t.after(async () => {
+    for (const dispose of cleanup.reverse()) if (typeof dispose === 'function') await dispose();
+    await rm(home, { recursive: true, force: true });
+  });
+  const ctx = {
+    on(event, listener) { seams.set(event, listener); return () => {}; },
+    inject(names, callback) { if (names.every(name => this[name] !== undefined)) callback(this); },
+    effect(fn) { cleanup.push(fn()); },
+    logger: { info() {}, warn: value => logs.push(value), error: value => logs.push(value) },
+    baseUrl: pathToFileURL(home).href, dshHomePath: () => home,
+    credentials: { readRecord: async () => undefined, modifyRecord: assert.fail, deleteRecord: assert.fail },
+    authorization: { registerFlow: () => () => {} }, loader: {},
+  };
+  const role = { schema: 'starry.installed-role', schemaVersion: 1, pairingId: 'a'.repeat(64),
+    editionId: 'b'.repeat(64), operationId: 'test-compile', titleAtSelection: 'Ada' };
+  const events = [{ type: ROLE_RECORD, data: role }];
+  const agent = { id: 'test', session: { snapshotEvents: () => events, deriveMessages: () => [] } };
+  const message = { id: 'u', role: 'user', source: { kind: 'user' }, content: [{ type: 'text', text: 'private user text' }] };
+  t.mock.method(DeviceRoleRuntime.prototype, 'beginStep', async () => ({ role, graph: { payload: fixture().role, skills: [] } }));
+  let calls = 0;
+  t.mock.method(DeviceRoleRuntime.prototype, 'compile', async (_step, input) => {
+    if (++calls === 2) events.pop();
+    if (calls >= 3) {
+      assert.deepEqual(Object.keys(input.chat), []);
+      return { texts: input.blocks.map(block => block.kind === 'role' ? 'Rust-only captain' : ''), description: '', warnings: [] };
+    }
+    throw new Error('private user text');
+  });
+  t.mock.method(DeviceRoleRuntime.prototype, 'assertStep', async () => {});
+  const resolve = t.mock.method(DeviceRoleRuntime.prototype, 'resolve', async () => ({ entries: [] }));
+  let continuationReady = true;
+  const readiness = t.mock.method(DeviceRoleRuntime.prototype, 'assertContinuationReady', async (_step, model) => {
+    assert.equal(model, 'test');
+    if (!continuationReady) throw new Error('native_unavailable');
+  });
+  const oldFetch = globalThis.fetch;
+  let outside = 0;
+  globalThis.fetch = async () => { outside++; throw new Error('Unexpected Gateway/cloud fetch'); };
+  t.after(() => { globalThis.fetch = oldFetch; });
+  apply(ctx, { endpointFile: join(home, 'no-endpoint.json'), injectRatio: 0.7, recallMaxCandidates: 0 });
+  await new Promise(setImmediate);
+  const assemble = () => seams.get('system-prompt/assemble')({}, { agent, signal: new AbortController().signal },
+    async () => ({ variables: { model: 'test' }, sections: [] }));
+  const gate = msgs => seams.get('agent/pre-step')({ agent, messages: msgs }, async () => ({ kind: 'enter', messages: msgs }));
+  for (const turn of [1, 2]) {
+    await seams.get('agent/inbox/claimed')({ agent, message, turn });
+    assert.deepEqual((await assemble()).sections, []);
+    assert.deepEqual(await gate([message]), { kind: 'reject' });
+  }
+  assert.equal(calls, 2);
+  assert.equal(resolve.mock.callCount(), 0);
+  events.push({ type: ROLE_RECORD, data: role });
+  await seams.get('agent/inbox/claimed')({ agent, message, turn: 3 });
+  const ready = await assemble();
+  assert.equal(ready.sections[0].text, 'Rust-only captain');
+  assert.equal((await gate([message])).kind, 'enter');
+  assert.equal(resolve.mock.callCount(), 1);
+  assert.equal((await assemble()).sections[0].text, 'Rust-only captain');
+  assert.equal((await gate([])).kind, 'enter');
+  continuationReady = false;
+  assert.equal((await assemble()).sections[0].text, 'Rust-only captain');
+  assert.deepEqual(await gate([]), { kind: 'reject' });
+  assert.equal(readiness.mock.callCount(), 2);
+  assert.equal(resolve.mock.callCount(), 1);
+  assert.equal(outside, 0);
+  assert.doesNotMatch(logs.join('\n'), /private user text/);
 });

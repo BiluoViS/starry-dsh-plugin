@@ -58,6 +58,7 @@ import { inspectLastRequest, type HostReplay } from "./prompt-inspection.js";
 import { DeviceRoleRuntime, isInstalledRoleRecord, readInstalledRole, type DeviceCredentials, type DeviceRoleStep, type InstalledRoleReference } from "./device-role-runtime.js";
 import { registerWorkspacePairingAuthorization, type WorkspaceAuthorizationHost } from "./device-pairing-flow.js";
 import type { SnapshotResolveResult } from "./core-worker.js";
+import { FixedCompileError } from "./fixed-compile.js";
 import { NativeSkills } from "./native-skills.js";
 import { WebReleaseCache } from "./web-release.js";
 import { WEB_PREVIEW_ROUTE, WebPreview } from "./web-preview.js";
@@ -754,6 +755,11 @@ export function apply(ctx: Context, config: Config) {
         }, () => adapter.logger.warn("starry: 本地对话配置操作失败"), async (session, id) => {
           if (!replayHost) throw new Error("当前宿主回放服务不可用");
           return inspectLastRequest(session, id, await replayHost());
+        }, async (role, signal) => {
+          const runtime = requireDeviceRuntime();
+          const step = await runtime.beginStep(role, signal);
+          return { resource: { ...step.graph.payload.assets[0]!.content, __snapshotVersion: role.editionId },
+            compile: input => runtime.compile(step, input) };
         });
       },
     }));
@@ -940,7 +946,7 @@ export function apply(ctx: Context, config: Config) {
   // following pre-step seam. It is deleted in that seam's finally block, so it
   // never becomes a previous-step fallback or a second authority.
   const stepModels = new WeakMap<AgentLike, string>();
-  const deviceSteps = new WeakMap<AgentLike, { runtime: DeviceRoleRuntime; frozen: DeviceRoleStep;
+  const deviceSteps = new WeakMap<AgentLike, null | { runtime: DeviceRoleRuntime; frozen: DeviceRoleStep;
     selection: string; claimed: Parameters<typeof worldInfoHistory>[1]; lore?: SnapshotResolveResult;
     skillService?: NativeSkills; mountedAlways: number }>();
   const turnConfigs = new WeakMap<AbortSignal, { owner: AgentLike; selection: string;
@@ -975,6 +981,10 @@ export function apply(ctx: Context, config: Config) {
       submittedInputs.delete(agent);
       deviceSteps.delete(agent);
       stepModels.delete(agent);
+      // Remember fixed selection before any early return or await. A failing
+      // assembly may not become an ordinary turn if the role is deselected.
+      const record = lastRoleRecord(agent.session);
+      if (isInstalledRoleRecord(record)) deviceSteps.set(agent, null);
       if (!Array.isArray(result.sections)) return result;
       conversationConfig?.observeNative(agent.session, result);
       const model = typeof result.variables?.model === "string"
@@ -987,7 +997,6 @@ export function apply(ctx: Context, config: Config) {
       stepModels.set(agent, model);
       // A device reference is a separate authorization plane. If it cannot be
       // reopened, pre-step rejects the turn rather than using Gateway/OAuth.
-      const record = lastRoleRecord(agent.session);
       if (isInstalledRoleRecord(record)) {
         const role = readInstalledRole(record);
         const runtime = deviceRuntime;
@@ -1011,7 +1020,9 @@ export function apply(ctx: Context, config: Config) {
         if (!turn.state) throw new Error("本机角色预设不可用");
         const character = frozen.graph.payload.assets[0]!.content;
         const compiled = turn.compiled ??= await store.compile(turn.state.config, turn.state.defaults, character,
-          { ...turn.state.environment, chat: { ...turn.state.environment.chat, snapshot_version: role.editionId } }, false);
+          { ...turn.state.environment, chat: { ...turn.state.environment.chat, snapshot_version: role.editionId } }, false,
+          input => { assertSelected(); return runtime.compile(frozen, input); });
+        assertSelected();
         if (claimed.length) {
           if (!agent.session.deriveMessages) throw new Error("宿主未提供会话回放");
           const active = source();
@@ -1053,9 +1064,11 @@ export function apply(ctx: Context, config: Config) {
       if (text.trim()) result.sections.push({ name: "starry:character-card", text, interpolate: false });
       return result;
     } catch (error) {
-      if (agent !== undefined && isInstalledRoleRecord(lastRoleRecord(agent.session))) {
-        deviceSteps.delete(agent);
+      if (agent !== undefined && (deviceSteps.has(agent) || isInstalledRoleRecord(lastRoleRecord(agent.session)))) {
+        deviceSteps.set(agent, null);
         await nativeSkills?.remove(agent).catch(() => undefined);
+        adapter.logger.warn(error instanceof FixedCompileError ? error.message : "starry: 本机角色装配未完成，已阻止本轮请求");
+        return result;
       }
       adapter.logger.warn(`starry: card section threw: ${message(error)}; system prompt unchanged`);
       return result;
@@ -1078,14 +1091,24 @@ export function apply(ctx: Context, config: Config) {
         if (agent === undefined) return decision;
         const record = lastRoleRecord(agent.session);
         const device = deviceSteps.get(agent);
-        if (device || isInstalledRoleRecord(record)) {
+        if (device !== undefined || isInstalledRoleRecord(record)) {
           try {
             if (!device || device.runtime !== deviceRuntime || JSON.stringify(readInstalledRole(record)) !== device.selection) {
               throw new Error("已安装角色当前不可用");
             }
             await device.runtime.assertStep(device.frozen);
             if (device.skillService && device.skillService !== nativeSkills) throw new Error("本机 Skill 服务已改变");
-            if (!device.claimed.length) return decision;
+            if (!device.claimed.length) {
+              const model = stepModels.get(agent);
+              if (model === undefined) throw new Error("Fixed edition continuation lacks the step model");
+              await device.runtime.assertContinuationReady(device.frozen, model);
+              if (device.runtime !== deviceRuntime ||
+                  JSON.stringify(readInstalledRole(lastRoleRecord(agent.session))) !== device.selection ||
+                  (device.skillService && device.skillService !== nativeSkills)) {
+                throw new Error("Fixed edition continuation changed during native readiness");
+              }
+              return decision;
+            }
             const instructions = await device.skillService?.renderAlways(agent) ?? [];
             if (instructions.length !== device.mountedAlways) throw new Error("已安装角色的 Skill 已变化");
             await device.runtime.assertStep(device.frozen);
@@ -1101,7 +1124,7 @@ export function apply(ctx: Context, config: Config) {
             return { ...decision, messages: appended.messages };
           } catch (error) {
             await nativeSkills?.remove(agent).catch(() => undefined);
-            adapter.logger.warn(`starry: 本机角色回合已拒绝：${message(error)}`);
+            adapter.logger.warn(error instanceof FixedCompileError ? error.message : "starry: 本机角色回合已拒绝");
             return { kind: "reject" };
           }
         }

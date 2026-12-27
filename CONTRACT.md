@@ -9,7 +9,7 @@
 ## 0. 定位
 
 Starry = 任意 LLM 对话的中间件。DeepSeek Harness（DSH）是首个落地宿主：
-DSH 插件挂在官方 `system-prompt/assemble` 与 `agent/pre-step` 两个 waterfall 上。普通工作区把「本步新用户文本 + 已注入排除集」交给本机 Starry 服务换回**注入计划**（见 §2 / §6）；已准备的角色会话由本地不可变快照和同一 Dart 核心的 JS Worker 生成计划，
+DSH 插件挂在官方 `system-prompt/assemble` 与 `agent/pre-step` 两个 waterfall 上。普通工作区把「本步新用户文本 + 已注入排除集」交给本机 Starry 服务换回**注入计划**（见 §2 / §6）；已准备的角色会话由已配对的 Workspace Host 读取固定版，在 Rust 核心生成计划，
 再由插件把角色卡文本放进系统提示词、把世界书条目落成会话事件 —— 内容从会话日志进入模型，满足 DSH 的 model-visible ⟺ logged 约束。
 Starry 不碰真实 LLM 调用、不存对话内容。
 
@@ -115,7 +115,7 @@ Content-Type: application/json      # 仅 resolve 需要；health / bindings 无
 }
 ```
 
-**HTTP 不接收结构化历史或快照。** HTTP 只解析公开字段；额外的 `messages`、`history`、`snapshot`、`request`、`worldInfo`、`localPrompt`、`localPreset` 不参与解析结果。快照资源、按消息分隔的扫描上下文与本地预设编译输入只走私有 worker；相应的 `placement` 和 `unplaced` 不在 HTTP 响应中。私有历史由宿主拥有，不随正常 Gateway 请求发送。
+**普通 Gateway HTTP 不接收结构化历史或快照。** `/v1/injections:resolve` 只解析公开字段；额外的 `messages`、`history`、`snapshot`、`request`、`worldInfo`、`localPrompt`、`localPreset` 不参与解析结果，相应的 `placement` 和 `unplaced` 不在该公开响应中。独立快照的受认证本机入口为 `/v1/core`。安装版必须使用配对 Host 的 `POST /api/workspace/v1/library/editions/{digest}/resolve`：Host 独立重建全部固定资产，调用者不得传入资产选择。私有历史由宿主拥有，只按必要的扫描上下文传给该本机固定版入口，不随正常 Gateway 请求发送。
 
 - 字段全部可选。`characterCardId` 空/缺失 → 不返回角色卡；`worldbookIds` 空/缺失 → 不返回世界书条目；两者都空 = 空计划（`{card: null, entries: []}`），服务**不读任何资产**。
 - `characterCardId` / `worldbookIds` 中任一 id 未知 → **404**，服务**不得**回落到默认卡或默认世界书。静默替换会让「绑错了」看起来像「绑对了但没触发」。
@@ -129,7 +129,7 @@ Content-Type: application/json      # 仅 resolve 需要；health / bindings 无
 - `alreadyInjected`：已注入条目的去重排除集，元素形态 `"<book>:<uid>"`。**用 `uid`（条目身份）而不是 `key`（本次命中的关键词）** —— 同一条目被不同关键词命中会产生不同的 key，用 key 去重会重复注入同一条目。
   - Workspace/locator 形态的 `book` 是完整库限定 locator（例如 `local#worldbook/book-a` 或 `account#<hash>#worldbook/book-a`），两个库中同 ID 的世界书必须各自匹配和去重。显式 ID/文件适配器仍返回其请求的 book ID；`card:embedded` 保持原值。
   - 宿主把响应的 `book` 当不透明字符串保存并原样回传，不拆分、去库名或按 ID 归并。旧会话中已经保存的裸 ID token 不与新的 locator token 合并：它无法证明来自哪个库，升级后的下一次命中可能重新注入一次，之后按完整身份去重。
-- `alreadyInjectedContent`：可选的正文版本去重集，也是私有 worker 使用的字段。每个元素是紧凑 JSON 数组 `[book, uid, contentDigest]` **编码得到的字符串**；旧正文未知时摘要为 `null`，只排除同 book / uid。有此字段时（包括空数组）替代 `alreadyInjected`；每条仍返回的条目带 `contentDigest`。两种去重都发生在匹配和预算准入之后，不改变绑定、资料库访问权限或准入集合；被去重的条目不让出额度。
+- `alreadyInjectedContent`：可选的正文版本去重集，也是固定版本机 resolve 使用的字段。每个元素是紧凑 JSON 数组 `[book, uid, contentDigest]` **编码得到的字符串**；旧正文未知时摘要为 `null`，只排除同 book / uid。有此字段时（包括空数组）替代 `alreadyInjected`；每条仍返回的条目带 `contentDigest`。两种去重都发生在匹配和预算准入之后，不改变绑定、资料库访问权限或准入集合；被去重的条目不让出额度。
 - `budget` 可选 [two-way]：见 §3.5。缺失（其他宿主）→ 核心宽松处理，不裁注入。
 
 **请求体形态错误（类型不符、非 JSON、非对象、缺 body）→ 400，不是 500。** 空 body 也是 400 而不是「空请求」：200 + 空计划会和「什么都没绑」完全无法区分，把调用方的 bug 伪装成一个看起来合理的成功。
@@ -148,7 +148,7 @@ Content-Type: application/json      # 仅 resolve 需要；health / bindings 无
 - 所有者在宿主工具栏为当前窗口、profile 连接和精确 origin 启用网页选版后，当前嵌入页可在设备安装确认后发起限时 `starry.role-update.offer`。当前所有者窗格、文档和原配对均须匹配；普通网址配置、外部页面、同宿主 origin 和过期选择不能发起换版。网页只收到有限的显示字段和不透明选择码；无法指定原生会话 ID 或换用另一安装对象。宿主在展示、预览和确认前挑战原页面；服务端保存预览时的原绑定及本机登记，提交时复核原绑定、登记及空闲状态，复用引用保护和持久回执。网页确认后不重复选择，同一操作可查回执或重试。
 - 提议的 `expiresAt` 只限制宿主接受提议和核对配对；接受后仍有流程时限，整次操作最迟在 `expiresAt` 后八分钟结束。网页的单步超时也受这个总时限约束。超时取消未确认的预览；已提交的操作保留持久回执。
 - 旧角色记录用于侧栏、只读历史及手选恢复；未选固定版之前，宿主拒绝模型回合，不拿 Gateway 默认资源代替。新装载的生产适配器不挂载旧角色 OAuth、云快照/租约运行时、旧 source/selection 路由。旧网页即使发送缓存中的角色启动消息也不能创建会话；网页登录、个人中心和设备登录恢复独立保留，仍见主应用的 `docs/contracts/host-presentation-v1.md`。
-- 每步重新核验配对与安装版本。Host 使用同一个 Dart 校验器读取正式交付、本地 formal 或 durable 固定图，经 `GET /api/workspace/v1/library/editions/{digest}/role` 返回 `starry.edition-role.v1`；只包含所选角色、启用的固定世界书、Skill 和背景字节描述。原正文总量或投影超过 32 MiB 即不可供 DSH 运行，资料库可独立保留完整版本。私有 Dart worker 本机组装；坏图、失效配对或必需 Skill 不可用时拒绝，不回退默认。用户条目用书/UID 和正文摘要去重，原生 Skill 覆盖范围仍取当前会话的工具权限。
+- 每步重新核验配对与安装版本。Host 使用同一个 Dart 校验器读取正式交付、本地 formal 或 durable 固定图，经 `GET /api/workspace/v1/library/editions/{digest}/role` 返回 `starry.edition-role.v1`；只包含所选角色、启用的固定世界书、Skill 和背景字节描述。原正文总量或投影超过 32 MiB 即不可供 DSH 运行，资料库可独立保留完整版本。固定版由配对 Host 的 Rust 接口解析和编译；坏图、失效配对、编译失败或必需 Skill 不可用时拒绝，不回退本地编辑器、Gateway 或默认选择。用户条目用书/UID 和正文摘要去重，原生 Skill 覆盖范围仍取当前会话的工具权限。
 - `GET /api/starry.role-background?session=…` 是 owner-only，按会话固定版从同一已配对 Host 读取原始背景字节。重新核对会话与引用、长度、摘要和图片类型，授权不可用时不显示旧图。不请求源卡封面，也不读取旧 OAuth 缓存；背景显示偏好仍按会话隔离，隐藏或离开时释放数据。
 - 侧栏按设备配对及版本摘要分组，使用真实宿主会话投影，不因标题相同混组。置顶、归档、恢复、重命名和分支通过宿主菜单进行。普通工作区快照与角色侧栏分区展示，不改变本机工作区成员关系。未准备的旧角色在「对话配置 → 角色版本」手选固定版；浏览、预览和确认不触发云端授权。
 
@@ -452,7 +452,7 @@ fail-open 的代价是**用户看不到任何反馈** —— 这正是 `GET /v1/
 **没有「还原」这一步** —— 宿主不把内容塞回请求对象，而是：
 
 - 普通 Gateway 会话仍使用 `starry:character-card`，`sanitizeCardText` 处理卡占位符；扁平 `entries` 作为 `source.kind = "starry"` 的 `user/message` 插在本批最后一条消息之前。
-- 角色会话以私有 Dart worker 从宿主当前回放面取真实用户、模型正文和本轮已领取的用户输入；合成注入、运行上下文、工具和仅包含工具调用的模型消息不参与历史扫描。条目深度优先于书深度，零表示不扫历史；其他来源只在条目显式选用时读取。历史与匹配结果留在本机。
+- 角色会话由宿主当前回放面取真实用户、模型正文和本轮已领取的用户输入，仅在固定版本机 resolve 中传递所需扫描上下文；合成注入、运行上下文、工具和仅包含工具调用的模型消息不参与历史扫描。条目深度优先于书深度，零表示不扫历史；其他来源只在条目显式选用时读取。历史与匹配结果留在本机。
 - 世界书结果保留 `role`、`position` 和适用的 `depth` / `outlet`。`system` 的角色前后条目夹在预设两侧，共用单个 `starry:conversation-preset`，使用 `interpolate: false` 并随宿主系统提示记录。如果匹配到 `atDepth` 的 `user` 条目，深度 0 在最后一条真实用户输入后，深度 1 在该输入前；更深处只有落在本批中才可投递。该深度定义的是写入时的位置，后续由宿主按原事件回放。工具续步复用本回合已选系统内容，不重复写入用户条目。
 - `user` 条目使用 UUID，来源记 `book` / `uid` / `entryKey` 与正文摘要；去重读原始日志，避免重复发送已写入的条目。以前按 `user` 写入且正文相同的条目保留历史位置。其他角色与位置匹配后列为未投递，且不占用注入额度。宿主只接收真实模型产生的 `assistant/message`；插件不伪造回复，不修改历史或 `llm/stream`。
 
@@ -467,7 +467,7 @@ fail-open 的代价是**用户看不到任何反馈** —— 这正是 `GET /v1/
 之前选用这三份旧预设作为新会话默认值时，改用七段版「自然聊天」。其他自定义默认值继续生效。
 保存接口返回已写入的配置和修订号。变量与分段状态独立刷新，预览失败不改变保存结果。
 现有角色授权成功后才加入配置系统段。同一宿主回合信号内冻结已应用版本和默认变量，
-预览与正式组装复用本地 Dart worker。正则只处理角色核心以外的预设分段、失败时保留之前的结果；
+固定版完整预览与正式组装复用同一个配对 Host `POST /api/workspace/v1/library/editions/{digest}/compile` Rust 接口。该入口仅接受 `editionRead` 授权，Host 独立读取固定角色正文；DSH 只提交当前预设、直接引用的最小会话字段/变量、用户人设、正则及冻结时钟。正则不处理角色核心；正式编译失败拒绝本轮，不发送降级或部分结果。离线编辑和正则试跑可用本地适配层，但不替代完整预览。
 变量读取由会话值优先（含空值），不执行写入宏。世界书正文按原文处理。
 预览与变量目录只从所选本机版本读取角色字段，不跨版本读取云端角色卡。
 
@@ -475,7 +475,7 @@ fail-open 的代价是**用户看不到任何反馈** —— 这正是 `GET /v1/
 角色卡系统提示、深度提示、重要指令及自定义文本。角色核心必须启用且保留
 `{{char.name}}`、`{{char.description}}`、`{{char.personality}}`，界面不可删除或停用。
 其他分段可以独立停用、编辑模板及排序；未选人设或对应角色材料为空时不发送。
-展开和正则处理后，Dart 返回有角色与位置的 `messages[]`。示例按可辨认的说话者拆成独立轮次，深度角色提示保留角色和深度，重要指令保留在历史后。官方宿主只将可投递的历史前 `system` 内容合并到同一 Starry 系统段；其他分段在当前配置预览标记未投递，不转换为系统文字。
+Rust 返回已编译的分段正文，本地结构适配层再生成带角色与位置的 `messages[]`。示例按可辨认的说话者拆成独立轮次，深度角色提示保留角色和深度，重要指令保留在历史后。官方宿主只将可投递的历史前 `system` 内容合并到同一 Starry 系统段；其他分段在当前配置预览标记未投递，不转换为系统文字。
 旧式无版本预设按原顺序保留全部作者分段，并补齐材料分段；应用或另存时写为 V1。
 「自然聊天」的角色材料按作者模板在分段内展开；其余四套内置预设保留原作者分段，并按上述规则补齐独立材料分段。
 预设不保存原生 Agent 内容。「系统提示组装」按本次启动最近一次接缝观测的顺序，
@@ -491,7 +491,7 @@ Starry 预设默认展开；折叠只影响显示。原生行可查看、复制�
 尚无模型请求或回放失败分别显示空态或具体错误；原生 complete prompt 对
 插件内容的覆盖以实际请求为准，不把接缝观测当作最终发送证明。
 
-变量目录与解析定义统一位于 Dart 核心的 `local_prompt_variables.dart`，客户端不另维护支持列表。
+离线变量目录由 DSH 本地编辑适配层展示。固定版正式编译仅支持 Rust 窄契约允许的直接角色字段及会话引用；无权读取完整会话 ID、历史或变量值，未引用字段不得跨配对边界传送。完整预览不可用时保留本地草稿，不降级编译。
 每个角色字段可用 `{{char.字段名}}` 独立读取；列表与对象整体输出 JSON，子项使用点路径
 （数组从 0 开始），如 `{{char.alternate_greetings.0}}`、`{{char.depth_prompt.text}}`。
 既有 `{{char}}`、`{{description}}`、`{{first_mes}}` 等别名仍指向对应字段。
@@ -520,7 +520,7 @@ Starry 预设默认展开；折叠只影响显示。原生行可查看、复制�
 |---|---|---|---|---|
 | 1 | 普通用户 | `injectRatio`（滑块） | DSH 设置界面 → Starry 插件（schema 自动渲染表单） | 0.7 |
 | 2 | 极客用户 | `thresholdRatio` / `retainRatio`（及 `modelPolicies` 按模型覆盖） | `~/.dsh/profiles/<name>/cordis.patch.yml`（或 `--patch` 叠加层） | 0.8 / 0.16 |
-| 3 | 开发者 | 注入优先级、世界书激活、裁剪策略 | Starry Dart 核心代码 | — |
+| 3 | 开发者 | 注入优先级、世界书激活、裁剪策略 | Starry Rust 解析核心 | — |
 
 - 分层是架构的自然产物，不是额外设计：插件只做薄壳（发现文件 + 调 `/v1/injections:resolve` + 落进宿主自己的持久通道），设置 UI 由配置 schema 自动生成；DSH 压缩参数是现有插件配置；深度定制在核心
 - 不设计"自适应联动"（Starry 自动触发 DSH 压缩）——两个系统的耦合点不做自动化，旋钮留在人手里，机制保持无状态
@@ -528,7 +528,7 @@ Starry 预设默认展开；折叠只影响显示。原生行可查看、复制�
 
 ## 10. 发布基线
 
-- 装配核心是 Dart 纯函数，不碰网络、key 或宿主会话；服务层只提供资产与 HTTP 外壳。
+- 解析核心是 Rust 纯函数，不碰网络、key 或宿主会话；服务层只提供资产与 HTTP 外壳。
 - Starry Gateway 管理普通工作区绑定；角色会话选择由 V1 会话记录管理，本地快照使用现有账号 API 核验，不回退工作区。DSH 使用宿主在本步 prompt assembly 捕获的可信 `model`，不迁移旧绑定键，也不猜默认模型或复用上一轮模型。
 - `system-prompt/assemble` 注入可投递的角色预设及系统世界书；`agent/pre-step` 将可投递的用户世界书写入宿主持久通道。
 - 角色绑定 Skill 使用绑定内的固定 `skill_snapshot` 与配置，不能换成独立 Skill 最新版。包内保存完整原文件；原生资源目录仅写入本轮可用文件，并校验清单与字节。路径只允许安全相对路径。

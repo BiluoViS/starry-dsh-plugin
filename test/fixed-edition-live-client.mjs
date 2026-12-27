@@ -2,6 +2,11 @@
 // ticket on stdin. No real profile, credential file or public service is used.
 import assert from 'node:assert/strict';
 import { DeviceRoleRuntime } from '../lib/dsh/device-role-runtime.js';
+import { ConversationConfig } from '../lib/dsh/conversation-config.js';
+import { ROLE_RECORD } from '../lib/dsh/role.js';
+import { mkdtemp, rm } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 
 const chunks = [];
 for await (const chunk of process.stdin) chunks.push(chunk);
@@ -29,6 +34,32 @@ try {
     blocks: [{ kind: 'role', text: '{{char}}' }], user: 'Reader', description: '',
     variables: {}, chat: {}, rules: [], now: '2026-12-27T00:00:00.000Z',
   }), /Invalid installed role step/);
+  const home = await mkdtemp(join(tmpdir(), 'starry-cross-repo-config-'));
+  const store = new ConversationConfig(home, home);
+  try {
+    const resource = { ...step.graph.payload.assets[0].content, __snapshotVersion: edition };
+    const session = { snapshotEvents: () => [{ type: ROLE_RECORD, data: step.role }], deriveMessages: () => [] };
+    const state = store.runtime(step.role, 'fixture', session);
+    const actual = await store.compile(state.config, state.defaults, resource,
+      { ...state.environment, chat: { ...state.environment.chat, snapshot_version: edition } }, false,
+      input => runtime.compile(step, input));
+    assert.match(actual.systemText, /Keeper/);
+    assert.match(actual.systemText, /A fixed sea keeper/);
+    const view = store.view(step.role, 'fixture');
+    const makePreview = () => new Request('https://dsh.example/api/starry.conversation-config?session=fixture', {
+      method: 'POST', headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ action: 'preview', selection: view.selection }),
+    });
+    const open = async () => ({ resource, compile: input => runtime.compile(step, input) });
+    const read = async () => resource;
+    assert.equal((await store.serve(makePreview(), () => session, read)).status, 503);
+    const preview = await store.serve(makePreview(), () => session, read, undefined, undefined, open);
+    assert.equal(preview.status, 200);
+    assert.match((await preview.json()).systemText, /A fixed sea keeper/);
+  } finally {
+    store.dispose();
+    await rm(home, { recursive: true, force: true });
+  }
   process.stdout.write('Actual DSH fixed-edition resolve and compile passed.\n');
 } finally {
   runtime.dispose();
