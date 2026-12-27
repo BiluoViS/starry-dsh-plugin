@@ -1,10 +1,5 @@
-/**
- * @starry/dsh-plugin — browser half.
- *
- * Registers Starry in the sidebar and renders its webpage in the main panel.
- * Contributes the Starry row configuration in the native plugin manager.
- * Binding selection belongs exclusively to Starry Gateway.
- * Written as a plain CJS module for DSH's `window.__ModuleLoader__`; no build step.
+/** Generated from src/browser/index.cjs by scripts/build-browser.mjs.
+ * Do not edit this artifact; npm run build regenerates the DSH host entry.
  */
 window.__ModuleLoader__.load({
   id: "@starry/dsh-plugin",

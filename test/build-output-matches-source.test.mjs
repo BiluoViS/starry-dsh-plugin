@@ -23,6 +23,8 @@
  * bytes can establish that.
  */
 import { test } from "node:test";
+import { runInNewContext } from "node:vm";
+import { renderBrowserBundle, verifyBrowserBundle } from "../scripts/build-browser.mjs";
 import assert from "node:assert/strict";
 
 import { execFileSync } from "node:child_process";
@@ -95,5 +97,46 @@ test("lib/ is exactly what the current src/ compiles to", () => {
     );
   } finally {
     rmSync(scratch, { recursive: true, force: true });
+  }
+});
+
+
+test("browser client is a fresh deterministic artifact of the single CJS module", () => {
+  const source = readFileSync(join(repoRoot, "src/browser/index.cjs"), "utf8");
+  const actual = readFileSync(join(repoRoot, "client/index.js"));
+  verifyBrowserBundle(source, actual);
+  assert.equal(renderBrowserBundle(source), renderBrowserBundle(source));
+  assert.throws(() => verifyBrowserBundle(source, Buffer.concat([actual, Buffer.from("// drift")])),
+    /stale/);
+});
+
+test("browser generator preserves the DSH factory host require and API", () => {
+  const sample = '    module.exports = { host: require("react") };\n';
+  let loaded;
+  runInNewContext(renderBrowserBundle(sample), {
+    window: { __ModuleLoader__: { load: entry => { loaded = entry; } } },
+  });
+  assert.equal(loaded.id, "@starry/dsh-plugin");
+  const marker = {};
+  const api = loaded.factory(name => {
+    assert.equal(name, "react");
+    return marker;
+  });
+  assert.equal(api.host, marker);
+  assert.throws(() => renderBrowserBundle('    module.exports = require("./local.js");\n'),
+    /local requires/);
+});
+
+test("browser dependency gate parses actual require calls and disallows a local module graph", () => {
+  assert.doesNotThrow(() => renderBrowserBundle('    // require("../just-a-comment");\n    module.exports = { host: require("@deepseek-ai/dsh-client-ui-primitives"), react: require("react/jsx-runtime") };\n'));
+  for (const expression of [
+    'require("../local.js")', 'require("/absolute/local.js")', 'require("C:/local.js")',
+    'require("file:///local.js")', 'require("react/../local.js")', 'require("\\x2e/local.js")',
+    'require("./" + name)', 'require(`react${name}`)', 'require(name)',
+    'module.require("react")', 'globalThis["require"]("react")',
+    '(() => { const alias = require; return alias("./local.js"); })()', 'import("./local.js")',
+    'window["__ModuleLoader__"]["load"]({})',
+  ]) {
+    assert.throws(() => renderBrowserBundle(`    module.exports = ${expression};\n`), /local requires/, expression);
   }
 });

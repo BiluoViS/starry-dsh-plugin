@@ -56,7 +56,8 @@
     }
   },
   "scripts": {
-    "build": "node scripts/clean-generated.mjs && tsc -p tsconfig.json",
+    "build": "node scripts/clean-generated.mjs && tsc -p tsconfig.json && node scripts/build-browser.mjs",
+    "verify:browser": "node scripts/build-browser.mjs --check",
     "pretest": "npm run build && node scripts/lint.mjs && node scripts/lint.mjs --self-test",
     "lint": "node scripts/lint.mjs",
     "lint:selftest": "node scripts/lint.mjs --self-test",
