@@ -131,12 +131,12 @@ test('cold runtime resumes registration and refreshes expired grants without rep
   const binding = { ...config, workspaceRoot: process.cwd() };
   let located = config;
   const locate = async () => located;
-  const first = new DeviceRoleRuntime('dsh-profile', credentials, undefined, locate);
+  const first = new DeviceRoleRuntime('dsh-profile', credentials, locate);
   const { pairingId } = await first.pair(binding, 'test-one-time');
   const stored = entries.get(first.credentialKey);
   assert.deepEqual(stored.payload, { schemaVersion: 1, host: binding, ...registration });
   first.dispose();
-  const cold = new DeviceRoleRuntime('dsh-profile', credentials, undefined, locate);
+  const cold = new DeviceRoleRuntime('dsh-profile', credentials, locate);
   t.after(() => cold.dispose());
   const renewals = () => calls.filter(([url]) => url.endsWith('/local-clients/renew')).length;
   switches.page = { items: [], next_cursor: '' };

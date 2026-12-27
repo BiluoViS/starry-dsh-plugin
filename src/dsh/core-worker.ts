@@ -23,6 +23,21 @@ function validPlacement(value: WorldInfoPlacement | undefined): boolean {
     (value.outlet === undefined || (value.position === "outlet" && typeof value.outlet === "string"));
 }
 
+export function validateSnapshotResolveResult(value: unknown, requirePlacement: boolean): SnapshotResolveResult {
+  const result = value as SnapshotResolveResult;
+  if (typeof result !== "object" || result === null || !Array.isArray(result.entries) ||
+      (result.card !== null && (typeof result.card?.name !== "string" || typeof result.card?.systemText !== "string")) ||
+      result.entries.some(entry => typeof entry?.book !== "string" || typeof entry.uid !== "string" ||
+        typeof entry.content !== "string" || (entry.key !== undefined && typeof entry.key !== "string") ||
+        !Number.isInteger(entry.insertionOrder) || (requirePlacement && !validPlacement(entry.placement))) ||
+      (result.unplaced !== undefined && (!Array.isArray(result.unplaced) ||
+        result.unplaced.some(entry => typeof entry?.book !== "string" || typeof entry.uid !== "string" ||
+          !validPlacement(entry.placement))))) {
+    throw new Error("Starry core returned invalid output");
+  }
+  return result;
+}
+
 export type SnapshotPayload = {
   schemaVersion: 1;
   assets: { locator: string; content: Record<string, unknown> }[];
@@ -60,18 +75,7 @@ export class InjectionCoreWorker {
   ) {}
 
   async resolve(snapshot: SnapshotPayload, request: ResolveInjectionsRequest, worldInfo?: WorldInfoContext): Promise<SnapshotResolveResult> {
-    const result = await this.call({ snapshot, request, worldInfo }) as SnapshotResolveResult;
-    if (typeof result !== "object" || result === null || !Array.isArray(result.entries) ||
-        (result.card !== null && (typeof result.card?.name !== "string" || typeof result.card?.systemText !== "string")) ||
-        result.entries.some(entry => typeof entry?.book !== "string" || typeof entry.uid !== "string" ||
-          typeof entry.content !== "string" || (entry.key !== undefined && typeof entry.key !== "string") ||
-          !Number.isInteger(entry.insertionOrder) || (worldInfo !== undefined && !validPlacement(entry.placement))) ||
-        (result.unplaced !== undefined && (!Array.isArray(result.unplaced) ||
-          result.unplaced.some(entry => typeof entry?.book !== "string" || typeof entry.uid !== "string" ||
-            !validPlacement(entry.placement))))) {
-      throw new Error("Starry core returned invalid output");
-    }
-    return result;
+    return validateSnapshotResolveResult(await this.call({ snapshot, request, worldInfo }), worldInfo !== undefined);
   }
 
   async preset(localPreset: { blocks: { kind: string; text: string; role?: PromptRole }[];

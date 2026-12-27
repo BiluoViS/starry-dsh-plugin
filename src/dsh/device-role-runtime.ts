@@ -1,5 +1,6 @@
 import { createHash } from "node:crypto";
-import { InjectionCoreWorker, type WorldInfoContext } from "./core-worker.js";
+import type { WorldInfoContext } from "./core-worker.js";
+import type { FixedCompileInput } from "./fixed-compile.js";
 import { loadInstalledRole, type InstalledRoleGraph } from "./installed-role.js";
 import { discoverEditionHost, normalizeEditionBinding, type EditionHostBinding } from "./device-host-discovery.js";
 import { EditionGrantRejected, EditionHostChanged, EditionHostUnavailable, isEditionRegistration, WorkspaceEditionReader } from "./workspace-edition-reader.js";
@@ -64,14 +65,11 @@ export class DeviceRoleRuntime {
   #stepRecords = new WeakMap<DeviceRoleStep, string>();
   readonly #profileId: string;
   readonly #credentials: DeviceCredentials;
-  readonly #core: InjectionCoreWorker;
   readonly #discover: typeof discoverEditionHost;
 
-  constructor(profileId: string, credentials: DeviceCredentials, core = new InjectionCoreWorker(),
-    discover = discoverEditionHost) {
+  constructor(profileId: string, credentials: DeviceCredentials, discover = discoverEditionHost) {
     this.#profileId = profileId;
     this.#credentials = credentials;
-    this.#core = core;
     this.#discover = discover;
     this.credentialKey = `starry/workspace-device-${fingerprint(profileId)}`;
   }
@@ -239,7 +237,7 @@ export class DeviceRoleRuntime {
   }
 
   private async freeze(role: InstalledRoleReference, graph: InstalledRoleGraph, signal: AbortSignal, credentialDigest: string) {
-    const step = { role, graph, signal };
+    const step = Object.freeze({ role: Object.freeze(role), graph, signal });
     this.#stepRecords.set(step, credentialDigest);
     await this.assertStep(step);
     return step;
@@ -264,17 +262,35 @@ export class DeviceRoleRuntime {
     return { bytes, hash: item.sha };
   }
 
-  async resolve(step: DeviceRoleStep, request: Omit<ResolveInjectionsRequest, "assetLocators">, worldInfo?: WorldInfoContext) {
-    await this.assertStep(step);
-    const result = await this.#core.resolve(step.graph.payload, { ...request, assetLocators: step.graph.assetLocators }, worldInfo);
+  async compile(step: DeviceRoleStep, input: FixedCompileInput) {
+    step.signal.throwIfAborted();
+    const expected = this.#stepRecords.get(step);
+    if (!expected) throw new Error("Invalid installed role step");
+    const binding = await this.authorized(step.signal, step.role.pairingId, expected);
+    const result = await binding.reader.compile(step.role.editionId, input, step.signal);
     await this.assertStep(step);
     return result;
+  }
+
+  async resolve(step: DeviceRoleStep, request: Omit<ResolveInjectionsRequest, "assetLocators">, worldInfo?: WorldInfoContext) {
+    step.signal.throwIfAborted();
+    const expected = this.#stepRecords.get(step);
+    if (!expected) throw new Error("Invalid installed role step");
+    const binding = await this.authorized(step.signal, step.role.pairingId, expected);
+    const result = await binding.reader.resolve(step.role.editionId, request, worldInfo, step.signal);
+    await this.assertStep(step);
+    return result;
+  }
+
+  async assertContinuationReady(step: DeviceRoleStep, model: string): Promise<void> {
+    // No new user event was claimed. Ask only for this fixed edition and
+    // current model, then discard matches; never re-inject a previous claim.
+    await this.resolve(step, { model });
   }
 
   dispose(): void {
     this.#closed = true;
     this.#authorized = undefined;
     this.#active.abort(new Error("Device role runtime stopped"));
-    this.#core.reset();
   }
 }
