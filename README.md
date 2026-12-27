@@ -10,7 +10,7 @@ Role Skills can supply hosted additions separately from their standalone charact
 
 ## Install
 
-To build the package from source, use Git, Node.js 22 or later, and Dart 3.9.2 or later. Clone this repository. The build fetches the four Dart packages at the fixed Git commits in [`core-source.json`](core-source.json) into `.dart_tool/`, resolves dependencies, and compiles the bundled core.
+To build the package from source, use Git and Node.js 22 or later. Clone this repository and build its TypeScript sources; it does not bundle a Dart compiler.
 
 Build the package:
 
@@ -42,9 +42,9 @@ If a character cannot run, use “检查当前版本” (Check current version) 
 
 ## Development
 
-For local development, place the four Dart repositories alongside this repository with consistent sibling `path` dependencies. Run `npm run build -- --source ../starry_injection_service`, then `node --test "test/*.test.mjs"` to test that local build. Its manifest records source and lockfile hashes and rejects source changes during compilation. `npm test` and `npm pack` rebuild from the fixed Git sources; a local manifest cannot pass release verification.
+For local development, use `npm run build` and `node --test test/core-worker.test.mjs`. The plugin's HTTP envelope is covered by loopback fixtures. To run the optional real injection service test, explicitly set `STARRY_TEST_DART` and `STARRY_SERVICE_DIR` to a compatible local checkout.
 
-When updating the core, publish entities → compiler/codec → service in order, updating downstream dependency refs at each step. Then update this repository's `core-source.json` to the published commits. `npm pack` verifies that source graph, resolves a fixed character and worldbook through the bundled Worker, and checks that incomplete or mismatched edition requests are rejected. It also checks the pinned CLI release for the current platform in a temporary install directory.
+`npm pack` checks the HTTP client contract and the pinned CLI release. A compatible running Workspace Host is required for installed-role resolution.
 
 ## License
 

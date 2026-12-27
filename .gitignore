@@ -5,8 +5,6 @@ node_modules/
 # (tsconfig.json: rootDir=src, outDir=lib, declaration=true).
 # Never edit lib/** by hand -- it is overwritten on every build.
 lib/
-core/
-.dart_tool/
 
 # Logs / scratch
 *.log

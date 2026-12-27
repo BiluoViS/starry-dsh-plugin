@@ -1,9 +1,9 @@
 import { Worker } from "node:worker_threads";
+import { EndpointDiscovery, type DiscoveredEndpoint } from "../client/index.js";
 import type { ResolveInjectionsRequest, ResolveInjectionsResult, ResolvedEntry } from "../client/index.js";
+import { expandLocalPreset, expandLocalPrompt, type LocalPromptResult, type PresetMessage, type PromptRole } from "./local-prompt.js";
 
-export type PromptRole = "system" | "user" | "assistant";
-export type PresetMessage = { blockIndex: number; role: PromptRole; text: string;
-  position: "beforeHistory" | "atDepth" | "afterHistory"; depth?: number };
+export type { PromptRole, PresetMessage, LocalPromptResult, PromptVariable } from "./local-prompt.js";
 export type WorldInfoPlacement = { role: PromptRole;
   position: "before" | "after" | "atDepth" | "anTop" | "anBottom" | "emTop" | "emBottom" | "outlet";
   depth?: number; outlet?: string };
@@ -43,36 +43,43 @@ export type SnapshotPayload = {
   assets: { locator: string; content: Record<string, unknown> }[];
 } & ({ accountId: string; editionId?: never } | { editionId: string; accountId?: never });
 
-export interface LocalPromptResult {
-  texts: string[];
-  warnings: string[];
-  variables?: PromptVariable[];
+/** Endpoint the running injection service publishes in its discovery file. */
+export type CoreEndpoint = Pick<DiscoveredEndpoint, "baseUrl" | "apiKey">;
+export type CoreEndpointSource = () => CoreEndpoint | null;
+export interface InjectionCoreOptions {
+  timeoutMs?: number;
+  endpoint?: CoreEndpointSource;
+  fetchImpl?: typeof fetch;
 }
 
-export interface PromptVariable {
-  name: string;
-  macro: string;
-  label: string;
-  group: string;
-  description: string;
-  value: string;
-  status: "available" | "empty" | "unavailable" | "dynamic";
-  aliases: string[];
-}
+export const CORE_PATH = "/v1/core";
 
+/**
+ * Standalone snapshot resolution uses POST /v1/core. Local editor operations
+ * use the TypeScript helpers. Installed editions resolve and compile through
+ * WorkspaceEditionReader on their paired Host.
+ */
 export class InjectionCoreWorker {
-  private worker: Worker | undefined;
-  private sequence = 0;
-  private pending = new Map<number, {
-    resolve: (result: unknown) => void;
-    reject: (error: Error) => void;
-    timer: ReturnType<typeof setTimeout>;
-  }>();
+  /** Test seam: overrides discovery for every worker created afterwards. */
+  static defaultEndpoint: CoreEndpointSource | null = null;
 
-  constructor(
-    private readonly timeoutMs = 2_000,
-    private readonly workerUrl = new URL("./core-worker-thread.js", import.meta.url),
-  ) {}
+  private readonly timeoutMs: number;
+  private readonly endpoint: CoreEndpointSource;
+  private readonly fetchImpl: typeof fetch;
+  private readonly discovery = new EndpointDiscovery();
+  private readonly regexWorkers = new Set<Worker>();
+
+  constructor(options: InjectionCoreOptions | number = {}) {
+    if (typeof options === "number") {
+      this.timeoutMs = options;
+      this.endpoint = () => InjectionCoreWorker.defaultEndpoint?.() ?? this.discovery.discover();
+      this.fetchImpl = fetch;
+    } else {
+      this.timeoutMs = options.timeoutMs ?? 2_000;
+      this.endpoint = options.endpoint ?? (() => InjectionCoreWorker.defaultEndpoint?.() ?? this.discovery.discover());
+      this.fetchImpl = options.fetchImpl ?? fetch;
+    }
+  }
 
   async resolve(snapshot: SnapshotPayload, request: ResolveInjectionsRequest, worldInfo?: WorldInfoContext): Promise<SnapshotResolveResult> {
     return validateSnapshotResolveResult(await this.call({ snapshot, request, worldInfo }), worldInfo !== undefined);
@@ -80,7 +87,7 @@ export class InjectionCoreWorker {
 
   async preset(localPreset: { blocks: { kind: string; text: string; role?: PromptRole }[];
     character: string; user: string; depthPrompt?: Record<string, unknown> }) {
-    const result = await this.call({ localPreset }) as { messages: PresetMessage[]; unparsed: number[] };
+    const result = expandLocalPreset(localPreset as unknown as Record<string, unknown>) as { messages: PresetMessage[]; unparsed: number[] };
     const index = (value: number) => Number.isInteger(value) && value >= 0 && value < localPreset.blocks.length;
     if (!Array.isArray(result?.messages) || !Array.isArray(result.unparsed) ||
         result.messages.some(message => !message || !index(message.blockIndex) || !isPromptRole(message.role) ||
@@ -93,7 +100,8 @@ export class InjectionCoreWorker {
   }
 
   async prompt<T extends { texts: string[] }>(localPrompt: T): Promise<LocalPromptResult> {
-    const result = await this.call({ localPrompt }) as LocalPromptResult;
+    const input = localPrompt as unknown as Record<string, unknown>;
+    const result = input.rule === undefined ? expandLocalPrompt(input) : await this.editorRegex(input);
     if (!Array.isArray(result?.texts) || result.texts.length !== localPrompt.texts.length ||
         result.texts.some(text => typeof text !== "string") || !Array.isArray(result.warnings) ||
         result.warnings.some(warning => typeof warning !== "string")) {
@@ -102,56 +110,71 @@ export class InjectionCoreWorker {
     return result;
   }
 
+  // Regex previews are local editing only. Unlike fixed role compilation,
+  // JS regular expressions have no synchronous cancellation API, so execute
+  // them outside the owner event loop with a finite lifetime and heap.
+  private async editorRegex(input: Record<string, unknown>): Promise<LocalPromptResult> {
+    const wire = JSON.stringify(input);
+    if (Buffer.byteLength(wire) > 2 << 20) throw new Error("Editor regex input exceeds limit");
+    const worker = new Worker(new URL("./local-regex-thread.js", import.meta.url), {
+      workerData: JSON.parse(wire), resourceLimits: { maxOldGenerationSizeMb: 64 },
+    });
+    this.regexWorkers.add(worker);
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    try {
+      return await new Promise<LocalPromptResult>((resolve, reject) => {
+        timer = setTimeout(() => reject(new Error("Editor regex timed out")), this.timeoutMs);
+        worker.once("message", (result: { ok: boolean; value?: LocalPromptResult }) => {
+          if (result.ok && result.value) resolve(result.value);
+          else reject(new Error("Editor regex rejected input"));
+        });
+        worker.once("error", () => reject(new Error("Editor regex failed")));
+        worker.once("exit", () => reject(new Error("Editor regex worker stopped")));
+      });
+    } finally {
+      clearTimeout(timer);
+      this.regexWorkers.delete(worker);
+      await worker.terminate();
+    }
+  }
+
   private async call(data: object): Promise<unknown> {
     const input = JSON.stringify(data);
     if (Buffer.byteLength(input) > 32 << 20) throw new Error("Starry snapshot exceeds core limit");
-    const worker = this.worker ?? this.start();
-    const id = ++this.sequence;
-    return await new Promise<unknown>((resolve, reject) => {
-      const timer = setTimeout(() => this.reset(new Error("Starry core timed out")), this.timeoutMs);
-      this.pending.set(id, { resolve, reject, timer });
-      worker.ref();
-      worker.postMessage({ id, input });
-    });
-  }
-
-  private start(): Worker {
-    const worker = new Worker(this.workerUrl);
-    this.worker = worker;
-    worker.unref();
-    worker.on("message", (message: { id: number; output: string }) => {
-      const pending = this.pending.get(message.id);
-      if (pending === undefined || this.worker !== worker) return;
-      this.pending.delete(message.id);
-      clearTimeout(pending.timer);
-      try {
-        const envelope = JSON.parse(message.output);
-        if (envelope.ok !== true) {
-          throw new Error(typeof envelope.error?.kind === "string" ? envelope.error.kind : "Starry core rejected input");
-        }
-        pending.resolve(envelope.result);
-      } catch (error) {
-        pending.reject(error instanceof Error ? error : new Error("Starry core invalid response"));
+    const endpoint = this.endpoint();
+    if (endpoint === null) throw new Error("Starry core endpoint unavailable");
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), this.timeoutMs);
+    try {
+      const response = await this.fetchImpl(`${endpoint.baseUrl}${CORE_PATH}`, {
+        method: "POST",
+        headers: {
+          "Authorization": `Bearer ${endpoint.apiKey}`,
+          "X-Starry-Api-Version": "1",
+          "Content-Type": "application/json",
+        },
+        body: input,
+        signal: controller.signal,
+      });
+      if (!response.ok) throw new Error(`Starry core HTTP ${response.status}`);
+      const envelope = await response.json() as {
+        ok?: unknown; result?: unknown; error?: { kind?: unknown };
+      };
+      if (envelope.ok !== true) {
+        throw new Error(typeof envelope.error?.kind === "string" ? envelope.error.kind : "Starry core rejected input");
       }
-      if (this.pending.size === 0) worker.unref();
-    });
-    worker.on("error", () => {
-      if (this.worker === worker) this.reset(new Error("Starry core worker failed"));
-    });
-    worker.on("exit", () => {
-      if (this.worker === worker) this.reset(new Error("Starry core worker exited"));
-    });
-    return worker;
+      return envelope.result;
+    } catch (error) {
+      if (controller.signal.aborted) throw new Error("Starry core timed out");
+      throw error instanceof Error ? error : new Error("Starry core invalid response");
+    } finally {
+      clearTimeout(timer);
+    }
   }
 
-  reset(error = new Error("Starry core disposed")): void {
-    const worker = this.worker;
-    this.worker = undefined;
-    for (const pending of this.pending.values()) {
-      clearTimeout(pending.timer);
-      pending.reject(error);
-    }
-    this.pending.clear();
-    if (worker !== undefined) void worker.terminate();
+  reset(): void {
+    for (const worker of this.regexWorkers) void worker.terminate();
+    this.regexWorkers.clear();
+    // HTTP requests remain bounded by the AbortController in `call`.
   }
 }
