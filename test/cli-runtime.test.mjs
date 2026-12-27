@@ -5,22 +5,67 @@ import { join, dirname } from "node:path";
 import { tmpdir } from "node:os";
 import { execFileSync } from "node:child_process";
 import { createHash } from "node:crypto";
+import { existsSync } from "node:fs";
 import { gzipSync, gunzipSync } from "node:zlib";
-import { CLI_RELEASE, CLI_SKILL_NAMES, cliInstallRoot, cliTarget, ensureCli, extractCliArchive, findInstalledCli, runCli, verifyCli } from "../lib/dsh/cli-runtime.js";
+import { CLI_RELEASE, CLI_SKILL_NAMES, cliInstallRoot, cliTarget, createVerifiedCliInstaller, ensureVerifiedCli, extractCliArchive, findVerifiedLocalCli, runCli, verifiedWorkspaceDiscoveryCli, cliExecutableDigest } from "../lib/dsh/cli-runtime.js";
 
-const version = { version: CLI_RELEASE.slice(1), os: process.platform, arch: process.arch === "x64" ? "amd64" : "arm64",
+const version = { version: CLI_RELEASE.slice(1), os: process.platform === "win32" ? "windows" : process.platform, arch: process.arch === "x64" ? "amd64" : "arm64",
   releaseId: CLI_RELEASE, sourceDigest: "a".repeat(64), sourceCommit: "b".repeat(40), sourceDirty: "false",
-  deviceHostDiscovery: 1 };
+  deviceHostDiscovery: 1, workspaceHostLayout: 2, workspaceCompilerReceiptAbi: 1 };
+const TAR = process.env.STARRY_TEST_TAR ?? (process.platform === "win32" ? "C:\\Windows\\System32\\tar.exe" : "tar");
+const windows = process.platform === "win32";
+const executableName = windows ? "starry-cli.exe" : "starry-cli";
+const formatHostName = windows ? "starry-format-host.exe" : "starry-format-host";
+// The production installer executes a native file without a shell. On Windows
+// the OS's existing framework compiler can create a tiny synthetic executable;
+// no new SDK or runtime is installed. If unavailable, retain an explicit skip.
+const windowsCompiler = windows && ["Framework64", "Framework"].map(arch =>
+  join(process.env.SystemRoot ?? "C:\\Windows", "Microsoft.NET", arch, "v4.0.30319", "csc.exe"))
+  .find(candidate => existsSync(candidate));
+const installTest = (name, fn) => test(name,
+  { skip: windows && !windowsCompiler ? "Windows native fixture compiler is unavailable" : false }, fn);
+
+async function nativeWindowsFixture(directory, executable, info) {
+  const source = join(directory, "starry-cli-fixture.cs");
+  // The original POSIX fixture embeds the version JSON; preserve the same
+  // data and argv/env/exit semantics in the native Windows fixture. No host
+  // or user configuration is consulted, and the C# source is not a package member.
+  const encoded = Buffer.from(JSON.stringify(info), "utf8").toString("base64");
+  await writeFile(source, `using System;
+using System.Text;
+using System.Web.Script.Serialization;
+public static class StarryCliFixture {
+  public static int Main(string[] args) {
+    Console.OutputEncoding = new UTF8Encoding(false);
+    if (args.Length > 0 && args[0] == "--version") {
+      Console.WriteLine("{\\"data\\":" + Encoding.UTF8.GetString(Convert.FromBase64String("${encoded}")) + "}");
+      return 0;
+    }
+    if (args.Length > 0 && args[0] == "--help") { Console.WriteLine("Starry CLI"); return 0; }
+    Console.WriteLine(new JavaScriptSerializer().Serialize(new { args = args,
+      config = Environment.GetEnvironmentVariable("STARRY_CLI_CONFIG"),
+      bin = Environment.GetEnvironmentVariable("STARRY_CLI_BIN") }));
+    return args.Length > 0 && args[0] == "unknown-result" ? 2 : 0;
+  }
+}`);
+  try {
+    execFileSync(windowsCompiler, ["/nologo", "/target:exe", "/optimize+", "/reference:System.Web.Extensions.dll", `/out:${executable}`, source],
+      { windowsHide: true, stdio: "pipe" });
+  } finally {
+    await rm(source);
+  }
+}
 async function fixture(t) {
   const home = await realpath(await mkdtemp(join(tmpdir(), "starry-cli-test-")));
   t.after(() => rm(home, { recursive: true, force: true }));
-  const env = { PATH: "", HOME: home };
+  const env = { PATH: "", HOME: home, ...(windows ? { USERPROFILE: home, LOCALAPPDATA: join(home, "AppData", "Local"), SystemRoot: process.env.SystemRoot } : {}) };
   return { home, env };
 }
 async function binary(directory, complete = true, info = version) {
   await mkdir(directory, { recursive: true });
-  const path = join(directory, "starry-cli");
-  await writeFile(path, `#!${process.execPath}
+  const path = join(directory, executableName);
+  if (windows) await nativeWindowsFixture(directory, path, info);
+  else await writeFile(path, `#!${process.execPath}
 const args = process.argv.slice(2);
 if (args[0] === "--version") console.log(JSON.stringify({data:${JSON.stringify(info)}}));
 else if (args[0] === "--help") console.log("Starry CLI");
@@ -33,10 +78,10 @@ else { console.log(JSON.stringify({args, config:process.env.STARRY_CLI_CONFIG ??
       skills: CLI_SKILL_NAMES,
     }));
     await writeFile(join(directory, "file-capabilities.json"), JSON.stringify({
-      fileImportExport: true, imagePreparation: true, host: "starry-format-host",
+      fileImportExport: true, imagePreparation: true, host: formatHostName,
     }));
-    await writeFile(join(directory, "starry-format-host"), "companion");
-    await chmod(join(directory, "starry-format-host"), 0o755);
+    await writeFile(join(directory, formatHostName), "companion");
+    await chmod(join(directory, formatHostName), 0o755);
     for (const name of CLI_SKILL_NAMES) {
       await mkdir(join(directory, name, "references"), { recursive: true });
       await writeFile(join(directory, name, "SKILL.md"),
@@ -52,13 +97,14 @@ async function release(t, options, info = version) {
   await binary(dir, true, info);
   await writeFile(join(dir, "release-manifest.json"), JSON.stringify({ version: version.version, releaseId: version.releaseId,
     source: { sourceDigest: version.sourceDigest, baseCommit: version.sourceCommit, dirty: false }, skills: CLI_SKILL_NAMES }));
-  await writeFile(join(dir, "file-capabilities.json"), JSON.stringify({ fileImportExport: true, imagePreparation: true, host: "starry-format-host" }));
-  await writeFile(join(dir, "starry-format-host"), "companion");
+  await writeFile(join(dir, "file-capabilities.json"), JSON.stringify({ fileImportExport: true, imagePreparation: true, host: formatHostName }));
+  await writeFile(join(dir, formatHostName), "companion");
   const archive = join(options.home, "release.tar.gz");
-  execFileSync("tar", ["--format=ustar", "-czf", archive, "-C", stage, prefix], { env: { ...process.env, COPYFILE_DISABLE: "1" } });
+  execFileSync(TAR, ["--format=ustar", "-czf", archive, "-C", stage, prefix], { env: { ...process.env, COPYFILE_DISABLE: "1" } });
   const bytes = await readFile(archive), digest = createHash("sha256").update(bytes).digest("hex");
   let downloads = 0;
-  return { bytes, prefix, get downloads() { return downloads; },
+  const installer = createVerifiedCliInstaller({ cli: CLI_RELEASE, cliCommit: version.sourceCommit, archives: { [cliTarget()]: digest } });
+  return { bytes, prefix, digest, installer, get downloads() { return downloads; },
     fetch: async url => {
       assert.equal(url, `https://github.com/BiluoViS/starry-cli/releases/download/${CLI_RELEASE}/${url.endsWith("/SHA256SUMS") ? "SHA256SUMS" : `${prefix}.tar.gz`}`);
       downloads++;
@@ -68,34 +114,69 @@ async function release(t, options, info = version) {
 test("installation roots belong to the local user across all platforms", () => {
   assert.equal(cliInstallRoot({ home: "/user", platform: "darwin" }), "/user/Library/Application Support/starry-cli/runtime");
   assert.equal(cliInstallRoot({ home: "/user", platform: "linux", env: { XDG_DATA_HOME: "/data" } }), "/data/starry-cli/runtime");
-  assert.equal(cliInstallRoot({ home: "/user", platform: "win32", env: { LOCALAPPDATA: "/local" } }), "/local/starry-cli/runtime");
+  assert.equal(cliInstallRoot({ home: "/user", platform: "win32", env: { LOCALAPPDATA: "/local" } }), "\\local\\starry-cli\\runtime");
   assert.equal(cliTarget({ platform: "win32", arch: "x64" }), "windows-amd64");
   assert.throws(() => cliTarget({ platform: "linux", arch: "ia32" }), /requires/);
 });
-test("explicit and PATH installations are reused without download or config rewrite", async t => {
+installTest("explicit digest is checked; PATH is never executed and config is unchanged", async t => {
   const options = await fixture(t), path = await binary(join(options.home, "existing cli"));
   const fetch = async () => { throw new Error("must not download"); };
-  assert.equal(await ensureCli({ ...options, fetch, env: { ...options.env, STARRY_CLI_BIN: path } }), path);
-  assert.equal(await ensureCli({ ...options, fetch, env: { ...options.env, PATH: dirname(path) } }), path);
+  const sha256 = await cliExecutableDigest(path);
+  await assert.rejects(ensureVerifiedCli({ ...options, fetch, env: { ...options.env, STARRY_CLI_BIN: path } }), /STARRY_CLI_SHA256/);
+  await assert.rejects(ensureVerifiedCli({ ...options, fetch, env: { ...options.env, STARRY_CLI_BIN: path, STARRY_CLI_SHA256: "0".repeat(64) } }), /摘要不匹配/);
+  assert.equal(await ensureVerifiedCli({ ...options, fetch, env: { ...options.env, STARRY_CLI_BIN: path, STARRY_CLI_SHA256: sha256 } }), path);
+  assert.equal(await findVerifiedLocalCli({ ...options, fetch, env: { ...options.env, PATH: dirname(path) } }), undefined);
   const result = await runCli(path, ["unknown-result", "$(touch forbidden)", "中文"], { env: options.env });
   assert.equal(result.exitCode, 2);
   assert.deepEqual(JSON.parse(result.stdout), { args: ["unknown-result", "$(touch forbidden)", "中文"], config: null, bin: path });
 });
-test("concurrent install verifies release and retains companion in shared user directory", async t => {
+installTest("registered CLI tool revalidates the chosen digest before every execution", async t => {
+  const options = await fixture(t);
+  const path = await binary(join(options.home, "cli-tool"));
+  const { registerCliTool } = await import("../lib/dsh/cli-tool.js");
+  const restore = new Map(["STARRY_CLI_BIN", "STARRY_CLI_SHA256"].map(key => [key, process.env[key]]));
+  t.after(() => { for (const [key, value] of restore) {
+    if (value === undefined) delete process.env[key]; else process.env[key] = value;
+  }});
+  process.env.STARRY_CLI_BIN = path;
+  process.env.STARRY_CLI_SHA256 = await cliExecutableDigest(path);
+  let definition;
+  const ctx = { tools: { register(value) { definition = value; return () => {}; } }, effect: callback => callback() };
+  const signal = new AbortController().signal;
+  assert.equal(await registerCliTool(ctx, async name => {
+    assert.equal(name, "@deepseek-ai/dsh-tools");
+    return { defineTool: value => value };
+  }, signal), path);
+  assert.equal(definition.name, "starry_cli");
+  const result = await definition.execute({ argv: ["unknown-result"], workingDirectory: options.home }, { signal });
+  assert.equal(result.exitCode, 2);
+  assert.deepEqual(JSON.parse(result.stdout).args, ["unknown-result"]);
+  await writeFile(path, "changed");
+  await assert.rejects(definition.execute({ argv: ["unknown-result"] }, { signal }), /已改变/);
+});
+installTest("concurrent install verifies release and retains companion in shared user directory", async t => {
   const options = await fixture(t), asset = await release(t, options);
-  const [first, second] = await Promise.all([ensureCli({ ...options, fetch: asset.fetch }), ensureCli({ ...options, fetch: asset.fetch })]);
+  const [first, second] = await Promise.all([asset.installer.ensure({ ...options, fetch: asset.fetch }), asset.installer.ensure({ ...options, fetch: asset.fetch })]);
   assert.equal(first, second);
   assert.equal(asset.downloads, 2);
-  assert.equal(await readFile(join(dirname(first), "starry-format-host"), "utf8"), "companion");
+  assert.equal(await readFile(join(dirname(first), formatHostName), "utf8"), "companion");
   for (const name of CLI_SKILL_NAMES) {
     assert.match(await readFile(join(dirname(first), name, "SKILL.md"), "utf8"), /references\/commands.md/);
     assert.equal(await readFile(join(dirname(first), name, "references", "commands.md"), "utf8"), "Packaged commands");
   }
-  assert.equal(await ensureCli({ ...options, fetch: async () => { throw new Error("must reuse"); } }), first);
-  assert.equal(JSON.parse(await readFile(join(cliInstallRoot(options), "current.json"), "utf8")).binary, first);
+  assert.equal(await asset.installer.ensure({ ...options, fetch: async () => { throw new Error("must reuse"); } }), first);
+  const pointer = JSON.parse(await readFile(join(cliInstallRoot(options), "current.json"), "utf8"));
+  assert.equal(pointer.binary, first);
+  assert.equal(pointer.sha256, asset.digest);
+  assert.equal(pointer.binarySha256, await cliExecutableDigest(first));
+  assert.deepEqual(await asset.installer.find(options), { binary: first, sha256: pointer.binarySha256 });
+  await assert.rejects(findVerifiedLocalCli(options), /发行摘要不匹配/);
+  // A locally altered executable never reaches its version command.
+  await writeFile(first, "changed");
+  await assert.rejects(asset.installer.find(options), /摘要或目录不匹配/);
 });
 
-test("explicit incomplete packages fail with a local diagnostic and never download", async t => {
+installTest("explicit incomplete packages fail with a local diagnostic and never download", async t => {
   const options = await fixture(t);
   const cases = [
     async directory => await binary(directory, false),
@@ -111,7 +192,7 @@ test("explicit incomplete packages fail with a local diagnostic and never downlo
     },
     async directory => {
       const path = await binary(directory);
-      await rm(join(directory, "starry-format-host"));
+      await rm(join(directory, formatHostName));
       return path;
     },
     async directory => {
@@ -125,13 +206,13 @@ test("explicit incomplete packages fail with a local diagnostic and never downlo
   ];
   for (const [index, create] of cases.entries()) {
     const path = await create(join(options.home, "incomplete-" + index));
-    await assert.rejects(ensureCli({ ...options, env: { ...options.env, STARRY_CLI_BIN: path },
+    await assert.rejects(ensureVerifiedCli({ ...options, env: { ...options.env, STARRY_CLI_BIN: path, STARRY_CLI_SHA256: await cliExecutableDigest(path) },
       fetch: async () => assert.fail("an explicit override must not silently install elsewhere"),
     }), /incomplete|manifest|ENOENT/);
   }
 });
 
-test("automatic discovery replaces binary-only PATH and current installations with the complete release", async t => {
+installTest("manual installer replaces obsolete pointer without executing PATH or changing data", async t => {
   const options = await fixture(t), asset = await release(t, options);
   const existing = await binary(join(options.home, "binary-only"), false);
   const root = cliInstallRoot(options);
@@ -140,24 +221,28 @@ test("automatic discovery replaces binary-only PATH and current installations wi
   const config = join(dirname(root), "config.json");
   await writeFile(config, '{"identity":"independent-cli"}\n');
   const env = { ...options.env, PATH: dirname(existing) };
-  const installed = await ensureCli({ ...options, env, fetch: asset.fetch });
+  const installed = await asset.installer.ensure({ ...options, env, fetch: asset.fetch });
   assert.notEqual(installed, existing);
   assert.equal(asset.downloads, 2);
-  assert.equal(await verifyCli(installed, { ...options, env }), installed);
-  assert.equal(await ensureCli({ ...options, env,
+  assert.equal((await asset.installer.find({ ...options, env })).binary, installed);
+  assert.equal(await asset.installer.ensure({ ...options, env,
     fetch: async () => assert.fail("the repaired installation must be reused"),
   }), installed);
   assert.equal(await readFile(config, "utf8"), '{"identity":"independent-cli"}\n');
   assert.equal((await runCli(existing, ["--help"], { env })).exitCode, 0, "old program is preserved");
 });
-test("checksum mismatch cannot install a CLI or update the pointer", async t => {
+installTest("checksum mismatch cannot install a CLI or update the pointer", async t => {
   const options = await fixture(t), asset = await release(t, options);
   const fetch = async url => new Response(url.endsWith("SHA256SUMS") ? `${"0".repeat(64)}  ${asset.prefix}.tar.gz\n` : asset.bytes);
-  await assert.rejects(ensureCli({ ...options, fetch }), /checksum mismatch/);
+  await assert.rejects(asset.installer.ensure({ ...options, fetch }), /checksum drift/);
+  await assert.rejects(ensureVerifiedCli({ ...options, fetch: asset.fetch }), /checksum drift/);
+  // Published checksum text is valid, but the transferred bytes changed.
+  const changed = async url => url.endsWith("SHA256SUMS") ? asset.fetch(url) : new Response(Buffer.from("changed"));
+  await assert.rejects(asset.installer.ensure({ ...options, fetch: changed }), /checksum mismatch/);
   await assert.rejects(readFile(join(cliInstallRoot(options), "current.json")), { code: "ENOENT" });
 });
 
-test("a complete CLI with the pinned version still needs verified device discovery", async t => {
+installTest("a complete CLI with the pinned version still needs verified device discovery", async t => {
   const options = await fixture(t);
   const incompatible = { ...version, deviceHostDiscovery: undefined };
   const wrong = await binary(join(options.home, "no-discovery"), true, incompatible);
@@ -166,21 +251,21 @@ test("a complete CLI with the pinned version still needs verified device discove
   await mkdir(root, { recursive: true });
   const pointer = JSON.stringify({ binary: wrong, release: CLI_RELEASE });
   await writeFile(join(root, "current.json"), pointer);
-  assert.equal(await findInstalledCli({ ...options, env: { ...options.env, PATH: dirname(good) } }), good);
-  await assert.rejects(ensureCli({
-    ...options, env: { ...options.env, STARRY_CLI_BIN: wrong },
+  assert.equal(await findVerifiedLocalCli({ ...options, env: { ...options.env, PATH: dirname(good) } }), undefined);
+  await assert.rejects(ensureVerifiedCli({
+    ...options, env: { ...options.env, STARRY_CLI_BIN: wrong, STARRY_CLI_SHA256: await cliExecutableDigest(wrong) },
     fetch: async () => assert.fail("an explicit override must not download a replacement"),
   }), /Upgrade Starry CLI.*Workspace Host discovery/);
   const asset = await release(t, options, incompatible);
-  await assert.rejects(ensureCli({ ...options, fetch: asset.fetch }), /Upgrade Starry CLI.*Workspace Host discovery/);
+  await assert.rejects(asset.installer.ensure({ ...options, fetch: asset.fetch }), /Upgrade Starry CLI.*Workspace Host discovery/);
   assert.equal(await readFile(join(root, "current.json"), "utf8"), pointer);
-  for (const forged of [{ sourceDirty: "true" }, { sourceCommit: "c".repeat(40) }]) {
+  for (const [forged, message] of [[{ sourceDirty: "true" }, /CLI release provenance mismatch/], [{ sourceCommit: "c".repeat(40) }, /CLI release provenance mismatch/], [{ workspaceHostLayout: 1 }, /Workspace layout 2/], [{ workspaceCompilerReceiptAbi: 2 }, /receipt ABI 1/]]) {
     const changed = await release(t, options, { ...version, ...forged });
-    await assert.rejects(ensureCli({ ...options, fetch: changed.fetch }), /CLI release provenance mismatch/);
+    await assert.rejects(changed.installer.ensure({ ...options, fetch: changed.fetch }), message);
     assert.equal(await readFile(join(root, "current.json"), "utf8"), pointer);
   }
 });
-test("upgrading a complete older V1 runtime preserves configuration and task data", async t => {
+installTest("upgrading a complete older V1 runtime preserves configuration and task data", async t => {
   const options = await fixture(t), asset = await release(t, options);
   const root = cliInstallRoot(options), data = dirname(root);
   await mkdir(root, { recursive: true });
@@ -197,17 +282,41 @@ test("upgrading a complete older V1 runtime preserves configuration and task dat
   await writeFile(join(root, "current.json"), pointer);
   const badFetch = async url => new Response(url.endsWith("SHA256SUMS")
     ? `${"0".repeat(64)}  ${asset.prefix}.tar.gz\n` : asset.bytes);
-  await assert.rejects(ensureCli({ ...options, fetch: badFetch }), /checksum mismatch/);
+  await assert.rejects(asset.installer.ensure({ ...options, fetch: badFetch }), /checksum drift/);
   assert.equal(await readFile(join(root, "current.json"), "utf8"), pointer);
-  const installed = await ensureCli({ ...options, fetch: asset.fetch });
+  const installed = await asset.installer.ensure({ ...options, fetch: asset.fetch });
   assert.notEqual(installed, old);
   assert.equal(JSON.parse((await runCli(old, ["--version"])).stdout).data.version, "1.0.0");
-  assert.equal(await ensureCli({ ...options, fetch: async () => { throw new Error("must reuse"); } }), installed);
+  assert.equal(await asset.installer.ensure({ ...options, fetch: async () => { throw new Error("must reuse"); } }), installed);
   for (const [name, content] of Object.entries(saved)) {
     assert.equal(await readFile(join(data, name), "utf8"), content);
   }
 });
-test("extraction rejects path traversal and symlinks", async t => {
+installTest("Workspace distribution discovery verifies the explicit manifest and native receipt capabilities", async t => {
+  const options = await fixture(t);
+  const release = "starry-agent-1.2.0";
+  const relative = `components/${release}/bin/${executableName}`;
+  const directory = join(options.home, "workspace-distribution");
+  const binaryPath = await binary(join(directory, "components", release, "bin"), false);
+  const manifest = join(directory, "workspace-programs.json");
+  const os = windows ? "windows" : process.platform;
+  const invoke = async () => {
+    const raw = JSON.stringify({ schema_version: 1, platform: os, architecture: process.arch, release, files: [
+      { path: relative, sha256: await cliExecutableDigest(binaryPath), size: (await readFile(binaryPath)).length, executable: true },
+    ] });
+    await writeFile(manifest, raw);
+    const env = { ...options.env, STARRY_DISCOVERY_WORKSPACE_PROGRAMS: manifest,
+      STARRY_DISCOVERY_WORKSPACE_PROGRAMS_SHA256: createHash("sha256").update(raw).digest("hex") };
+    return await verifiedWorkspaceDiscoveryCli({ ...options, env });
+  };
+  assert.equal(await invoke(), binaryPath);
+  for (const [info, message] of [[{ workspaceHostLayout: 1 }, /Workspace layout 2/], [{ workspaceCompilerReceiptAbi: 2 }, /receipt ABI 1/]]) {
+    await binary(dirname(binaryPath), false, { ...version, ...info });
+    await assert.rejects(invoke(), message);
+  }
+});
+
+installTest("extraction rejects path traversal and symlinks", async t => {
   const options = await fixture(t), asset = await release(t, options);
   const raw = gunzipSync(asset.bytes);
   const malformed = (name, type) => {

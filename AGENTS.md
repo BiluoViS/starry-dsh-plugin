@@ -33,11 +33,11 @@
 
 Starry CLI 是独立用户级程序，不能放入 `dshHomePath()` 或 profile 目录。
 官方 DSH 的 pnpm 默认拦截依赖安装脚本；npm 包不得声明安装期脚本。
-运行时工具初始化与手动 `npm run install-cli` 共用 `ensureCli()`；下载固定 GitHub Release，
+手动 `npm run install-cli` 与 prepack 共用 `ensureVerifiedCli()`；下载固定 GitHub Release，
 核验摘要/平台/版本后安装完整目录。CLI 配置和登录不继承插件 OAuth。
 复用时核验 V1 可信 Host 发现能力、发行清单与程序一致、四个 SKILL.md 及其直接引用的 references、
-能力文件声明的可执行格式宿主。自动发现旧于固定发行版本或残缺的包时安装完整发行；
-显式 `STARRY_CLI_BIN` 残缺时明确报错，不静默替换、不修改用户配置。
+能力文件声明的可执行格式宿主。手动安装可替换旧版本或缺校验字段的旧指针；当前固定发行的摘要、目录或包不匹配时明确报错。运行时不自动下载；
+运行时工具只复用已验证 CLI。显式 `STARRY_CLI_BIN` 必须为绝对路径并提供匹配的 `STARRY_CLI_SHA256`，不静默替换、不修改用户配置。
 `starry_cli` 经当前 profile 的 loader 加载宿主 `dsh-tools` peer，
 在可卸载的 tools 子作用域注册；不修改全局 PATH 或 `process.env`。
 CLI 的四个管理 Skill 在当前 profile 的 skills 子作用域共享注册，完整目录与

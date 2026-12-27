@@ -1,6 +1,6 @@
 import { realpath } from "node:fs/promises";
 import { isAbsolute, normalize } from "node:path";
-import { findInstalledCli, runCli } from "./cli-runtime.js";
+import { verifiedWorkspaceDiscoveryCli, runCli } from "./cli-runtime.js";
 import { normalizeEditionHost, type EditionHostIdentity } from "./workspace-edition-reader.js";
 
 export interface EditionHostBinding extends EditionHostIdentity {
@@ -21,7 +21,7 @@ export async function discoverEditionHost(host: EditionHostBinding, signal: Abor
   signal.throwIfAborted();
   const root = await realpath(host.workspaceRoot).catch(() => "");
   if (root !== host.workspaceRoot) throw new Error("找不到配对时选择的资料库目录。请恢复原目录；如果已明确迁移，请重新配对。");
-  const binary = await findInstalledCli();
+  const binary = await verifiedWorkspaceDiscoveryCli();
   if (!binary) throw new Error("请安装同批兼容的 Starry CLI，以定位原资料库。");
   const result = await runCli(binary, ["device", "host-discover", "--workspace", root], { signal, timeoutMs: 5000 });
   if (result.exitCode !== 0) throw new Error("原 Workspace Host 未运行或未通过验证。请用 Starry CLI 检查并启动原资料库，再重试。");

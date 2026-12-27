@@ -1,6 +1,6 @@
 import { mkdir, realpath, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
-import { CLI_SKILL_NAMES } from '../lib/dsh/cli-runtime.js';
+import { CLI_SKILL_NAMES, cliExecutableDigest } from '../lib/dsh/cli-runtime.js';
 
 // A fixture executable for isolated DSH hooks. Real process identity is
 // verified separately with the signed distribution and its companion CLI.
@@ -10,7 +10,7 @@ export async function installDiscoveryFixture(directory, host) {
   const reply = { status: 'identity_verified', origin: host.origin, workspace_id: host.workspaceId,
     instance_id: host.instanceId, components_sha256: host.componentsDigest };
   const packageInfo = { version: '1.0.1', releaseId: 'fixture', sourceDigest: 'fixture' };
-  const version = { ...packageInfo, deviceHostDiscovery: 1, os: process.platform === 'win32' ? 'windows' : process.platform,
+  const version = { ...packageInfo, deviceHostDiscovery: 1, workspaceHostLayout: 2, workspaceCompilerReceiptAbi: 1, os: process.platform === 'win32' ? 'windows' : process.platform,
     arch: process.arch === 'x64' ? 'amd64' : process.arch };
   await writeFile(binary, `#!/bin/sh
 case "$1" in
@@ -32,5 +32,6 @@ esac
     await writeFile(join(workspaceRoot, name, 'references', 'commands.md'), 'Test fixture');
   }
   process.env.STARRY_CLI_BIN = binary;
+  process.env.STARRY_CLI_SHA256 = await cliExecutableDigest(binary);
   return { ...host, workspaceRoot };
 }

@@ -3,7 +3,7 @@ import { mkdtemp, mkdir, writeFile, chmod, rm } from "node:fs/promises";
 import { join } from "node:path";
 import { tmpdir } from "node:os";
 import { registerCliTool } from "../lib/dsh/cli-tool.js";
-import { CLI_SKILL_NAMES } from "../lib/dsh/cli-runtime.js";
+import { CLI_SKILL_NAMES, cliExecutableDigest } from "../lib/dsh/cli-runtime.js";
 
 const host = "/Applications/DeepSeek Harness.app/Contents/Resources/app.asar/dsh/node_modules/@deepseek-ai/";
 const { Context, Service } = await import(host + "cordis/lib/index.js");
@@ -14,11 +14,12 @@ class SystemPrompt extends Service {
 }
 const root = new Context(), scratch = await mkdtemp(join(tmpdir(), "starry-cli-native-"));
 const previous = process.env.STARRY_CLI_BIN;
+const previousDigest = process.env.STARRY_CLI_SHA256;
 try {
   const binary = join(scratch, "starry-cli");
   await writeFile(binary, `#!/bin/sh
 if [ "$1" = "--version" ]; then
-  printf '%s\\n' '{"data":{"version":"1.0.0","releaseId":"test-release","sourceDigest":"test-source","deviceHostDiscovery":1,"os":"darwin","arch":"${process.arch === "arm64" ? "arm64" : "amd64"}"}}'
+  printf '%s\\n' '{"data":{"version":"1.0.0","releaseId":"test-release","sourceDigest":"test-source","deviceHostDiscovery":1,"workspaceHostLayout":2,"workspaceCompilerReceiptAbi":1,"os":"darwin","arch":"${process.arch === "arm64" ? "arm64" : "amd64"}"}}'
 elif [ "$1" = "--help" ]; then
   printf '%s\\n' 'Starry CLI'
 else
@@ -39,6 +40,7 @@ fi
     await writeFile(join(scratch, name, "references", "commands.md"), "Native commands");
   }
   process.env.STARRY_CLI_BIN = binary;
+  process.env.STARRY_CLI_SHA256 = await cliExecutableDigest(binary);
   await root.plugin(SystemPrompt);
   await root.plugin(ToolsService);
   const controller = new AbortController();
@@ -59,6 +61,8 @@ fi
 } finally {
   if (previous === undefined) delete process.env.STARRY_CLI_BIN;
   else process.env.STARRY_CLI_BIN = previous;
+  if (previousDigest === undefined) delete process.env.STARRY_CLI_SHA256;
+  else process.env.STARRY_CLI_SHA256 = previousDigest;
   await root.fiber.dispose();
   await rm(scratch, { recursive: true, force: true });
 }
