@@ -3,6 +3,8 @@ import { closeSync, fsyncSync, mkdirSync, openSync, readFileSync, renameSync, rm
 import { dirname, join } from "node:path";
 import { InjectionCoreWorker, isPromptRole, type LocalPromptResult, type PresetMessage, type PromptRole, type UnplacedEntry } from "./core-worker.js";
 import { FixedCompileError, projectFixedCompile, type FixedCompiler } from "./fixed-compile.js";
+import { checkPromptTextBudget, PromptOutputLimitError } from "./local-prompt-limits.js";
+import { validPresetRuleContract } from "./local-regex-contract.js";
 import { flattenText, USER_PLACEHOLDER_VALUE, type BindableSession } from "./inject.js";
 import { conversationRole, lastRoleRecord, type ConversationRole } from "./role.js";
 import type { inspectLastRequest } from "./prompt-inspection.js";
@@ -169,8 +171,7 @@ function rule(raw: unknown, test = false): Rule {
   const output = { name: text(input.name, 120, true), pattern: text(input.pattern, 256),
     flags: text(input.flags, 5), replacement: text(input.replacement, 2000), enabled: enabled(input.enabled) };
   if (test || output.enabled) {
-    requireValue(output.pattern && /^[gimsu]*$/.test(output.flags) &&
-      new Set(output.flags).size === output.flags.length, `正则「${output.name}」的表达式或标志无效`);
+    requireValue(validPresetRuleContract(output), `正则「${output.name}」的表达式、标志或替换模板不受支持`);
     try { new RegExp(output.pattern, output.flags); }
     catch { throw new InvalidConfig(`正则「${output.name}」无法解析`); }
   }
@@ -374,13 +375,18 @@ export class ConversationConfig {
     }
     warnings.push(...result.warnings);
     let texts = result.texts;
+    checkPromptTextBudget(texts);
+    checkPromptTextBudget([description]);
     for (const rule of fixed ? [] : rules) {
       try {
         const editable = blocks.flatMap((block, index) => block.kind === "role" ? [] : [index]);
         const replaced = (await this.core.prompt({ texts: editable.map(index => texts[index]!), rule })).texts;
-        texts = texts.map((value, index) => editable.includes(index) ? replaced[editable.indexOf(index)]! : value);
+        const next = texts.map((value, index) => editable.includes(index) ? replaced[editable.indexOf(index)]! : value);
+        checkPromptTextBudget(next);
+        texts = next;
       }
-      catch {
+      catch (error) {
+        if (error instanceof PromptOutputLimitError) throw error;
         warnings.push(`正则「${rule.name}」未能完成，已保留此前文本，后续规则未执行`);
         break;
       }
@@ -468,7 +474,8 @@ export class ConversationConfig {
       }
       if (body.action === "test") {
         const tested = rule(body.rule, true), sample = text(body.sample, 6000);
-        const result = await this.core.prompt({ texts: [sample], rule: tested }).catch(() => {
+        const result = await this.core.prompt({ texts: [sample], rule: tested }).catch((error: unknown) => {
+          if (error instanceof PromptOutputLimitError) throw error;
           throw new InvalidConfig(`正则「${tested.name}」未能完成，请检查表达式或缩短样例`);
         });
         check();
@@ -497,6 +504,7 @@ export class ConversationConfig {
     } catch (error) {
       if (error instanceof InvalidConfig || error instanceof SyntaxError) return reply({ message: error instanceof InvalidConfig ? error.message : "JSON 配置无效" }, 400);
       if (error instanceof ChangedConfig) return reply({ message: error.message }, 409);
+      if (error instanceof PromptOutputLimitError) return reply({ message: "预设编译文本超过输出上限，请缩短分段或替换内容" }, 413);
       if (error instanceof FixedCompileError) return reply({ message: error.message }, 503);
       if (!request.signal.aborted) warn();
       return reply({ message: "无法读写或预览配置，请确认角色资源可用后重试" }, 503);

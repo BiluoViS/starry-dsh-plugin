@@ -7,7 +7,7 @@
  * Workspace Host for preview and delivery, never this path as a fallback.
  */
 
-const MAX_PROMPT_TEXT_LENGTH = 24_000;
+import { MAX_PROMPT_TEXT_LENGTH, MAX_PROMPT_TOTAL_LENGTH, PromptOutputLimitError } from "./local-prompt-limits.js";
 const MAX_MACRO_EXPANSIONS = 32_768;
 
 import { randomUUID } from "node:crypto";
@@ -241,15 +241,15 @@ class Variables {
     if (this.warnings.length < 64 && !this.warnings.includes(value)) this.warnings.push(value);
   }
 
-  expand(text: string, stack: Set<string> = new Set(), depth = 0): string {
+  expand(text: string, stack: Set<string> = new Set(), depth = 0, outputLimit?: number): string {
     if (depth >= 32) {
       this.warning("宏嵌套层级过深");
       return text;
     }
     let output = "";
-    const limit = text.length > MAX_PROMPT_TEXT_LENGTH ? text.length : MAX_PROMPT_TEXT_LENGTH;
+    const limit = outputLimit ?? Math.max(text.length, MAX_PROMPT_TEXT_LENGTH);
     const write = (part: string) => {
-      if (output.length + part.length > limit) throw new Error("prompt output exceeds limit");
+      if (output.length + part.length > limit) throw new PromptOutputLimitError();
       output += part;
     };
     let level = 0;
@@ -433,9 +433,12 @@ export function expandLocalPrompt(input: Input): LocalPromptResult {
   const texts = (input.texts as string[]).map(String);
   if (input.rule !== undefined) throw new Error("Regex must run in its bounded editor worker");
   const variables = new Variables(input);
-  const output = texts.map((text) => variables.expand(text));
-  for (const text of output) {
-    if (text.length > MAX_PROMPT_TEXT_LENGTH) throw new Error("prompt output exceeds limit");
+  const output: string[] = [];
+  let total = 0;
+  for (const text of texts) {
+    const value = variables.expand(text, new Set(), 0, Math.min(MAX_PROMPT_TEXT_LENGTH, MAX_PROMPT_TOTAL_LENGTH - total));
+    total += value.length;
+    output.push(value);
   }
   return {
     texts: output,

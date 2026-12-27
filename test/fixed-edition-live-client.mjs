@@ -7,6 +7,7 @@ import { ROLE_RECORD } from '../lib/dsh/role.js';
 import { mkdtemp, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { fixedRuleVectors, rejectedFixedRules } from './fixed-compiler-rule-vectors.mjs';
 
 const chunks = [];
 for await (const chunk of process.stdin) chunks.push(chunk);
@@ -34,6 +35,23 @@ try {
     blocks: [{ kind: 'role', text: '{{char}}' }], user: 'Reader', description: '',
     variables: {}, chat: {}, rules: [], now: '2026-12-27T00:00:00.000Z',
   }), /Invalid installed role step/);
+  const sharedRequest = (text, rule) => ({
+    blocks: [{ kind: 'role', text: '{{char}}' }, { kind: 'custom', text }],
+    user: 'Reader', description: '', variables: {}, chat: {},
+    now: '2026-12-27T00:00:00.000Z', rules: [rule],
+  });
+  // Re-use the exact same vectors as the local editor test against the actual
+  // native Rust compiler, including explicit invalid replacement semantics.
+  for (const { id, text, pattern, flags, replacement, expected } of fixedRuleVectors) {
+    const compiled = await runtime.compile(step, sharedRequest(text, { pattern, flags, replacement }));
+    assert.equal(compiled.texts[1], expected, id);
+  }
+  for (const { id, ...rule } of rejectedFixedRules) {
+    await assert.rejects(runtime.compile(step, sharedRequest('cat', rule)), undefined, id);
+  }
+  const oversized = { ...sharedRequest('cat', { pattern: 'z', flags: 'g', replacement: 'q' }),
+    blocks: [{ kind: 'role', text: '{{char}}' }, ...Array.from({ length: 5 }, () => ({ kind: 'custom', text: 'a'.repeat(20_000) }))] };
+  await assert.rejects(runtime.compile(step, oversized), /output exceeds limit/);
   const home = await mkdtemp(join(tmpdir(), 'starry-cross-repo-config-'));
   const store = new ConversationConfig(home, home);
   try {

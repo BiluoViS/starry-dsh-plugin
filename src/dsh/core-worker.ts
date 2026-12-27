@@ -1,4 +1,5 @@
 import { Worker } from "node:worker_threads";
+import { checkPromptTextBudget, PromptOutputLimitError } from "./local-prompt-limits.js";
 import { EndpointDiscovery, type DiscoveredEndpoint } from "../client/index.js";
 import type { ResolveInjectionsRequest, ResolveInjectionsResult, ResolvedEntry } from "../client/index.js";
 import { expandLocalPreset, expandLocalPrompt, type LocalPromptResult, type PresetMessage, type PromptRole } from "./local-prompt.js";
@@ -107,6 +108,7 @@ export class InjectionCoreWorker {
         result.warnings.some(warning => typeof warning !== "string")) {
       throw new Error("Starry core returned invalid prompt output");
     }
+    checkPromptTextBudget(result.texts);
     return result;
   }
 
@@ -124,8 +126,9 @@ export class InjectionCoreWorker {
     try {
       return await new Promise<LocalPromptResult>((resolve, reject) => {
         timer = setTimeout(() => reject(new Error("Editor regex timed out")), this.timeoutMs);
-        worker.once("message", (result: { ok: boolean; value?: LocalPromptResult }) => {
+        worker.once("message", (result: { ok: boolean; value?: LocalPromptResult; error?: string }) => {
           if (result.ok && result.value) resolve(result.value);
+          else if (result.error === "output_limit") reject(new PromptOutputLimitError());
           else reject(new Error("Editor regex rejected input"));
         });
         worker.once("error", () => reject(new Error("Editor regex failed")));
