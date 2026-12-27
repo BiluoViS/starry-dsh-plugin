@@ -1,13 +1,13 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { mkdtemp, mkdir, writeFile, readFile, chmod, rm, realpath } from "node:fs/promises";
+import { mkdtemp, mkdir, writeFile, readFile, chmod, rm, realpath, rename } from "node:fs/promises";
 import { join, dirname } from "node:path";
 import { tmpdir } from "node:os";
 import { execFileSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import { existsSync } from "node:fs";
 import { gzipSync, gunzipSync } from "node:zlib";
-import { CLI_RELEASE, CLI_SKILL_NAMES, cliInstallRoot, cliTarget, createVerifiedCliInstaller, ensureVerifiedCli, extractCliArchive, findVerifiedLocalCli, runCli, verifiedWorkspaceDiscoveryCli, cliExecutableDigest } from "../lib/dsh/cli-runtime.js";
+import { CLI_RELEASE, CLI_SKILL_NAMES, cliInstallRoot, cliTarget, createVerifiedCliInstaller, ensureVerifiedCli, extractCliArchive, findVerifiedLocalCli, runCli, verifiedWorkspaceDiscoveryCli, cliExecutableDigest, workspaceDistributionTarget, checkWorkspaceDistributionVersion } from "../lib/dsh/cli-runtime.js";
 
 const version = { version: CLI_RELEASE.slice(1), os: process.platform === "win32" ? "windows" : process.platform, arch: process.arch === "x64" ? "amd64" : "arm64",
   releaseId: CLI_RELEASE, sourceDigest: "a".repeat(64), sourceCommit: "b".repeat(40), sourceDirty: "false",
@@ -299,9 +299,9 @@ installTest("Workspace distribution discovery verifies the explicit manifest and
   const directory = join(options.home, "workspace-distribution");
   const binaryPath = await binary(join(directory, "components", release, "bin"), false);
   const manifest = join(directory, "workspace-programs.json");
-  const os = windows ? "windows" : process.platform;
+  const manifestOS = windows ? "windows" : process.platform === "darwin" ? "macos" : process.platform;
   const invoke = async () => {
-    const raw = JSON.stringify({ schema_version: 1, platform: os, architecture: process.arch, release, files: [
+    const raw = JSON.stringify({ schema_version: 1, platform: manifestOS, architecture: process.arch, release, files: [
       { path: relative, sha256: await cliExecutableDigest(binaryPath), size: (await readFile(binaryPath)).length, executable: true },
     ] });
     await writeFile(manifest, raw);
@@ -313,6 +313,59 @@ installTest("Workspace distribution discovery verifies the explicit manifest and
   for (const [info, message] of [[{ workspaceHostLayout: 1 }, /Workspace layout 2/], [{ workspaceCompilerReceiptAbi: 2 }, /receipt ABI 1/]]) {
     await binary(dirname(binaryPath), false, { ...version, ...info });
     await assert.rejects(invoke(), message);
+  }
+});
+
+// These are host-native synthetic fixtures; their metadata exercises the
+// Dart workspace manifest versus Go CLI platform vocabulary, not foreign binaries.
+installTest("Workspace distribution accepts Dart platform names and Go CLI OS names independently", async t => {
+  const options = await fixture(t);
+  for (const [platform, manifestOS, cliOS, arch, cliArch] of [
+    ["darwin", "macos", "darwin", "arm64", "arm64"],
+    ["win32", "windows", "windows", "x64", "amd64"],
+    ["linux", "linux", "linux", "x64", "amd64"],
+  ]) {
+    const release = "starry-agent-1.2.0";
+    const filename = platform === "win32" ? "starry-cli.exe" : "starry-cli";
+    const key = ["components", release, "bin", filename].join("/");
+    const root = join(options.home, platform);
+    const directory = join(root, "components", release, "bin");
+    const binaryPath = join(directory, filename);
+    const writeFixture = async (os) => {
+      const original = await binary(directory, false, { ...version, os, arch: cliArch });
+      if (original !== binaryPath) { await rm(binaryPath, { force: true }); await rename(original, binaryPath); }
+    };
+    const manifest = join(root, "workspace-programs.json");
+    const invoke = async (manifestPlatform, removeFixture = false) => {
+      const raw = JSON.stringify({ schema_version: 1, platform: manifestPlatform, architecture: arch, release,
+        files: [{ path: key, executable: true, sha256: await cliExecutableDigest(binaryPath),
+          size: (await readFile(binaryPath)).length }] });
+      await writeFile(manifest, raw);
+      if (removeFixture) await rm(binaryPath);
+      return await verifiedWorkspaceDiscoveryCli({ ...options, platform, arch, env: {
+        ...options.env, STARRY_DISCOVERY_WORKSPACE_PROGRAMS: manifest,
+        STARRY_DISCOVERY_WORKSPACE_PROGRAMS_SHA256: createHash("sha256").update(raw).digest("hex"),
+      } });
+    };
+    const target = workspaceDistributionTarget({ platform, arch });
+    assert.deepEqual(target, { manifestOS, manifestArch: arch, cliOS, cliArch, name: filename });
+    const info = { ...version, os: cliOS, arch: cliArch };
+    assert.doesNotThrow(() => checkWorkspaceDistributionVersion(info, target));
+    assert.throws(() => checkWorkspaceDistributionVersion({ ...info, arch: "wrong" }, target), /工作区识别/);
+    if (platform === "darwin") {
+      assert.throws(() => checkWorkspaceDistributionVersion({ ...info, os: manifestOS }, target), /工作区识别/);
+    }
+    await writeFixture(cliOS);
+    if (platform === "darwin") await assert.rejects(invoke(cliOS), /平台不匹配/);
+    if (windows && platform !== "win32") {
+      // Windows cannot spawn an extensionless Unix binary path. Still invoke
+      // the genuine verified manifest reader and show it reaches the precise
+      // file read after accepting the matching metadata; no foreign execution.
+      await assert.rejects(invoke(manifestOS, true),
+        error => error.code === "ENOENT" && error.path === binaryPath);
+    } else {
+      assert.equal(await invoke(manifestOS), binaryPath);
+    }
   }
 });
 

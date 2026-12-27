@@ -390,6 +390,20 @@ async function installPinnedCli(pin: PublishedCliRelease, options: CliOptions): 
   }
 }
 
+/** The App manifest uses Dart platform/architecture; CLI version uses Go OS/architecture. */
+export function workspaceDistributionTarget(options: Pick<CliOptions,"platform"|"arch"> = {}) {
+  const manifestArch=options.arch??process.arch;
+  const [cliOS,cliArch]=cliTarget(options).split("-");
+  return Object.freeze({manifestOS:cliOS==="darwin"?"macos":cliOS,manifestArch,cliOS,cliArch,
+    name:cliOS==="windows"?"starry-cli.exe":"starry-cli"});
+}
+export function checkWorkspaceDistributionVersion(data: {os?:unknown;arch?:unknown;deviceHostDiscovery?:unknown;
+  workspaceHostLayout?:unknown;workspaceCompilerReceiptAbi?:unknown}|null|undefined,
+  target: ReturnType<typeof workspaceDistributionTarget>) {
+  if (!data || data.os!==target.cliOS || data.arch!==target.cliArch) throw new Error("运行包 CLI 不支持所需的工作区识别");
+  checkWorkspaceCli(data);
+}
+
 /** Explicitly pins the workspace distribution's native CLI for Host discovery.
  * It is not an alternate source of global Starry skills or CLI tool downloads.
  * The engineering and standalone packages may use different layouts.
@@ -405,13 +419,11 @@ export async function verifiedWorkspaceDiscoveryCli(options:CliOptions={}):Promi
   const raw=await packageText(file);
   if(createHash("sha256").update(raw,"utf8").digest("hex")!==expected) throw new Error("运行包清单校验失败");
   const m=JSON.parse(raw);
-  const platform=options.platform??process.platform,arch=options.arch??process.arch;
-  // Node reports win32; workspace manifests and the native Go CLI use windows.
-  const os=platform==="win32"?"windows":platform;
-  if(m?.schema_version!==1 || m.platform!==os || m.architecture!==arch ||
+  const target=workspaceDistributionTarget(options);
+  if(m?.schema_version!==1 || m.platform!==target.manifestOS || m.architecture!==target.manifestArch ||
     typeof m.release!=="string" || !/^starry-agent-[0-9]+\.[0-9]+\.[0-9]+$/.test(m.release) ||
     !Array.isArray(m.files) || m.files.length>256) throw new Error("运行包格式与当前 DSH 平台不匹配");
-  const name=platform==="win32"?"starry-cli.exe":"starry-cli";
+  const name=target.name;
   const key=`components/${m.release}/bin/${name}`;
   const rows=m.files.filter((row:unknown)=>row!==null && typeof row==="object" && (row as {path?:unknown}).path===key);
   const row=rows[0];
@@ -423,8 +435,7 @@ export async function verifiedWorkspaceDiscoveryCli(options:CliOptions={}):Promi
   await access(binary,constants.X_OK);
   const checked=await runCli(binary,["--version"],{env,timeoutMs:5000});
   const data=JSON.parse(checked.stdout)?.data;
-  if(checked.exitCode!==0 || !data || data.os!==os ||
-    data.arch!==(arch==="x64"?"amd64":arch)) throw new Error("运行包 CLI 不支持所需的工作区识别");
-  checkWorkspaceCli(data);
+  if(checked.exitCode!==0) throw new Error("运行包 CLI 不支持所需的工作区识别");
+  checkWorkspaceDistributionVersion(data,target);
   return binary;
 }
