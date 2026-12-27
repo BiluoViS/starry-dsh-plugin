@@ -1,20 +1,31 @@
 import assert from "node:assert/strict";
+import { createHash } from "node:crypto";
 import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
-import { ConversationConfig, defaultRolePreset, promptEnvironment } from "../lib/dsh/conversation-config.js";
+import { ConversationConfig, builtInRolePresets, defaultRolePreset, promptEnvironment } from "../lib/dsh/conversation-config.js";
 import { ROLE_RECORD } from "../lib/dsh/role.js";
 import { selectionRecord } from "./role-fixtures.mjs";
 
 const profile = "/profile/";
 const role = (accountId = "1001") => selectionRecord({ profileId: profile, accountId,
   backendId: "https://example.test", id: "0".repeat(64), characterId: "20000000-0000-4000-8000-000000000001" });
+const authoredBlocks = [
+  { name: "场景", text: "{{char}} 与 {{user}}：{{getvar::region}}/{{getvar::weather}}/{{time}}", enabled: true },
+  { name: "停用", text: "勿发送", enabled: false },
+];
+function structuredPreset(name, authored) {
+  const materials = builtInRolePresets().find(item => item.id === "scene-roleplay").value.blocks
+    .filter(block => block.kind !== "custom");
+  return { schemaVersion: 1, name, blocks: [
+    ...materials.filter(block => block.kind !== "history"),
+    ...authored.map(block => ({ kind: "custom", ...block })),
+    ...materials.filter(block => block.kind === "history"),
+  ] };
+}
 const config = {
-  preset: { name: "叙事", blocks: [
-    { name: "场景", text: "{{char}} 与 {{user}}：{{getvar::region}}/{{getvar::weather}}/{{time}}", enabled: true },
-    { name: "停用", text: "勿发送", enabled: false },
-  ] },
+  preset: structuredPreset("叙事", authoredBlocks),
   persona: { name: "旅人", description: "{{user}} 造访 {{char}}" },
   rules: [{ name: "改写", pattern: "造访| 与 ", flags: "g", replacement: "／", enabled: true }],
   replies: [], variables: [{ name: "region", value: "" }],
@@ -26,6 +37,49 @@ async function usingStore(operation) {
   try { await operation(store, home); }
   finally { store.dispose(); await rm(home, { recursive: true, force: true }); }
 }
+
+test("四个分发预设已是V1，原实际升级结果的完整顺序、署名文本和合法字段不变", () => {
+  // Digests of the original runtime's normalized result before deleting its
+  // self-owned legacy path. Include kind, name, every text byte, enabled, role.
+  const before = {
+  "scene-roleplay": "3fa235355ed488ffd175dfd72c73c4055ca0174f24d7204d02876b4150769635",
+  "longform-interactive": "8517a6ecc5cdd3b19d82f0bb360977657b2a964128df61c4155331aa0f6e80f5",
+  "novel-writing": "ad5c3f1ac5b3bf0731021cfba7a18ea6fa2f3c9aee5c6948a8fdfa3dccc6e784",
+  "screenplay-writing": "a379a48669f6cc9dc2ca76192e7a9036a0e0f986d9ba85d7516110ba1ded2ead"
+};
+  let verified = 0;
+  for (const { id, value } of builtInRolePresets()) {
+    assert.equal(value.schemaVersion, 1);
+    if (!(id in before)) continue;
+    verified++;
+    assert.equal(value.blocks.length, 13);
+    assert.equal(value.blocks.filter(block => block.kind === "custom").length, 6);
+    const digest = createHash("sha256").update(JSON.stringify([value.name,
+      value.blocks.map(block => [block.kind, block.name, block.text, block.enabled, block.role])
+    ])).digest("hex");
+    assert.equal(digest, before[id], id);
+  }
+  assert.equal(verified, Object.keys(before).length);
+});
+
+test("旧无版本自家预设显式拒绝且不改已应用预设或库", async () => {
+  await usingStore(async store => {
+    const selected = role();
+    const before = store.view(selected, "legacy-rejected");
+    const unversioned = { name: "旧预设", blocks: authoredBlocks };
+    assert.throws(() => store.update(selected, "legacy-rejected", {
+      action: "apply", revision: before.sessionRevision, value: { ...config, preset: unversioned },
+    }), /不支持此预设版本/);
+    assert.throws(() => store.update(selected, "legacy-rejected", {
+      action: "save-preset", revision: before.libraryRevision, value: unversioned,
+    }), /不支持此预设版本/);
+    const after = store.view(selected, "legacy-rejected");
+    assert.deepEqual(after.applied, before.applied);
+    assert.deepEqual(after.library, before.library);
+    assert.equal(after.sessionRevision, before.sessionRevision);
+    assert.equal(after.libraryRevision, before.libraryRevision);
+  });
+});
 
 test("本地库、默认预设和会话版本分别保存，重启后恢复且不串账号", async () => {
   await usingStore(async (store, home) => {
@@ -45,7 +99,7 @@ test("本地库、默认预设和会话版本分别保存，重启后恢复且�
       assert.deepEqual(reopened.view(identity, "first").applied, saved.applied);
       assert.deepEqual(reopened.view(identity, "new").applied.preset, saved.applied.preset);
       assert.deepEqual(saved.applied.preset.blocks.filter(block => block.kind === "custom")
-        .map(({ kind: _kind, ...block }) => block), config.preset.blocks, "legacy authored text is retained exactly");
+        .map(({ kind: _kind, ...block }) => block), authoredBlocks, "V1 authored text is retained exactly");
     } finally { reopened.dispose(); }
   });
 });
@@ -67,8 +121,8 @@ test("变量目录与本地提示适配层解析角色全字段、别名、子�
     const fields = { name: "Ada", description: "{{user}}的朋友", personality: "冷静", nickname: "",
       alternate_greetings: ["欢迎", "再见"], depth_prompt: { text: "{{char}}的口吻", depth: 0 },
       tags: ["星空"], talkativeness: 0, character_version: "作者版本", __snapshotVersion: "12" };
-    const value = { ...config, rules: [], preset: { name: "字段", blocks: [{ name: "字段", enabled: true,
-      text: "{{description}}/{{char.personality}}/{{char.alternate_greetings.1}}/{{char.depth_prompt.depth}}/{{snapshot_version}}/{{version}}" }] } };
+    const value = { ...config, rules: [], preset: structuredPreset("字段", [{ name: "字段", enabled: true,
+      text: "{{description}}/{{char.personality}}/{{char.alternate_greetings.1}}/{{char.depth_prompt.depth}}/{{snapshot_version}}/{{version}}" }]) };
     const result = await store.compile(value, [], fields);
     assert.match(result.blocks.find(block => block.kind === "role").text, /旅人的朋友/);
     assert.equal(result.blocks.find(block => block.kind === "custom").text, "旅人的朋友/冷静/再见/0/12/作者版本");

@@ -22,17 +22,6 @@ function presetDelivery(message: PresetMessage): "system" | "unsupported" {
   return message.role === "system" && message.position === "beforeHistory" ? "system" : "unsupported";
 }
 type Preset = { schemaVersion: 1; name: string; blocks: Block[] };
-function legacyRoleMaterials(): Block[] {
-  return [
-    { kind: "system", name: "角色卡系统提示", text: "{{char.system_prompt}}", enabled: true },
-    { kind: "role", name: "角色核心", text: "你将扮演「{{char.name}}」。\n{{char.nickname}}\n\n{{char.description}}\n\n{{char.personality}}", enabled: true },
-    { kind: "persona", name: "用户人设", text: "【用户人设：{{user}}】\n{{persona_description}}", enabled: true },
-    { kind: "scenario", name: "场景", text: "【场景】\n{{char.scenario}}", enabled: true },
-    { kind: "examples", name: "对话示例", text: "【对话示例】\n{{char.example_messages}}", enabled: true },
-    { kind: "depth", name: "角色提示", text: "【角色提示】\n{{char.depth_prompt.text}}", enabled: true },
-    { kind: "history", name: "重要指令", text: "{{char.post_history_instructions}}", enabled: true },
-  ];
-}
 type Persona = { name: string; description: string };
 type Rule = { name: string; pattern: string; flags: string; replacement: string; enabled: boolean };
 type Reply = { name: string; group: string; text: string; enabled: boolean };
@@ -110,10 +99,10 @@ function list<T>(value: unknown, limit: number, map: (value: unknown) => T): T[]
 function preset(raw: unknown): Preset {
   if (raw === null) return defaultRolePreset();
   const input = obj(raw);
-  requireValue(input.schemaVersion === undefined || input.schemaVersion === 1, "不支持此预设版本");
-  const blocks = list(input.blocks, input.schemaVersion === undefined ? 30 : 40, raw => {
+  requireValue(input.schemaVersion === 1, "不支持此预设版本");
+  const blocks = list(input.blocks, 40, raw => {
     const block = obj(raw);
-    const kind = input.schemaVersion === undefined ? "custom" : block.kind;
+    const kind = block.kind;
     requireValue(["role", "persona", "scenario", "examples", "system", "depth", "history", "custom"].includes(kind as string), "预设分段类型无效");
     const name = text(block.name, 120, true);
     const role = block.role;
@@ -121,11 +110,6 @@ function preset(raw: unknown): Preset {
     return { kind: kind as BlockKind, name: kind === "system" && name === "角色系统提示" ? "角色卡系统提示" : name,
       text: text(block.text, 6000), enabled: enabled(block.enabled), ...(isPromptRole(role) ? { role } : {}) };
   });
-  if (input.schemaVersion === undefined) {
-    const defaults = legacyRoleMaterials();
-    blocks.unshift(...defaults.filter(block => block.kind !== "history"));
-    blocks.push(...defaults.filter(block => block.kind === "history"));
-  }
   requireValue(blocks.filter(block => block.kind === "role").length === 1, "预设必须保留一个角色核心分段");
   const core = blocks.find(block => block.kind === "role")!;
   requireValue(core.enabled && ["name", "description", "personality"].every(field =>
