@@ -1,15 +1,19 @@
 import { createHash } from "node:crypto";
 import type { WorldInfoContext } from "./core-worker.js";
-import type { FixedCompileInput } from "./fixed-compile.js";
 import { loadInstalledRole, type InstalledRoleGraph } from "./installed-role.js";
 import { discoverEditionHost, normalizeEditionBinding, type EditionHostBinding } from "./device-host-discovery.js";
-import { EditionGrantRejected, EditionHostChanged, EditionHostUnavailable, isEditionRegistration, WorkspaceEditionReader } from "./workspace-edition-reader.js";
+import { EditionGrantRejected, EditionHostChanged, EditionHostUnavailable, isEditionRegistration, normalizeEditionHost, WorkspaceEditionReader } from "./workspace-edition-reader.js";
 import type { ResolveInjectionsRequest } from "../client/index.js";
+import type { FixedCompileInput } from "./fixed-compile.js";
 
 export const INSTALLED_ROLE_SCHEMA = "starry.installed-role";
 const digest = /^[a-f0-9]{64}$/;
 const operation = /^[A-Za-z0-9][A-Za-z0-9-]{0,127}$/;
 type Grant = { kind: "grant"; payload: unknown };
+export interface DevicePairingGrant {
+  kind: "grant";
+  payload: { schemaVersion: 1; host: Readonly<EditionHostBinding>; clientId: string; credential: string };
+}
 type CredentialRecord = Grant | { kind: "api-key" };
 
 /** Structural subset of the DSH credentials record service (not environment fallback refs). */
@@ -65,11 +69,13 @@ export class DeviceRoleRuntime {
   #stepRecords = new WeakMap<DeviceRoleStep, string>();
   readonly #profileId: string;
   readonly #credentials: DeviceCredentials;
+
   readonly #discover: typeof discoverEditionHost;
 
   constructor(profileId: string, credentials: DeviceCredentials, discover = discoverEditionHost) {
     this.#profileId = profileId;
     this.#credentials = credentials;
+
     this.#discover = discover;
     this.credentialKey = `starry/workspace-device-${fingerprint(profileId)}`;
   }
@@ -89,20 +95,40 @@ export class DeviceRoleRuntime {
     return next;
   }
 
-  async pair(host: EditionHostBinding, ticket: string, signal?: AbortSignal): Promise<{ pairingId: string }> {
+  /** Discovery is read-only and does not take a ticket. Preserve cancellation across the owner's prompts. */
+  async preflightPairing(host: EditionHostBinding, signal?: AbortSignal): Promise<AbortSignal> {
+    const current = this.signal(signal);
+    await this.discoverPairingHost(normalizeEditionBinding(host), current);
+    return current;
+  }
+
+  private async discoverPairingHost(identity: EditionHostBinding, signal: AbortSignal) {
+    signal.throwIfAborted();
+    const address = normalizeEditionHost(await this.#discover(identity, signal));
+    signal.throwIfAborted();
+    // An invitation describes one exact running Host. Rediscovery of an already
+    // stored pairing is separate and may follow that Host to a different port.
+    if (address.origin !== identity.origin || address.workspaceId !== identity.workspaceId ||
+        address.instanceId !== identity.instanceId || address.componentsDigest !== identity.componentsDigest) {
+      throw new Error("Discovered Workspace Host does not match the invitation");
+    }
+    return address;
+  }
+
+  pairViaAuthorization(host: EditionHostBinding, ticket: string, signal: AbortSignal,
+    commit: (record: DevicePairingGrant) => Promise<void>): Promise<{ pairingId: string }> {
     // Called only by an explicit owner action; each ticket is consumed once.
-    return await this.serialize(async () => {
+    return this.serialize(async () => {
       const current = this.signal(signal);
       const identity = normalizeEditionBinding(host);
-      const address = await this.#discover(identity, current);
+      const address = await this.discoverPairingHost(identity, current);
       const { clientId, credential, grant } = await WorkspaceEditionReader.pair(address, ticket, current);
       const reader = new WorkspaceEditionReader(address, grant);
       await reader.assertRead(current);
       current.throwIfAborted();
-      await this.#credentials.modifyRecord(this.credentialKey, async () => {
-        current.throwIfAborted();
-        return { kind: "grant", payload: { schemaVersion: 1, host: identity, clientId, credential } };
-      });
+      await commit({ kind: "grant", payload: { schemaVersion: 1, host: identity, clientId, credential } });
+      // A successful host commit may itself emit a credential-update event
+      // that aborts this runtime signal. Persistence has already succeeded.
       this.credentialUpdated(this.credentialKey);
       this.#authorized = { digest: fingerprint([identity, clientId, credential]), origin: address.origin, reader };
       return { pairingId: this.pairingId(identity.workspaceId) };
@@ -185,7 +211,27 @@ export class DeviceRoleRuntime {
     if (selected.digest !== (await this.credential(signal, selected.pairingId)).digest) {
       throw new Error("Workspace Host pairing changed");
     }
-    return { ...page, pairingId: selected.pairingId };
+    return { ...page, pairingId: selected.pairingId, clientId: selected.clientId };
+  }
+
+  async installTarget(parent: AbortSignal) {
+    const { pairingId, clientId } = await this.credential(this.signal(parent));
+    return { pairingId, clientId };
+  }
+
+  async ensureCharacter(target: { pairingId: string; editionId: string }, clientId: string,
+    accountId: string, requestKey: string, parent: AbortSignal, installing?: () => void): Promise<void> {
+    const signal = this.signal(parent);
+    const binding = await this.authorized(signal, target.pairingId);
+    if (binding.clientId !== clientId) throw new Error("本机设备登记已更换，请重新确认");
+    if (!await binding.reader.editionReady(target.editionId, signal)) {
+      const current = await this.authorized(signal, target.pairingId, binding.digest);
+      installing?.();
+      await current.reader.installCharacter(current, accountId, target.editionId, requestKey, signal);
+      const checked = await this.authorized(signal, target.pairingId, binding.digest);
+      if (!await checked.reader.editionReady(target.editionId, signal)) throw new Error("设备库回读未找到已就绪的目标固定版");
+    }
+    if ((await this.credential(signal, target.pairingId)).digest !== binding.digest) throw new Error("设备配对已变更，请重试");
   }
 
   async prepare(editionId: string, operationId: string, parent?: AbortSignal, confirmedPairing?: string): Promise<DeviceRoleStep> {
@@ -292,5 +338,6 @@ export class DeviceRoleRuntime {
     this.#closed = true;
     this.#authorized = undefined;
     this.#active.abort(new Error("Device role runtime stopped"));
+
   }
 }

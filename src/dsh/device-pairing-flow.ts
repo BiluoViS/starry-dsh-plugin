@@ -1,4 +1,4 @@
-import { DeviceRoleRuntime } from "./device-role-runtime.js";
+import { DeviceRoleRuntime, type DevicePairingGrant } from "./device-role-runtime.js";
 import { normalizeEditionBinding } from "./device-host-discovery.js";
 
 type Prompt = { kind: "text" | "secret"; message: string; placeholder?: string };
@@ -7,7 +7,7 @@ export interface WorkspaceAuthorizationHost {
     key: string;
     label: string;
     methods: readonly { id: string; label: string }[];
-    run(session: { signal: AbortSignal; prompt(prompt: Prompt): Promise<string> }): Promise<void>;
+    run(session: { signal: AbortSignal; prompt(prompt: Prompt): Promise<string>; commit(record: DevicePairingGrant): Promise<void> }): Promise<void>;
   }): () => void;
 }
 
@@ -18,6 +18,7 @@ export function registerWorkspacePairingAuthorization(host: WorkspaceAuthorizati
     label: "Starry 本机角色库",
     methods: [{ id: "workspace-read", label: "配对本机 Workspace（只读）" }],
     async run(session) {
+      if (typeof session.commit !== "function") throw new Error("This Harness host does not support safe Workspace pairing commits");
       const raw = await session.prompt({ kind: "text", message: "粘贴 Workspace Host 的连接信息（不含配对票据）",
         placeholder: '{"origin":"http://127.0.0.1:12345","workspaceId":"…","instanceId":"…","componentsDigest":"…","workspaceRoot":"…"}' });
       if (typeof raw !== "string" || raw.length > 4096) throw new Error("Workspace Host 连接信息无效");
@@ -32,8 +33,10 @@ export function registerWorkspacePairingAuthorization(host: WorkspaceAuthorizati
         throw new Error("Workspace Host 连接信息无效");
       }
       const identity = normalizeEditionBinding({ origin, workspaceId, instanceId, componentsDigest, workspaceRoot });
+      const current = await runtime.preflightPairing(identity, session.signal);
+      current.throwIfAborted();
       const ticket = await session.prompt({ kind: "secret", message: "粘贴本机 Workspace 的一次性配对票据；只申请设备库读取权限" });
-      await runtime.pair(identity, ticket.trim(), session.signal);
+      await runtime.pairViaAuthorization(identity, ticket.trim(), current, record => session.commit(record));
     },
   });
 }

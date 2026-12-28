@@ -46,6 +46,18 @@ async function fixture(t) {
         client_id: switches.wrongClient ? registration.clientId.replace(/1$/, '2') : registration.clientId,
         ...(pairing ? { credential: registration.credential } : {}),
         grant: switches.acceptedGrant, scopes: switches.broad ? ['editionRead', 'write'] : ['editionRead'] }));
+    } else if (req.url === '/api/workspace/v1/local-clients/edition-install') {
+      const chunks = [];
+      for await (const chunk of req) chunks.push(chunk);
+      assert.equal(req.headers.authorization, undefined);
+      assert.equal(req.headers.origin, undefined);
+      assert.equal(req.method, 'POST');
+      assert.deepEqual(JSON.parse(Buffer.concat(chunks)), { workspace_id: 'W', instance_id: 'I',
+        client_id: registration.clientId, credential: registration.credential, account_id: '1001',
+        edition_id: edition, request_key: 'c'.repeat(64) });
+      switches.installed?.();
+      res.writeHead(switches.installStatus ?? 200, { 'content-type': 'application/json' });
+      res.end(JSON.stringify(switches.receipt ?? { edition_id: edition, status: 'ready' }));
     } else if (req.url === '/api/workspace/v1/local-clients/edition-reference') {
       const chunks = [];
       for await (const chunk of req) chunks.push(chunk);
@@ -120,6 +132,48 @@ test('reference writes stay on the native registration path and require an exact
   assert.ok(calls.every(([, authorization]) => authorization === undefined));
 });
 
+test('paired installation checks exact status, authority, receipt, independent reread and registration', async t => {
+  const { config, switches, calls } = await fixture(t);
+  let entry;
+  const runtime = new DeviceRoleRuntime('profile', {
+    readRecord: async () => entry, modifyRecord: async (_, update) => { entry = await update(entry); },
+  }, async () => config);
+  t.after(() => runtime.dispose());
+  const signal = new AbortController().signal;
+  const { pairingId } = await runtime.pairViaAuthorization({ ...config, workspaceRoot: process.cwd() }, 'test-one-time', signal, async record => { entry=record; });
+  const target = await runtime.installTarget(signal);
+  assert.deepEqual(target, { pairingId, clientId: registration.clientId });
+  const run = () => runtime.ensureCharacter({ pairingId, editionId: edition }, target.clientId, '1001', 'c'.repeat(64), signal);
+  const writes = () => calls.filter(([url]) => url.endsWith('/edition-install')).length;
+  const ready = { edition_id: edition, status: 'ready' };
+  switches.inspected = ready;
+  await run();
+  for (const bad of [{ ...ready, edition_id: h }, { ...ready, status: 'damaged' }, {}]) {
+    switches.inspected = bad;
+    await assert.rejects(run());
+  }
+  assert.equal(writes(), 0);
+  switches.inspected = { ...ready, status: 'missing' };
+  switches.installStatus = 403;
+  await assert.rejects(run(), /授权/);
+  switches.installStatus = 200;
+  for (const bad of [{ ...ready, edition_id: h }, { ...ready, status: 'pending' }]) {
+    switches.receipt = bad;
+    await assert.rejects(run(), /未确认目标/);
+  }
+  switches.receipt = ready;
+  await assert.rejects(run(), /回读/);
+  switches.inspected = { ...ready, status: 'pending' };
+  switches.installed = () => { switches.inspected = ready; };
+  await run();
+  assert.equal(writes(), 5);
+  await run();
+  assert.equal(writes(), 5);
+  switches.inspected = { ...ready, status: 'missing' };
+  switches.installed = () => { entry.payload.clientId = registration.clientId.replace(/1$/, '2'); };
+  await assert.rejects(run(), /pairing changed/);
+});
+
 test('cold runtime resumes registration and refreshes expired grants without replacing the profile credential', async t => {
   const { config, switches, calls } = await fixture(t);
   const entries = new Map();
@@ -132,7 +186,7 @@ test('cold runtime resumes registration and refreshes expired grants without rep
   let located = config;
   const locate = async () => located;
   const first = new DeviceRoleRuntime('dsh-profile', credentials, locate);
-  const { pairingId } = await first.pair(binding, 'test-one-time');
+  const { pairingId } = await first.pairViaAuthorization(binding, 'test-one-time', new AbortController().signal, async record => { entries.set(first.credentialKey,record); });
   const stored = entries.get(first.credentialKey);
   assert.deepEqual(stored.payload, { schemaVersion: 1, host: binding, ...registration });
   first.dispose();
@@ -231,7 +285,7 @@ test('diagnoses fixed-version failure only from a matching status at the paired 
 
 test('refuses another Host, redirects and URL aliases without leaking the grant', async t => {
   const { config, reader, switches, calls } = await fixture(t);
-  for (const origin of ['http://localhost:2345', 'http://2130706433:2345', 'http://127.0.0.1:2345/@other', 'http://user@127.0.0.1:2345']) {
+  for (const origin of ['http://192.0.2.1:2345', 'http://localhost:2345', 'http://2130706433:2345', 'http://127.0.0.1:2345/@other', 'http://user@127.0.0.1:2345']) {
     assert.throws(() => new WorkspaceEditionReader({ ...config, origin }, grant), /loopback/);
   }
   switches.changeInstance = true;
