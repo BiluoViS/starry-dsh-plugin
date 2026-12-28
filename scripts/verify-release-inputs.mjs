@@ -46,6 +46,23 @@ export function readWorkspaceGit(repo) {
   return { head: git('rev-parse', '--verify', 'HEAD'), status: git('status', '--porcelain=v1', '--untracked-files=all') };
 }
 
+// Integration fixtures must name their own exact clean producer; an opt-in
+// missing either the checkout or its revision fails before touching a repo.
+export function checkFixedTestSource(label, root, expectedRevision, files) {
+  assert.ok(typeof root === 'string' && isAbsolute(root), `${label} requires an explicit absolute producer source directory`);
+  assert.ok(typeof expectedRevision === 'string' && revision.test(expectedRevision), `${label} requires an explicit 40-hex producer revision`);
+  const canonical = realpathSync(root), actual = readWorkspaceGit(canonical);
+  assert.equal(actual.head, expectedRevision, `${label} producer revision differs`);
+  assert.equal(actual.status, '', `${label} has dirty producer input`);
+  for (const file of files) {
+    assert.ok(typeof file === 'string' && !isAbsolute(file) && !file.split(/[\\/]/).some(part => !part || part === '.' || part === '..'), 'Invalid required producer path');
+    assert.ok(existsSync(resolve(canonical, file)), `${label} missing required producer path: ${file}`);
+    const tracked = execFileSync('git', ['--no-optional-locks', '-C', canonical, 'ls-tree', 'HEAD', '--', file], { encoding: 'utf8' }).trim();
+    assert.ok(tracked, `${label} required producer path is not in the fixed revision: ${file}`);
+  }
+  return canonical;
+}
+
 export function checkWorkspaceSources(lock, inspect) {
   checkSourceProjection();
   assert.equal(lock?.schema_version, 1, 'Invalid App release lock schema');
