@@ -120,6 +120,39 @@ test("Unicode paging reconstructs text and structured JSON without UTF16 offset 
   }
 });
 
+test("catalog pagination requires matching continuation and terminal fields", async () => {
+  // Mirror the page tuples exercised by the Go transport test.
+  const continuation = { hasMore: true, nextCursor: "next", endReason: "limit" };
+  for (const page of [complete, continuation]) {
+    const requests = [];
+    await new CatalogReader(async path => {
+      requests.push(path);
+      return { ...pageContent(cardId, {}), page: requests.length === 1 ? page : complete };
+    }, signal).readContent("/content");
+    assert.deepEqual(requests, ["/content?bodyLimit=12000&cursor=",
+      ...(page.hasMore ? ["/content?bodyLimit=12000&cursor=next"] : [])]);
+  }
+  for (const page of [
+    { ...complete, endReason: "limit" },
+    { ...continuation, endReason: "complete" },
+    { ...complete, nextCursor: "next" },
+    { ...continuation, nextCursor: "" },
+    { hasMore: false, nextCursor: "" },
+    { nextCursor: "", endReason: "complete" },
+    { hasMore: false, endReason: "complete" },
+    { ...complete, nextCursor: null },
+    { ...complete, hasMore: "false" },
+    null, undefined,
+  ]) {
+    let requests = 0;
+    await assert.rejects(new CatalogReader(async () => {
+      requests++;
+      return { ...pageContent(cardId, {}), page };
+    }, signal).readContent("/content"), /Invalid (catalog page continuation|page)/);
+    assert.equal(requests, 1);
+  }
+});
+
 test("persona source checks access and version before and after reading the character", async () => {
   const read = ({ revoke = false, changed = false } = {}) => {
     let access = 0, version = 0;
