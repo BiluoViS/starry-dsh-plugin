@@ -63,8 +63,6 @@ interface DeviceOperations {
   prepare(selection: DeviceSelection, operationId: string, signal: AbortSignal): Promise<InstalledRoleReference>;
   confirm(role: InstalledRoleReference, signal: AbortSignal): Promise<void>;
   referenceOwner(role: InstalledRoleReference, signal: AbortSignal): Promise<string>;
-  matchInstallDevice(device: { workspaceId: string; instanceId: string }, signal: AbortSignal, pairingId?: string):
-    Promise<{ pairingId: string; clientId: string }>;
   maintainReference(role: InstalledRoleReference, clientId: string, key: string,
     action: "register" | "release", signal: AbortSignal): Promise<void>;
   commit(agent: Agent, role: InstalledRoleReference, signal: AbortSignal, guard: () => void, parked?:boolean): Promise<void>;
@@ -81,7 +79,6 @@ type Intent = {
   kind: "new" | "update";
   role?: RoleSelection;
   installed?: DeviceSelection;
-  webUpdate?: { workspaceId: string; instanceId: string; priorEditionId: string };
   sourceId?: string;
   workspaceId?: string;
   dedicatedWorkspace?: true;
@@ -130,7 +127,9 @@ interface Active {
 function parseIntent(input: Record<string, unknown>): Intent {
   const kind = input.kind;
   if (kind !== "new" && kind !== "update") throw new Error("角色操作无效");
-  const { sourceId, workspaceId, snapshotId, dedicatedWorkspace, recoveryOnly, installed, webUpdate } = input;
+  // Never reinterpret a retired Web selection or journal as a local owner update.
+  if (Object.hasOwn(input, "webUpdate")) throw new Error("当前仅支持在原版 DSH 本机侧栏更换固定版本");
+  const { sourceId, workspaceId, snapshotId, dedicatedWorkspace, recoveryOnly, installed } = input;
   const valid = (value: unknown, pattern: RegExp): value is string => typeof value === "string" && pattern.test(value);
   if (installed !== undefined) {
     const selected = installed as Partial<DeviceSelection> | null;
@@ -143,19 +142,12 @@ function parseIntent(input: Record<string, unknown>): Intent {
           : !valid(sourceId, ID) || workspaceId !== undefined || dedicated)) {
       throw new Error("已安装角色操作必须指定配对、版本及目标工作区或原会话");
     }
-    const web = webUpdate as Partial<NonNullable<Intent["webUpdate"]>> | null;
-    if (web !== undefined && (kind !== "update" || !web || typeof web !== "object" ||
-        Object.keys(web).length !== 3 || !valid(web.workspaceId, ID) || !valid(web.instanceId, ID) ||
-        !valid(web.priorEditionId, HASH) || web.priorEditionId === selected.editionId)) {
-      throw new Error("网页换版必须指定安装设备和当前会话版本");
-    }
     return { kind, ...(kind === "new"
         ? (workspaceId === undefined ? { dedicatedWorkspace: true as const } : { workspaceId: workspaceId as string })
         : { sourceId: sourceId as string }),
-      installed: { pairingId: selected.pairingId, editionId: selected.editionId },
-      ...(web ? { webUpdate: { workspaceId: web.workspaceId!, instanceId: web.instanceId!, priorEditionId: web.priorEditionId! } } : {}) };
+      installed: { pairingId: selected.pairingId, editionId: selected.editionId } };
   }
-  if (webUpdate !== undefined || sourceId !== undefined && !valid(sourceId, ID) || workspaceId !== undefined && !valid(workspaceId, ID) ||
+  if (sourceId !== undefined && !valid(sourceId, ID) || workspaceId !== undefined && !valid(workspaceId, ID) ||
       snapshotId !== undefined && !valid(snapshotId, HASH) ||
       recoveryOnly !== undefined && (recoveryOnly !== true || kind !== "update") ||
       dedicatedWorkspace !== undefined && (dedicatedWorkspace !== true || !sourceId || kind !== "new" || workspaceId !== undefined) ||
@@ -245,10 +237,6 @@ export class RoleOperations {
         if (value.intent.kind !== "update" || value.intent.installed?.pairingId !== value.priorReference.pairingId ||
             value.base !== digest(value.priorReference)) throw new Error("原会话引用记录不匹配");
         readInstalledRole(value.priorReference);
-      }
-      if (value.intent.webUpdate && ["prepared", "committing", "ready"].includes(value.phase) &&
-          (!value.referenceClientId || value.priorReference?.editionId !== value.intent.webUpdate.priorEditionId)) {
-        throw new Error("网页换版预览记录不匹配");
       }
       if (value.selection) value.selection = parseRoleSelection(value.selection);
       if (value.role) {
@@ -682,7 +670,6 @@ export class RoleOperations {
       try {
         if (value.phase === "received" && value.intent.installed) {
           if (!this.device) throw new Error("本机角色服务尚未就绪");
-          const web = value.intent.webUpdate;
           if (value.acquisition) {
             state.message = "正在核对并准备本机固定版…";
             await this.device.ensureCharacter(value.intent.installed, value.referenceClientId!,
@@ -703,19 +690,11 @@ export class RoleOperations {
             if ("pairingId" in prior && prior.pairingId !== value.intent.installed.pairingId) {
               throw new Error("此会话属于另一设备库，请重新连接原设备库后更换版本");
             }
-            if (web) {
-              if (!("editionId" in prior) || prior.editionId !== web.priorEditionId) {
-                throw new Error("原会话版本已改变，请重新选择");
-              }
-              value.priorReference = record as InstalledRoleReference;
-              value.referenceClientId = (await this.device.matchInstallDevice(
-                web, state.controller.signal, value.intent.installed.pairingId)).clientId;
-            }
             value.base = digest(record);
             value.priorTitle = "titleAtSelection" in prior ? prior.titleAtSelection : prior.title;
           }
           const role = await this.device.prepare(value.intent.installed, id, state.controller.signal);
-          if ((web || value.acquisition) && await this.device.referenceOwner(role, state.controller.signal) !== value.referenceClientId) {
+          if (value.acquisition && await this.device.referenceOwner(role, state.controller.signal) !== value.referenceClientId) {
             throw new Error("设备配对已更换，请重新确认");
           }
           await this.serial(async () => {
@@ -828,15 +807,6 @@ export class RoleOperations {
         }
         return reply(await this.device.list(input.cursor ?? "", request.signal));
       }
-      if (input.action === "installed-match") {
-        if (!this.device || Object.keys(input).length !== 3 ||
-            typeof input.workspaceId !== "string" || !ID.test(input.workspaceId) ||
-            typeof input.instanceId !== "string" || !ID.test(input.instanceId)) {
-          return reply({ message: "安装设备参数无效" }, 400);
-        }
-        const { pairingId } = await this.device.matchInstallDevice(input, request.signal);
-        return reply({ pairingId });
-      }
       if (input.action === "installed-check") {
         if (!this.device || Object.keys(input).length !== 2 ||
             typeof input.sourceId !== "string" || !ID.test(input.sourceId)) {
@@ -915,7 +885,6 @@ export class RoleOperations {
             return reply({ message: "旧云端角色操作已退役，请选择本机已安装版本" }, 410);
           }
           const intent = parseIntent(input);
-          if(this.device?.owned && intent.webUpdate) return reply({message:"当前仅支持在原版 DSH 本机侧栏更换固定版本"},409);
           if (value && digest(value.intent) !== digest(intent)) return reply({ message: "同一请求不能改变角色或工作区" }, 409);
           if (!value) { value = { intent, phase: "received" }; await this.save(id, value); }
         }

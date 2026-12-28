@@ -742,7 +742,6 @@ export function apply(ctx: Context, config: Config) {
           prepare:async(selection,id,signal)=>(await requireDeviceRuntime().prepare(selection.editionId,id,signal,selection.pairingId)).role,
           confirm:(role,signal)=>requireDeviceRuntime().confirmReference(role,signal),
           referenceOwner:(role,signal)=>requireDeviceRuntime().referenceOwner(role,signal),
-          matchInstallDevice:(device,signal,pairing)=>requireDeviceRuntime().matchInstallDevice(device,signal,pairing),
           maintainReference:(role,client,key,action,signal)=>requireDeviceRuntime().maintainReference(role,client,key,action,signal),
           commit:(agent,role,signal,guard,parked)=>{
             const config=conversationConfig,runtime=requireDeviceRuntime();

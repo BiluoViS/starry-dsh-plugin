@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
-import { mkdtemp, rm } from "node:fs/promises";
+import { mkdtemp, rm, readFile, writeFile } from "node:fs/promises";
+import { createHash } from "node:crypto";
 import { tmpdir } from "node:os";
 import { setTimeout } from "node:timers/promises";
 import { join } from "node:path";
@@ -11,7 +12,7 @@ import { selectionRecord } from "./role-fixtures.mjs";
 import { nativeFixedRoleStore, FIXED_ROLE_UNAVAILABLE } from "../lib/dsh/native-fixed-role-store.js";
 import { fixture as storageFixture } from "./fixed-role-store-fixture.mjs";
 
-async function fixture(t, useOwner = false) {
+async function fixture(t, useOwner = false, warn = error => assert.fail(String(error))) {
   const home = await mkdtemp(join(tmpdir(), "starry-role-op-"));
   const agents = new Map(), created = [], archived = [];
   const workspace = { id: "workspace-1", path: await import("node:fs/promises").then(fs => fs.realpath(home)),
@@ -129,12 +130,6 @@ async function fixture(t, useOwner = false) {
       assert.equal(role.pairingId, installed.pairingId);
     },
     async referenceOwner() { return client; },
-    async matchInstallDevice(device, _signal, pairing = installed.pairingId) {
-      if (pairing !== installed.pairingId || device.workspaceId !== "host-library" || device.instanceId !== "host-instance") {
-        throw new Error("another installation device");
-      }
-      return { pairingId: pairing, clientId: client };
-    },
     async maintainReference(role, expected, key, action, signal) {
       signal.throwIfAborted();
       if (expected !== client) throw new Error("registration has changed");
@@ -167,7 +162,7 @@ async function fixture(t, useOwner = false) {
   let operations;
   const restart = (cloud = true) => {
     operations?.dispose();
-    operations = new RoleOperations(home, "isolated-profile", host, cloud ? () => roleAdapter : undefined, error => assert.fail(String(error)),
+    operations = new RoleOperations(home, "isolated-profile", host, cloud ? () => roleAdapter : undefined, warn,
       async () => join(home, "documents"), () => ["预设「自定义」"], device);
   };
   restart();
@@ -187,7 +182,8 @@ async function fixture(t, useOwner = false) {
     assert.fail("owner operation did not settle");
   };
   const start = requestId => post({ action: "start", kind: "new", role: parameters, workspaceId: workspace.id, requestId });
-  return { post, start, settled, restart, native, stored, recover: () => operations.recover(), agents, created, archived, installed, nextId, parameters, workspaces,
+  const journalPath = id => join(home, "starry", createHash("sha256").update(JSON.stringify("isolated-profile")).digest("hex"), "role-operations", id + ".json");
+  return { post, start, settled, restart, native, stored, journalPath, recover: () => operations.recover(), agents, created, archived, installed, nextId, parameters, workspaces,
     receipts, pins, replaceRegistration: () => { client = "fa04982e-b251-4356-b1e5-1f3d838cb131"; },
     referenceAuthorized: value => { referenceAuthorized = value; }, loseResponse: action => { lostAction = action; },
     unavailable: value => { unavailable = value; },
@@ -376,52 +372,74 @@ test("edition changes preserve history and both pins until flush; release is saf
   assert.equal(suite.pins.size, 1);
 });
 
-test("Web preview freezes the installation device, prior edition and registration", async t => {
-  const suite = await fixture(t);
-  const match = { action: "installed-match", workspaceId: "host-library", instanceId: "host-instance" };
-  assert.deepEqual(await suite.post(match), { http: 200, pairingId: suite.installed.pairingId });
-  assert.match((await suite.post({ ...match, instanceId: "wrong" })).message, /another installation device/);
-  await suite.post({ action: "start", kind: "new", requestId: "existing", installed: suite.installed, workspaceId: "workspace-1" });
-  const { sessionId } = await suite.settled("existing");
-  const agent = suite.agents.get(sessionId);
-  const initial = agent.events.slice();
-  const start = { action: "start", kind: "update", requestId: "web-preview", sourceId: sessionId,
-    installed: { ...suite.installed, editionId: suite.nextId },
-    webUpdate: { workspaceId: "host-library", instanceId: "host-instance", priorEditionId: suite.installed.editionId } };
-  await suite.post({ ...start, requestId: "different-install", webUpdate: { ...start.webUpdate, instanceId: "wrong" } });
-  assert.match((await suite.settled("different-install")).message, /another installation device/);
-  await suite.post({ ...start, requestId: "changed-binding", webUpdate: { ...start.webUpdate, priorEditionId: "c".repeat(64) } });
-  assert.match((await suite.settled("changed-binding")).message, /原会话版本已改变/);
-  await suite.post(start);
-  assert.equal((await suite.settled(start.requestId)).snapshotId, suite.nextId);
-  assert.deepEqual(agent.events, initial);
-  assert.equal(suite.pins.size, 1);
-  suite.replaceRegistration();
-  suite.restart(false);
-  await suite.post({ action: "apply", requestId: start.requestId });
-  assert.match((await suite.settled(start.requestId)).message, /registration has changed/);
-  assert.deepEqual(agent.events, initial);
-  assert.equal(suite.pins.size, 1);
+test("retired Web role updates are rejected without state changes; native role update remains available", async t => {
+  for (const owned of [true, false]) {
+    const suite = await fixture(t, owned); suite.restart(false);
+    const match = { action: "installed-match", workspaceId: "host-library", instanceId: "host-instance" };
+    assert.ok((await suite.post(match)).http >= 400, "retired match must not disclose a pairing");
+    await suite.post({ action: "start", kind: "new", requestId: "existing", installed: suite.installed, workspaceId: "workspace-1" });
+    const { sessionId } = await suite.settled("existing");
+    const read = () => owned ? suite.native.read(sessionId) : suite.agents.get(sessionId).events.at(-1).data;
+    const prior = structuredClone(read()), pins = [...suite.pins], events = structuredClone(suite.agents.get(sessionId).events);
+    const start = { action: "start", kind: "update", requestId: "native-preview", sourceId: sessionId,
+      installed: { ...suite.installed, editionId: suite.nextId } };
+    const webUpdate = { workspaceId: "host-library", instanceId: "host-instance", priorEditionId: suite.installed.editionId };
+    for (const candidate of [webUpdate, null, {}]) {
+      assert.equal((await suite.post({ ...start, requestId: "retired-web-preview", webUpdate: candidate })).http, 409);
+      assert.equal((await suite.post({ action: "status", requestId: "retired-web-preview" })).http, 404);
+      assert.deepEqual(read(), prior); assert.deepEqual([...suite.pins], pins);
+      assert.deepEqual(suite.agents.get(sessionId).events, events);
+    }
+    await suite.post(start); assert.equal((await suite.settled(start.requestId)).status, "prepared");
+    assert.deepEqual(read(), prior);
+    await suite.post({ action: "apply", requestId: start.requestId });
+    const accepted = await suite.settled(start.requestId); assert.equal(accepted.status, "committed", JSON.stringify(accepted));
+    assert.equal(accepted.sessionId, sessionId); assert.equal(read().editionId, suite.nextId); assert.equal(suite.created.length, 1);
+    if (owned) assert.deepEqual(suite.agents.get(sessionId).events, events);
+  }
 });
 
-test("a prepared Web confirmation cannot replace a binding that went away and back", async t => {
-  const suite = await fixture(t);
+test("retired persisted Web intent cannot resume as a native confirmation", async t => {
+  const warnings = [];
+  const suite = await fixture(t, true, error => warnings.push(String(error))); suite.restart(false);
+  await suite.post({ action: "start", kind: "new", requestId: "existing", installed: suite.installed, workspaceId: "workspace-1" });
+  const { sessionId } = await suite.settled("existing");
+  const requestId = "retired-journal";
+  await suite.post({ action: "start", kind: "update", sourceId: sessionId, requestId, installed: { ...suite.installed, editionId: suite.nextId } });
+  assert.equal((await suite.settled(requestId)).status, "prepared");
+  const file = suite.journalPath(requestId), journal = JSON.parse(await readFile(file, "utf8"));
+  journal.intent.webUpdate = { workspaceId: "host-library", instanceId: "host-instance", priorEditionId: suite.installed.editionId };
+  journal.phase = "committing";
+  const raw = JSON.stringify(journal); await writeFile(file, raw);
+  suite.restart(false);
+  const prior = structuredClone(suite.native.read(sessionId)), pins = [...suite.pins];
+  await suite.recover();
+  assert.equal(warnings.length, 1);
+  assert.equal((await suite.post({ action: "status", requestId })).http, 409);
+  assert.equal((await suite.post({ action: "apply", requestId })).http, 409);
+  assert.deepEqual(suite.native.read(sessionId), prior); assert.deepEqual([...suite.pins], pins);
+  assert.equal(await readFile(file, "utf8"), raw, "retired journal is not modified or replayed");
+});
+
+test("a prepared native confirmation cannot replace a binding that went away and back", async t => {
+  const suite = await fixture(t, true); suite.restart(false);
   await suite.post({ action: "start", kind: "new", requestId: "existing", installed: suite.installed, workspaceId: "workspace-1" });
   const { sessionId } = await suite.settled("existing");
   const next = { ...suite.installed, editionId: suite.nextId };
   const base = { action: "start", kind: "update", sourceId: sessionId, installed: next };
-  await suite.post({ ...base, requestId: "web-old-preview",
-    webUpdate: { workspaceId: "host-library", instanceId: "host-instance", priorEditionId: suite.installed.editionId } });
-  assert.equal((await suite.settled("web-old-preview")).status, "prepared");
+  await suite.post({ ...base, requestId: "native-old-preview" });
+  assert.equal((await suite.settled("native-old-preview")).status, "prepared");
   for (const [requestId, installed] of [["independent-update", next], ["return-to-old-edition", suite.installed]]) {
     await suite.post({ ...base, requestId, installed });
     assert.equal((await suite.settled(requestId)).status, "prepared");
     await suite.post({ action: "apply", requestId });
     assert.equal((await suite.settled(requestId)).sessionId, sessionId);
   }
+  const prior = structuredClone(suite.native.read(sessionId));
   const events = suite.agents.get(sessionId).events.slice();
-  await suite.post({ action: "apply", requestId: "web-old-preview" });
-  assert.match((await suite.settled("web-old-preview")).message, /会话在准备期间已改变/);
+  await suite.post({ action: "apply", requestId: "native-old-preview" });
+  assert.equal((await suite.settled("native-old-preview")).status, "error");
+  assert.deepEqual(suite.native.read(sessionId), prior);
   assert.deepEqual(suite.agents.get(sessionId).events, events);
   assert.equal(suite.pins.size, 1);
 });

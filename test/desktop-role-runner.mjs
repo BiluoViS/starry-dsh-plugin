@@ -242,18 +242,9 @@ try {
   assert.deepEqual(workspace.sessionIds, [session.id]);
   assert.equal(session.header.cwd, workdir);
   if (replacement) {
-    const nextRequest = installedProgram ? "web-reselection" : "native-reselection";
+    const nextRequest = "native-reselection";
     const start = { action: "start", kind: "update", sourceId: session.id,
       installed: { editionId: replacement, pairingId }, requestId: nextRequest };
-    if (installedProgram) {
-      start.webUpdate = { workspaceId: address.workspaceId, instanceId: address.instanceId, priorEditionId: edition };
-      const match = { action: "installed-match", workspaceId: address.workspaceId, instanceId: address.instanceId };
-      assert.deepEqual(await command(match), { http: 200, pairingId });
-      assert.equal((await command({ ...match, instanceId: "other-device" })).http, 409);
-      await command({ ...start, requestId: "other-installation-device",
-        webUpdate: { ...start.webUpdate, instanceId: "other-device" } });
-      assert.match((await awaitState("other-installation-device")).message, /网页安装的设备与原会话配对的设备不符/);
-    }
     assert.equal((await command(start)).http, 200);
     const preview = await awaitState(nextRequest);
     assert.equal(preview.status, "prepared", JSON.stringify(preview));
@@ -291,7 +282,7 @@ try {
   assert.equal(cloudCalls, 0);
   console.log(JSON.stringify({ sessionId: session.id, edition: replacement ?? edition, cloudCalls,
     checks: "verified desktop history-only, explicit device cutover and native session persistence",
-    ...(replacement && installedProgram ? { exact_web_install_device_checked: true,
+    ...(replacement && installedProgram ? {
       preview_without_native_write: true, committed_same_session_after_explicit_apply: true } : {}),
     ...(replacement && editionTitles ? { next_turn_uses_new_edition: true, old_prepared_step_rejected: true } : {}) }));
 } finally {

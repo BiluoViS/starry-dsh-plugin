@@ -254,14 +254,6 @@ export class DeviceRoleRuntime {
     return (await this.credential(this.signal(parent), role.pairingId)).clientId;
   }
 
-  async matchInstallDevice(device: { workspaceId: string; instanceId: string }, parent: AbortSignal, pairingId?: string) {
-    const selected = await this.credential(this.signal(parent), pairingId);
-    if (selected.identity.workspaceId !== device.workspaceId || selected.identity.instanceId !== device.instanceId) {
-      throw new Error("网页安装的设备与原会话配对的设备不符");
-    }
-    return { pairingId: selected.pairingId, clientId: selected.clientId };
-  }
-
   async maintainReference(role: InstalledRoleReference, clientId: string, referenceKey: string,
     action: "register" | "release", parent: AbortSignal): Promise<void> {
     const signal = this.signal(parent);
