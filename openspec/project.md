@@ -1,24 +1,35 @@
 # Starry DSH Plugin
 
-TypeScript plugin that consumes the Starry injection service from an external host.
+TypeScript plugin for DeepSeek Harness. It consumes the paired Workspace Host
+and the Starry injection protocol; it does not embed a Dart or Rust compiler.
 
 ## Boundary
 
-- Owns the client half of the injection contract; the server half lives in
-  `starry_injection_service`.
-- Discovery must locate the endpoint file the service actually writes, including the XDG path
-  on Linux.
+- The plugin owns the DSH integration, selection/binding, durable session
+  behavior and public protocol SDK. The injection service owns the server
+  protocol; the Rust compiler and authorized Workspace Host own compilation
+  and execution decisions.
+- `src/client/` is the TypeScript protocol SDK, distinct from the host browser
+  entrypoint. `src/browser/index.cjs` is the single browser runtime source;
+  `scripts/build-browser.mjs` produces `client/index.js`. Do not hand-edit
+  the generated browser entrypoint.
+- Discover the real endpoint written by the service, including XDG on Linux.
+  Bind sessions to the actual authorized role/edition/workspace; no implicit
+  broad access or separate compilation authority. Role bindings are owned by
+  the current native storage domain; old history is read-only. Web role open
+  requires a verified owner receipt; existing-role changes remain native-only.
+- Retain the documented non-DSH direct client contract unless its external
+  consumers and migration are established. A no-reference count in DSH is
+  not sufficient.
 
-## Conventions
+## Conventions and verification
 
-- Contract fields are only considered wired when both ends actually produce and consume them.
-- Tests: `tsc --noEmit` must report zero diagnostics and the suite (108 cases as of 2026-09-19)
-  must pass.
+Follow `AGENTS.md`, `CONTRACT.md`, and `package.json`. Use the locked Node
+dependencies, build and verify generated output, and run the affected tests
+plus necessary stock-host/pack validations. Explicit fixed-source integration
+checks must use the actual clean Git producers; an optional skip is not a pass. TypeScript and browser output must correspond to
+the sources under test. A local fixture cannot certify a real paired Host.
 
-## Known governance context (2026-09-19)
-
-- `outcome` is received and consumed: `src/dsh/index.ts:760` branches on
-  `plan.outcome === "noBinding"`. `recall` is still supported server-side but not sent.
-- Endpoint default path resolution is not duplicated: `defaultFirstEndpointPath()`
-  (`src/dsh/index.ts:1015`) is a thin wrapper returning `defaultEndpointFilePaths()[0]`
-  (`src/client/discovery.ts:64`).
+The active specifications govern the current contract; old line locations,
+case counts and past diagnostics are private historical evidence, not an
+alternative version or current acceptance claim.

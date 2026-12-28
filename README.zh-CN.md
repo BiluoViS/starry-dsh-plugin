@@ -4,13 +4,17 @@
 <h1 align="center">Starry for DeepSeek Harness</h1>
 <p align="center"><a href="README.md">English</a> · <strong>简体中文</strong></p>
 
+在插件授权页配对本机资料库。打开 DSH 角色选择器核对登记 ID，由本机所有者在 Starry 设置的「DSH 固定版授权」中开启引用维护；若要自动安装，还需为同一登录账号开启角色安装。安装授权仅在当前 Host 进程和账号会话有效。
+
+在 DSH 官方 Starry 面板的「广场 / 我的」选择角色，点击「在 DSH 内打开」并确认一次。系统按需获取、安装并打开对应固定版会话，不自动发送消息。也可在侧栏手动选择本机已安装角色和工作区，粘贴 CLI 返回的完整 `edition_id` 核对同名版本。只在授权页输入配对凭证。已有会话换版仅使用原生 DSH 侧栏，不由内嵌网页操作。
+
 在 [DeepSeek Harness](https://github.com/deepseek-ai/deepseek-harness) 中，可从已配对资料库选择已安装的角色版本发起对话。插件会载入角色设定、匹配相关世界书条目，并提供角色绑定的 Skill。侧栏的 [Starry](https://dustarry.com) 网页用于浏览和保存资源。
 
 角色 Skill 可单独声明宿主行为增量，避免重复载入角色核心；接通可信宿主解锁源之前，条件参考文件保持关闭。
 
 ## 安装
 
-目前可从源码打包。准备 Git 和 Node.js 22 或更新版本，克隆本仓库并编译 TypeScript 源码，不再随插件打包 Dart 核心。
+目前可从源码打包。准备 Git 和 Node.js 22 或更新版本，克隆本仓库并编译 TypeScript 源码；不需要 Dart 工具链。已安装角色通过配对的 Workspace Host 解析。完整预览和正式回合使用同一 Rust 编译入口，离线时仍可编辑和保存配置。
 
 在本仓库打包：
 
@@ -25,7 +29,7 @@ npm pack
 dsh plugin --profile web add "/path/to/starry-dsh-plugin-VERSION.tgz"
 ```
 
-重启 Harness。安装已打包的插件无需 Dart 工具链。侧栏的 Starry 网页仍可登录、浏览和保存资源；本机角色对话使用下面的独立配对流程。
+重启 Harness。安装已打包的插件无需 Dart 工具链。普通工作区注入使用运行中的 Starry 服务；安装版角色由配对 Workspace Host 读取和编译，不回退其他服务。侧栏的 Starry 网页仍可登录、浏览和保存资源；本机角色对话使用下面的独立配对流程。
 
 ## 不打开 Starry 网页，使用本机角色
 
@@ -42,9 +46,17 @@ macOS/Linux 需要同批兼容的 [Starry CLI](https://github.com/BiluoViS/starr
 
 ## 开发
 
-本地开发使用 `npm run build` 和 `node --test test/core-worker.test.mjs`。插件 HTTP 契约由回环夹具覆盖；如需实测注入服务，显式设置 `STARRY_TEST_DART` 和 `STARRY_SERVICE_DIR` 为兼容的本机检出版本。
+构建 TypeScript 和唯一浏览器生成物，并优先运行受影响的定向测试：
 
-`npm pack` 校验 HTTP 客户端契约和当前平台固定 CLI 发行包。安装版解析与实际编译需要兼容且已配对的 Workspace Host 服务。完整预览和实际回合不降级至离线编译器，离线仍可编辑和保存。
+```sh
+npm run build
+npm run verify:browser
+node --test test/core-worker.test.mjs
+```
+
+确需完整本地套件时使用 `npm test`。普通测试不启用 Dart 实测；如需真实注入服务，显式设置 `STARRY_TEST_DART`、绝对 `STARRY_SERVICE_DIR` 与精确 `STARRY_SERVICE_REVISION`。可选 AOT Workspace Host 测试须明确 `STARRY_WORKSPACE_HOST_TEST_EXECUTABLE`、`STARRY_WORKSPACE_HOST_TEST_SOURCE`、`STARRY_WORKSPACE_HOST_TEST_REVISION`；Web preview smoke 须明确 `STARRY_WEB_PERF_SOURCE` 与 `STARRY_WEB_PERF_REVISION`。每个生产者必须是干净 Git 根且匹配指定修订，不隐式切换其他检出；跳过不等于验收。
+
+候选 App 发布源锁与关联仓准备好后，用 `npm run verify:candidate -- --app-root ABS_APP_GIT_ROOT` 检查实际来源。`npm pack` 正式分发必须通过 stock 成员门禁并匹配真实已发行 CLI 提交；本地候选或离线 dry-run 不代表已经发布或实际官方宿主通过。
 
 ## 许可证
 

@@ -4,8 +4,8 @@
 
 ## 1. 架构边界
 
-- 普通会话提交 `workspacePath`、可选 `workspaceId` 与本步可信 `model`，Gateway 按默认 profile 或工作区路径最长段前缀选择资源。角色会话由 owner-only `POST /api/starry.role-operations` 统一创建。安装版从已验证的本机 Workspace Host 读取固定版；确认后先登记会话对该版的保护，再持久写入 `plugin:starry/role`。配对通过宿主授权流，连接信息与一次性票据分开输入；`editionRead` 禁止读取会话、草稿或写入，引用维护由资料库所有者单独启用，范围只限本登记的引用。生产入口不注册旧 OAuth 快照/租约、网页角色启动或旧角色来源路由；旧记录只保留历史，必须显式选择已安装版本才能继续。以下旧快照缓存与账号隔离相关约束仅用于未退役测试，生产以 `CONTRACT.md` 的设备版本契约为准。角色会话只使用记录选定的来源与已配对 Host 的 Rust 解析/编译入口，不回退 Gateway 或工作区默认选择。
-- DSH 不保存独立的 session ID → resource ID 映射，不提供默认角色配置。角色记录是会话的唯一选择来源，`starry.role` 投影仅用于侧栏展示与归类；侧栏在工作区上方展示角色入口及角色会话，点击恢复正常会话。角色会话不在工作区列表重复展示，但必须保留运行时工作区归属。无角色投影的普通会话不能按名称归到角色区。
+- 普通会话提交 `workspacePath`、可选 `workspaceId` 与本步可信 `model`，Gateway 按默认 profile 或工作区路径最长段前缀选择资源。角色会话由 owner-only `POST /api/starry.role-operations` 统一创建。安装版从已验证的本机 Workspace Host 读取固定版；确认后先登记版本保护，再提交当前宿主存储域绑定。配对通过宿主授权流，连接信息与一次性票据分开输入；`editionRead` 禁止读取会话、草稿或写入，引用维护由资料库所有者单独启用，范围只限本登记的引用。生产入口不注册旧 OAuth 快照/租约、网页角色启动或旧角色来源路由。角色编译只用已配对 Host 的 Rust 实现，失败不回退 Gateway。
+- 侧栏通过 owner-only `summaries` 读取当前绑定。历史投影只能在 `recovery` 时提供标题，按会话隔离，不能授权、跨会话归组或批量归档。恢复须显式选择已安装版本。分区不得改写工作区归属。
 - 角色预设先保留 `messages[]` 的角色与位置；只有聊天历史前的 `system` 消息进入 `starry:conversation-preset`。世界书系统条目可在角色预设前后组装，深度处的 `user` 条目仅能通过 `agent/pre-step` 插入当前批次。普通 Gateway 会话保留成品卡和扁平世界书通道。
 - 角色会话可从原生「对话配置」页签（空白会话从行菜单）管理本地配置。只读实际角色记录确定作用域，以宿主回合信号冻结已应用版本。固定版完整预览与实际组装共享已配对 Host 的 Rust 编译器；本地离线编辑仅提供变量目录与语法试跑，新增段落使用官方 `interpolate: false`。不得改写世界书历史、普通会话或输入框内部状态。
 - 「对话配置」显示时，在当前会话容器内隐藏原生输入座位及聊天宽度拖拽条；返回对话恢复。官方 0.2.2-rc.3 的 `.kiGsTW_widthHandle` 会跨越配置页按钮，不能只隐藏输入框而保留拖拽层。配置内容从页面顶部开始排列。“角色版本”放在配置分类列表的“变量”下方，在同一配置区域显示状态、预览与恢复；不在顶部另放按钮或跳转主面板。待恢复角色默认打开此分类，配置读取失败不能遮住版本入口；切换分类保留配置草稿。
@@ -14,8 +14,8 @@
 - 世界书 `user` 条目须带 `source.kind = "starry"` 进入宿主日志；`system` 条目由宿主随系统提示记录。官方宿主无法投递的角色与位置须可见，不伪造模型回复、不改写历史。默认角色预设必选核心、可选材料空值不发送；不另加独立角色卡或人设 section。原生内容只读，实际预览通过宿主 Session 回放最近模型响应之前的请求状态。
 - 注入失败保持 fail-open，不阻断普通对话。迁移后明确待恢复的角色会话可查看历史，但不接受模型回合，直至用户确认可用版本。
 - 对话内容不离开本机；插件不读取 LLM key。
-- 角色记录读取 `snapshotEvents()`，写入使用当前宿主 peer 的 `appendPluginRecord`。内置聊天历史变量使用 `deriveMessages()`；只按活跃 surface 节点从日志补取时间。禁止误用旧 CLI 安装包或只提供 `events` 的 mock 证明宿主接线。
-- 缓存按宿主 `dshHomePath()`、启动根的 profile URL、后端 origin 与已验证账号隔离。每步按已选快照的历史依赖核验当前授权；两个接缝共享冻结状态。坏摘要在重新准备时清除对应快照并完整重取；磁盘读取/写入错误不得冒充缓存命中。
+- 旧角色记录只用于回读。新绑定使用 `native-fixed-role-store` 与当前 storageDomain；核对活跃会话对象、会话锚点、唯一成员关系和修订后先持久初始化配置，再提交绑定，不追加历史角色事件。已有配置不覆盖。内置聊天历史变量使用 `deriveMessages()`；只按活跃 surface 节点从日志补取时间。禁止误用旧 CLI 安装包或只提供 `events` 的 mock 证明宿主接线。
+- 旧云端快照缓存测试隔离使用 `dshHomePath()`、profile URL、origin 与账号；不构成现行角色生产读路。固定版通过配对 Host 核验实际绑定与当前权限，两个接缝共享本回合冻结状态；坏摘要、失效授权与错误不得冒充有效缓存。
 - **服务端在同级 `starry_injection_service`（Dart 服务壳、Rust 解析核心），与本仓是协议两端。**
   改协议必须两侧一起改,并实际跑一次端到端注入 —— 两侧各自单测全绿也可能契约
   对不上。服务端那侧的约束见它自己的 `AGENTS.md`。
@@ -45,20 +45,26 @@ references 保留；实际命令经 `starry_cli` 执行，不从角色推断 CLI
 角色 Skill 只挂载到该会话的 agent scope。统一 Skill 面板和
 `GET /api/starry.skills` 补齐只读冷会话配置；只有原生当前目录的实际胜出项才
 标记生效。同名来源、停用、未挂载与缺少工具须可见，不能将配置目录当成权限。
-角色分组由后端、账号、角色卡 ID 决定。执行工作区属于会话；创建时重新核对真实成员关系和目录。
+固定版角色按 pairingId 和 editionId 分组。执行工作区属于会话；创建时重新核对真实成员关系和目录。
 原生斜杠 source 和缓存维持宿主行为；插件另注册 `starry-skills` 查看入口。
 全局 Skill 入口的整个原生按钮与溢出菜单项激活均重置显式查看目标，
 覆盖文字点击和键盘激活；图标卸载时释放父入口监听。
 
 以未修改的官方 DSH 安装包为插件交付的兼容基线。优先使用公开的插件扩展点；
-宿主缺少必要能力时单独说明缺口、影响和替代方案，未经明确授权不修改宿主安装包。
+宿主缺少必要能力时记录缺口、影响和 CLI 或插件替代方案。禁止修改宿主、预加载脚本和安装包，禁止引入专用原生桥或实验客户端依赖。
 宿主扩展的验证不能作为插件在未修改官方宿主上已兼容的证据。
 
-Starry 网页不能任意启动会话。仅官方站点当前嵌入文档及 DSH 所有者可通过 `roleOpen: "install-v1"` 打开已核实的本机安装版，须复核原操作回执、当前 owner 摘要及唯一工作区后导航。已有会话换版仅使用 DSH 本机侧栏，网页不发布选版能力、不展示会话标题、不接收网页选版命令。持久操作、空草稿复用、版本升级和会话恢复由宿主服务统一负责；授权、资源及协议错误保留具体原因。
+仅 DSH 所有者的当前官方 Starry 嵌入页通过 `roleOpen: "install-v1"` 与 owner-only `install-and-open` 请求打开固定版。详情页确认后取得账号入库回执；缺失时仅按库所有者对当前 Host 和账号会话授权安装并独立回读同版。不扩大 `editionRead` 或转发网页凭证。成功导航须复核原操作回执、当前 owner 摘要的配对、版摘要、targetRevision 和唯一工作区成员关系；同原请求 ID 可重试未知回执，已确认提交只查询状态。网页不发布选版能力、不展示会话标题、不接收网页选版命令；已有会话换版仅使用本机 DSH 侧栏并显式确认。旧网页字段及日志不得转换为本机确认。持久操作、空草稿复用、版本升级和恢复由宿主服务统一负责。
 
 DSH 0.2.2 的浏览器宿主支持 `sidebar.panellist` 与 `main` keyed slot。
 Starry 用同一个 `starry` 标识注册侧栏入口和主面板，追加星团、广场、我的，
 底部 `sidebar.footer.action` 头像入口打开个人中心，不修改 DSH 本体。
+五个主栏目只注册显示锚点；常驻网页由 `shell.overlay` 管理，首次进入才创建，
+切换栏目通过宿主展示 V1 的 `starry.host.navigate` 消息走网页内部路由，
+切换到会话或其他面板隐藏且不可交互，不重新装配 guest。初始 URL、显式刷新和改址
+才决定 guest 的加载地址。网页拒绝或未确认导航时明确反馈，不假报切换成功；旧网页
+可用工具栏刷新打开目标路径。当前源码支持在本机夹具核对的 DSH 0.2.2-rc.3 与 0.3.0-rc.3
+的 frame 类；未知布局不挂载 guest，显示诊断。真实原版安装包及 Electron 验收需实机证据。原生 OAuth 授权 guest 独立保留原契约。
 账号入口对齐原生账号菜单：展开时 44px 行高、24px 圆形头像、14px 文字与 8px 间距，
 收起时使用 36px 图标按钮；颜色、圆角与悬停使用宿主变量。
 个人中心选中态订阅 `layout.panelInfo`，离开面板立即撤销，不以鼠标焦点判断选中。
@@ -74,12 +80,12 @@ Starry 用同一个 `starry` 标识注册侧栏入口和主面板，追加星团
 鼠标点击留下的焦点不保持悬停样式；仅 `html[data-input-modality=keyboard]`
 下使用 `:focus-within` 显示键盘操作，选择高亮随原生 `usePanelInfo` 面板状态撤销。
 角色区按宿主真实工作区成员关系与角色身份显示可折叠分组，分组使用小人图标，
-名称取角色标题投影，内部显示独立会话标题；无标题显示「新对话」，工作区仅在提示中显示。同名角色不能跨身份合并；
+名称取 owner 摘要的当前选择标题；恢复态才可用旧投影补标题，内部显示独立会话标题；无标题显示「新对话」，工作区仅在提示中显示。同名角色不能跨身份合并；
 折叠偏好持久保存，恢复当前会话时展开所属分组。
 分组行与原生工作区统一为 32px，蓝色描边浅色填充的小人图标在悬停时
 切换为左侧展开三角，右侧显示角色菜单和新建会话入口。角色版本预览、恢复只在“对话配置 → 角色版本”显示，角色菜单、角色详情与输入位的恢复入口均进入此分类，不保留独立版本页面。通过原生会话标题栏共享 store 与 `selectView` 切换页签；空白会话复用同一配置组件的主面板座位。新建会话表单保留在右侧内容区域。
-新建从原会话记录读取资源选择，经现有工作区注册、授权核验和角色准备链路；
-不得调用裸会话创建后漏写角色记录。
+新建从当前 owner 绑定读取真实选择，经工作区注册、授权核验和角色准备链路；
+不得调用裸会话创建后遗漏原生绑定。
 从已有分组新建会话时，按原会话的真实成员关系复用当前工作区，不重新注册角色默认工作区；
 原工作区不可用时明确报错，不把新会话放进另一个工作区。
 角色读取不执行聊天命令，不写聊天事件，也不读取凭证。
@@ -114,14 +120,7 @@ Starry 用同一个 `starry` 标识注册侧栏入口和主面板，追加星团
 首条消息后使用原生页签。普通会话的“角色”页签显示未关联提示。
 窗口背景从 `shell.overlay` 挂载，依照会话选择和当前面板限定显示范围。
 透明处理依赖已核验的官方 DSH 窗口容器和样式，未知容器时不挂背景。
-已选版本的下载背景按 profile、后端、账号与快照持久缓存于宿主数据目录，进入角色先读本地。
-迁移后的待恢复会话仅可读同 profile、后端、账号和角色的旧格式背景，不作为演绎授权；
-该读取只服务现存迁移会话，旧会话恢复后只走快照路径。
-背景展示不得绑定短期在线授权有效期；断网、超时和在线 401/403 保留已下载图片。
-新下载仍检查权限，新图完成校验和解码后替换；后台删除背景或显式退出账号清理对应缓存。
-背景与角色分组封面按首次显示、恢复可见／联网及对应业务事件刷新；不设默认轮询或自动重试循环。
-等待合并至同一资源，隐藏时取消读取，离线只保留本地读；迟到响应不得回填已退出账号或已离开的界面。
-封面使用源卡当前权限，暂时失败保帧，权威空结果或拒绝时撤下；不沿用背景离线保留规则。
+当前固定版背景通过 owner-only `/api/starry.role-background` 按实际绑定从已配对 Host 读取，验证角色引用、版摘要、长度、图像类型与当前权限。授权或绑定不可用时不显示旧图；不请求云端源卡封面、不读旧 OAuth 缓存。隐藏或离开释放显示数据，迟到结果不得回填已变更会话。旧版云端快照与背景缓存仅留隔离测试，不能成为当前生产读路径。
 当前宿主通过 `conversation.view` 的 list slot 提供“对话 / 轨迹”同排的原生页签，
 轨迹与统计插件均以 `id`、`label`、`order` 注册；Starry 可直接使用该扩展点，无需修改安装包。
 原生页签列表读取全局注册项，不自动按角色会话筛选；角色专用入口需在插件内处理会话选择。
@@ -149,14 +148,8 @@ partition；跨进程保留依赖宿主提供持久分区能力。
 `partition`。官方站点的「记住此设备」在桌面端默认开启，登录后由 `dsh-app://app`
 单独注册不可导出的设备密钥，授权有效期最多 14 天。关闭会清除本地密钥并记住选择；
 重启后由匿名 guest 和账号 API 完成会话兑换；
-角色 OAuth、浏览器模式与自定义网页地址不参与。历史验证工具
-`scripts/desktop-storage-policy.mjs` 只读取并验证当前宿主、生成
-打包前的 bundle 补丁；不修改或重签官方安装包。补丁只为 Starry 的规范 origin 分配
-持久分区，并保留租约、sandbox 与其他工作区的原策略。策略验证不等于
-Electron 登录重启验收。应用补丁应走宿主的构建和打包流程；原临时分区
-退出后不可恢复。
-
-首次切换新分区需要重新登录；官方 DSH 升级覆盖补丁后须重新检查存储策略。
+角色 OAuth、浏览器模式与自定义网页地址不参与。`scripts/desktop-storage-policy.mjs`
+只供 macOS 原版租约隔离与沙箱检查，不生成补丁。策略验证不等于 Electron 登录重启验收。
 设备恢复的暂时失败不锁死本次插件实例；新 guest 文档可在 5 秒限频后重试。
 已提交恢复的文档不重用 verifier，成功、撤销和显式退出保持终态。
 
@@ -228,16 +221,11 @@ DSH 内，同样必须由脱离当前进程组的 helper 完成退出与重新�
 
 ## 5. 修改与验证
 
-本仓仅构建 TypeScript 源码；不下载、编译或随包分发 Dart 核心。普通快照解析访问运行中的注入服务 `/v1/core`；安装版由已配对的 Workspace Host 负责解析。离线本地编辑和变量目录不依赖服务，正则编辑器试跑必须有独立进程/线程预算。
-本地联调显式提供 `STARRY_TEST_DART` 和 `STARRY_SERVICE_DIR`，不得默认引用外部正式工作区。打包检查 TypeScript、HTTP 契约夹具和当前平台的固定 CLI 发行包，真实 Rust 编译器验收须使用同批 Workspace Host。
+构建编译 TypeScript 宿主与协议 SDK，并从 `src/browser/index.cjs` 唯一浏览器源码生成 `client/index.js`。生成物只由 `scripts/build-browser.mjs` 更新；`npm run verify:browser` 校验。浏览器模块仅用宿主同步 require，不复制宿主依赖。构建不获取 Dart 包或编译随包核心，固定版解析与编译由配对 Workspace Host 完成。
 
-```bash
-npm run build
-npm run lint
-npm test
-```
+默认优先执行受影响定向测试；确需全量时使用 `npm test`，其 pretest 包含构建、lint 和 lint selftest。正式打包须运行实际 stock 成员和程序检查及当前平台已发行 CLI 校验。`npm pack --dry-run --ignore-scripts` 只能核对候选成员，不等于正式分发通过。
 
-`npm test` 的 `pretest` 已串起 `tsc` 与 `node scripts/lint.mjs`，二者任一失败则套件不运行。
+可选真实注入服务须明确 `STARRY_TEST_DART`、绝对 `STARRY_SERVICE_DIR` 及精确 `STARRY_SERVICE_REVISION`。AOT Host 测试须明确 `STARRY_WORKSPACE_HOST_TEST_EXECUTABLE`、绝对 `STARRY_WORKSPACE_HOST_TEST_SOURCE` 及 `STARRY_WORKSPACE_HOST_TEST_REVISION`；Web smoke 另须 `STARRY_WEB_PERF_SOURCE` 和 `STARRY_WEB_PERF_REVISION`。指定后须核对干净 Git 根与精确修订，缺输入不走正式仓兜底；未启用的实测明确跳过，局部合成夹具不代表真实 Host。
 
 静态门禁（`scripts/lint.mjs`，仅用仓内已有的 TypeScript 编译器 API，不引入 ESLint）覆盖：
 
@@ -249,15 +237,14 @@ npm test
 
 `peerDependencies.react: ^18.2.0` 是真实宿主契约，不是历史残留：
 
-- 浏览器半 `client/index.js:32-33` 运行时同步 `require("react/jsx-runtime")` 与 `require("react")`；
+- 浏览器源码 `src/browser/index.cjs` 运行时同步 `require("react/jsx-runtime")` 与 `require("react")`；
 - 设置页和侧栏组件使用 React hooks 与 `jsx/jsxs` 运行时；
 - DSH web 宿主通过 `dsh.client.inject` 注入 `@deepseek-ai/dsh-client-ui-*`，其自身即 React 18 应用。
 
 删除该 peer 会让 npm 不声明宿主必须提供 React，安装期失去版本对齐。
 
 `peerDependencies["@deepseek-ai/dsh-session"]` 同样是当前宿主契约：
-角色服务使用当前桌面宿主 0.2.2-rc.3 的 `appendPluginRecord` 写入会话。角色服务作用域
-注入 `loader` 并以所选 profile URL 为父地址，通过 `loader.internal.import` 加载该 peer；插件
+回放读取器从当前挂载的服务树加载 `dsh-session` 和 `dsh-session-data`；插件
 源码目录不一定属于宿主拦截范围，原生动态 import 也不经过 DSH
 模块路由。DSH 的 linked package 加载器只将已声明 peer 的模块路由到当前安装；不能让这个导入落到
 机器上旧 CLI 的会话包，也不能复制另一份 Session 类参与宿主日志写入。
@@ -267,7 +254,7 @@ npm test
 改动生产 seam 时至少核对：
 
 1. `workspaceFields()` 提交原始绝对工作区路径和可选 workspace id，不在宿主侧折叠大小写或做前缀匹配。
-2. 普通 DSH 请求由 Gateway 选择工作区资源；角色会话使用记录内完整 `assetLocators` 和快照引用，后台独立授权读取账号 API，本地核心处理。坏记录、版本变化、撤权不能回退默认角色。V1 开发记录要求显式重新准备。
+2. 普通 DSH 请求由 Gateway 选择工作区资源；固定版使用当前授权会话和已配对 Host。坏记录、版本变化、撤权不能回退默认角色。历史记录要求显式重新准备。
 3. `agent/pre-step` 只对本步新用户文本触发；工具续跑的空 claimed 批次不重复注入。
 4. 去重身份使用 `book + uid`，不用本次命中的 `key`。
 5. 角色卡文本经过 `sanitizeCardText` 后再进入严格插值的 prompt renderer。
@@ -288,9 +275,11 @@ npm test
 - 浏览器角色启动器必须注入 `remote.commands`；`remote` 不包含命名空间的
   依赖声明。用真实 Cordis 验证命令服务的延迟挂载与卸载，普通对象 mock
   不会触发该服务访问门禁。
-- 当前 DSH 对无工作区会话禁用输入。新角色会话必须使用宿主按后端和账号库角色标识注册的
-  独立工作区（系统文档目录下 `Starry/角色工作区/`），不借用项目工作区。
-  注册失败时不创建会话；已存在的会话或同一准备请求的重试保留原工作区。
+- 当前 DSH 对无工作区会话禁用输入。手动新建必须明确选择已有有效工作区；官方安装并打开角色时使用按配对和固定版摘要确定的专用工作区。注册失败不创建会话，已存在会话与同一请求的重试保留原工作区，不能借用其他会话或把历史标题当权限。
 - `model` 是可选协议字段；只有宿主能提供可信当前模型标识时才透传，禁止猜值。
 - 关键验证要运行真实测试/构建；文件存在、静态搜索或 OpenSpec checkbox 不等于生产链已生效。
-- macOS 的 `oauth-runtime.test.mjs` 用独立 Electron Node 进程加载安装包中的 Cordis、Session 与 `appendPluginRecord`，验证 profile、凭证事件、提交、回放、两处本地接缝、冻结预算与卸载。它不重启用户的 DSH，不代替桌面授权窗口和真实模型回复验收。
+- macOS 官方安装包的历史夹具仍需与当前 rc.3 原生存储及回放接口实际复核。旧 `appendPluginRecord` 路径、仅模拟 Session、静态座位及 package 成员检查不能作为真实新 owner 绑定、Electron 登录重启与模型回复的通过证据；不改官方安装包。
+
+## Source combination and published artifact identity
+
+`sourceRevisions` projects the App release-source lock (including the candidate CLI revision); `cliCommit`, `cli` and archive digests describe an actual published artifact only. `npm run verify:candidate -- --app-root ABS_APP_GIT_ROOT` validates the explicitly selected local source combination. Normal prepack requires matching published CLI source and runs real stock package member verification plus existing CLI archive checks; a local source or development binary is never an already-published archive. Physical stock Host and paired App acceptance are separate.
