@@ -295,10 +295,14 @@ export class RoleOperations {
     }
   }
 
+  private selectedRecord(id:string,view:Observation,operationId?:string):unknown {
+    return this.device?.owned?.read(id,view.header,operationId) ?? lastRoleRecord(viewed(view.events));
+  }
+
   private record(id:string,view:Observation,operationId?:string):unknown {
-    const own=this.device?.owned?.read(id,view.header,operationId);
-    if(own===FIXED_ROLE_UNAVAILABLE) throw new Error("此会话的本机固定版本不可用；请检查会话或配对。");
-    return own ?? lastRoleRecord(viewed(view.events));
+    const selected=this.selectedRecord(id,view,operationId);
+    if(selected===FIXED_ROLE_UNAVAILABLE) throw new Error("此会话的本机固定版本不可用；请检查会话或配对。");
+    return selected;
   }
 
   private liveRecord(id:string,session:BindableSession,operationId?:string):unknown {
@@ -472,7 +476,9 @@ export class RoleOperations {
           this.host.agents.get(id)?.status === "running") continue;
       let view: Observation | null;
       try { view = await this.observe(id); } catch { continue; }
-      if (!view?.cwd || !noTurns(view.events) || !sameSnapshot(this.record(id, view), role)) continue;
+      if (!view?.cwd || !noTurns(view.events)) continue;
+      const selected=this.selectedRecord(id,view);
+      if (selected===FIXED_ROLE_UNAVAILABLE || !sameSnapshot(selected,role)) continue;
       if (await realpath(view.cwd).catch(() => null) === await realpath(workspace.path) &&
           this.host.agents.get(id)?.status !== "running") return id;
     }

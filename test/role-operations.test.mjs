@@ -695,3 +695,35 @@ test("native owner journal resumes after durable selection without a second appe
   assert.equal((await suite.post({action:"status",requestId:"native-three"})).targetRevision,third.targetRevision);
   assert.equal(writes(),3);assert.equal(suite.created.length,1);assert.equal(suite.agents.get(id).events.length,0);
 });
+
+test("unavailable native candidates do not block reusable or new fixed sessions; direct unavailable selection stays closed", async t=>{
+  const suite=await fixture(t,true);suite.restart(false);
+  const start=requestId=>suite.post({action:"start",kind:"new",requestId,workspaceId:"workspace-1",installed:suite.installed});
+  await start("available-origin");
+  const first=await suite.settled("available-origin");
+  assert.equal(first.status,"committed");
+  const workspace=suite.workspaces[0], unavailable="closed-candidate",events=[];
+  await suite.native.reserve(unavailable,workspace.id,"unavailable-reservation",new AbortController().signal);
+  suite.agents.set(unavailable,{id:unavailable,status:"idle",cwd:workspace.path,events,session:{
+    id:unavailable,snapshotEvents:()=>events,readonlyView:()=>({header:{id:unavailable,cwd:workspace.path,createdAt:2,origin:"user"}})
+  }});
+  workspace.sessionIds.push(unavailable);
+  assert.equal(suite.native.read(unavailable),FIXED_ROLE_UNAVAILABLE);
+  await start("reuse-available");
+  const reused=await suite.settled("reuse-available");
+  assert.equal(reused.status,"committed",JSON.stringify(reused));
+  assert.equal(reused.sessionId,first.sessionId);
+  assert.equal(suite.created.length,1);
+  suite.agents.get(first.sessionId).events.push({type:"user/message",data:{text:"in use"}});
+  await start("no-reusable");
+  const fresh=await suite.settled("no-reusable");
+  assert.equal(fresh.status,"committed",JSON.stringify(fresh));
+  assert.notEqual(fresh.sessionId,first.sessionId);assert.notEqual(fresh.sessionId,unavailable);
+  assert.equal(suite.created.length,2);
+  const checked=await suite.post({action:"installed-check",sourceId:unavailable});
+  assert.equal(checked.http,409);
+  await suite.post({action:"start",kind:"update",sourceId:unavailable,requestId:"explicit-unavailable",installed:suite.installed});
+  assert.match((await suite.settled("explicit-unavailable")).message,/固定版本不可用/);
+  assert.equal(suite.native.read(unavailable),FIXED_ROLE_UNAVAILABLE);
+  assert.equal(events.length,0);
+});
