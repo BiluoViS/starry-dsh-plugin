@@ -1,5 +1,5 @@
-import { createHash } from "node:crypto";
-import { lstat, mkdir, mkdtemp, open, readFile, readdir, rename, rm } from "node:fs/promises";
+import { createHash, randomUUID } from "node:crypto";
+import { lstat, mkdir, open, readFile, readdir, rename, rm } from "node:fs/promises";
 import { join } from "node:path";
 import { decodeSnapshot, MAX_SNAPSHOT_BYTES, SNAPSHOT_ID, type SnapshotGraph } from "./role-snapshot-reader.js";
 import { hostedSkillFiles } from "./skill-package.js";
@@ -62,7 +62,11 @@ export class SnapshotCache {
       signal.throwIfAborted();
       return ref;
     }
-    const staging = await mkdtemp(join(this.directory, "staging", "prepare-"));
+    const staging = join(this.directory, "staging", `prepare-${randomUUID()}`);
+    // `mkdtemp` fails above MAX_PATH on Windows; `mkdir` reaches the same
+    // directory through Node's long-path handling, so the name is generated
+    // here and creation still refuses an existing directory.
+    await mkdir(staging, { mode: 0o700 });
     try {
       await writeDurable(join(staging, "package.json"), bytes);
       for (const skill of graph.skills) {
@@ -79,7 +83,10 @@ export class SnapshotCache {
         await rename(staging, join(this.directory, "snapshots", id));
       } catch (error) {
         const code = (error as NodeJS.ErrnoException).code;
-        if (code !== "EEXIST" && code !== "ENOTEMPTY") throw error;
+        // Windows reports a rename onto an existing directory as EPERM; the
+        // other platforms use EEXIST/ENOTEMPTY. All three mean a concurrent
+        // publisher won, so loading the winner is the safe next step.
+        if (code !== "EEXIST" && code !== "ENOTEMPTY" && code !== "EPERM") throw error;
         // Concurrent publication of identical bytes is safe only after validation.
         await this.load(ref);
       }
@@ -166,7 +173,8 @@ export class SnapshotCache {
   async writeLease(ref: SnapshotRef, envelope: unknown, signal: AbortSignal): Promise<void> {
     signal.throwIfAborted();
     const path = this.leasePath(ref);
-    const staging = await mkdtemp(join(this.directory, "staging", "lease-"));
+    const staging = join(this.directory, "staging", `lease-${randomUUID()}`);
+    await mkdir(staging, { mode: 0o700 });
     try {
       const file = join(staging, "lease.json");
       await writeDurable(file, JSON.stringify(envelope));
