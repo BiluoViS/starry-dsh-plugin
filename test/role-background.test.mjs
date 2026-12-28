@@ -248,7 +248,13 @@ test("symbolic-link cache files are not followed or overwritten", async t => {
   const outside = join(f.root, "unrelated");
   await writeFile(outside, "keep");
   await rm(path);
-  await symlink(outside, path);
+  try { await symlink(outside, path, "file"); }
+  catch (error) {
+    if (process.platform === "win32" && ["EPERM", "EACCES"].includes(error?.code)) {
+      return t.skip("Windows did not permit this actual file symlink; no privilege was changed");
+    }
+    throw error;
+  }
   await assert.rejects(f.cache.load(role), /cache file/);
   assert.equal((await f.serve()).status, 502);
   assert.equal(await readFile(outside, "utf8"), "keep");

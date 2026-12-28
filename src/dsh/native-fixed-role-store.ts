@@ -26,13 +26,13 @@ export type RoleRead = InstalledRoleReference | typeof FIXED_ROLE_UNAVAILABLE | 
  * Request is never evidence of owner in a generic API or called entrypoint;
  * no request field is used as profile, membership, or session incarnation.
  */
-export function nativeFixedRoleStore(profilePath:string, host:NativeMembership, store:Store, lifetime:AbortSignal) {
+export function nativeFixedRoleStore(profilePath:string, host:NativeMembership, store:Store, lifetime:AbortSignal, ownerCurrent:()=>boolean=()=>true) {
   const profileKey=hash(["starry-native-profile-v1",realpathSync(profilePath)]);
   const pendingKey=(id:string)=>hash([profileKey,id]);
   const reserved=(id:string)=>store.pending(pendingKey(id));
   function scopeFromHeader(id:string,h:OwnedHeader, archivedPermit?:string):FixedRoleScope|null {
     try {
-      if(lifetime.aborted || !plainId.test(id) || host.workspaceRegistry.archivedSessionIds.includes(id) && id!==archivedPermit) return null;
+      if(lifetime.aborted || !ownerCurrent() || !plainId.test(id) || host.workspaceRegistry.archivedSessionIds.includes(id) && id!==archivedPermit) return null;
       const members=host.workspaceRegistry.list().filter(w=>w.sessionIds.includes(id));
       if(members.length!==1) return null;
       const workspace=members[0]!;
@@ -58,6 +58,13 @@ export function nativeFixedRoleStore(profilePath:string, host:NativeMembership, 
       if(!store.owns(profileKey,sessionId)) return reserved(sessionId) ? FIXED_ROLE_UNAVAILABLE : undefined;
       return entry(sessionId,header,archivedPermit)?.selection ?? FIXED_ROLE_UNAVAILABLE;
     } catch { return FIXED_ROLE_UNAVAILABLE; }
+  }
+  function readForSession(session:BindableSession,id:string):RoleRead {
+    const row=read(id);
+    if(typeof row!=="object") return row;
+    const live=host.sessions.get(id);
+    if(!live || live!==session || !scope(live)) return FIXED_ROLE_UNAVAILABLE;
+    return row;
   }
   function intended(id:string,operationId:string,header?:OwnedHeader):RoleRead {
     // This is for the serialized operation only, not the runtime read: that
@@ -100,14 +107,15 @@ export function nativeFixedRoleStore(profilePath:string, host:NativeMembership, 
     const final=read(session.id,archivedPermit);
     if(typeof final!=="object" || hash(final)!==hash(role)) throw new Error("固定版本登记需要从原会话重新核对");
   }
-  return Object.freeze({read,commit,intended,summary,
+  return Object.freeze({read,readForSession,commit,intended,summary,
     owns:(id:string)=>store.owns(profileKey,id)||reserved(id)!==undefined,scope,
     async reserve(id:string,workspaceId:string,operationId:string,signal:AbortSignal) {
-      if(lifetime.aborted || signal.aborted || ![id,workspaceId,operationId].every(x=>plainId.test(x)) ||
+      if(lifetime.aborted || signal.aborted || !ownerCurrent() || ![id,workspaceId,operationId].every(x=>plainId.test(x)) ||
         host.workspaceRegistry.list().filter(w=>w.id===workspaceId).length!==1) {
         throw new Error("无法在所选 DSH 工作区预留会话");
       }
       await store.reserve(pendingKey(id),{workspaceId,operationId});
       signal.throwIfAborted();
+      if(lifetime.aborted || !ownerCurrent()) throw new Error("固定角色所有者已变化");
     }});
 }

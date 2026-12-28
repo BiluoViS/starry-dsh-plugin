@@ -19,7 +19,6 @@ type CredentialRecord = Grant | { kind: "api-key" };
 /** Structural subset of the DSH credentials record service (not environment fallback refs). */
 export interface DeviceCredentials {
   readRecord(key: string): Promise<CredentialRecord | undefined>;
-  modifyRecord(key: string, modify: (prior: CredentialRecord | undefined) => Promise<Grant>): Promise<unknown>;
   deleteRecord(key: string): Promise<unknown>;
 }
 export interface InstalledRoleReference {

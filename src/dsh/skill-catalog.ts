@@ -2,6 +2,7 @@ import type { BindableSession } from "./inject.js";
 import { isInstalledRoleRecord, readInstalledRole, type InstalledRoleReference } from "./device-role-runtime.js";
 import { lastRoleRecord, parseConversationRole, type ConversationRole } from "./role.js";
 import type { ConfiguredSkill } from "./native-skills.js";
+import { FIXED_ROLE_UNAVAILABLE } from "./native-fixed-role-store.js";
 
 export const SKILL_CATALOG_ROUTE = "/api/starry.skills";
 export interface HostSkillSummary {
@@ -51,6 +52,7 @@ export async function listHostSessionSkills(
 }
 export interface SkillCatalogServices {
   findSession(id: string): BindableSession | undefined;
+  readSelected?(session:BindableSession,id:string):unknown;
   configured?(role: ConversationRole, id: string): Promise<ConfiguredSkill[]>;
   configuredDevice?(role: InstalledRoleReference, id: string, signal: AbortSignal): Promise<ConfiguredSkill[]>;
   cli(id: string): Promise<ConfiguredSkill[]>;
@@ -75,7 +77,9 @@ export async function serveSkillCatalog(request: Request, services: SkillCatalog
   if (!session) return reply({ message: "会话不存在" }, 404);
   const warnings: string[] = [];
   const message = (error: unknown) => error instanceof Error ? error.message : String(error);
-  const record = lastRoleRecord(session);
+  const readSelected=services.readSelected??lastRoleRecord;
+  const record = readSelected(session,id);
+  if(record===FIXED_ROLE_UNAVAILABLE) return reply({message:"会话固定版本不可用，请重新核对"},409);
   const selection = JSON.stringify(record);
   let role: ConversationRole | null = null, edition: InstalledRoleReference | null = null;
   try {
@@ -96,7 +100,8 @@ export async function serveSkillCatalog(request: Request, services: SkillCatalog
   catch (error) { warnings.push(`宿主 Skill：${message(error)}`); }
   request.signal.throwIfAborted();
   try {
-    if (services.findSession(id) !== session || selection !== JSON.stringify(lastRoleRecord(session))) {
+    const current=readSelected(session,id);
+    if (services.findSession(id) !== session || current===FIXED_ROLE_UNAVAILABLE || selection !== JSON.stringify(current)) {
       return reply({ message: "会话角色已变化，请刷新 Skill 列表" }, 409);
     }
   } catch (error) { return reply({ message: message(error) }, 409); }

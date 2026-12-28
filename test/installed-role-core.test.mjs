@@ -2,6 +2,8 @@ import test from 'node:test';
 import { exerciseDesktopCutover, exerciseInstalledHooks, hasDesktopHooks } from './installed-role-hooks.test.mjs';
 import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
+import { realpathSync } from 'node:fs';
+import { z } from 'zod';
 import { createServer } from 'node:http';
 import { once } from 'node:events';
 import { readFile, mkdtemp, rm } from 'node:fs/promises';
@@ -12,8 +14,10 @@ import { apply } from '../lib/dsh/index.js';
 import { ROLE_RECORD } from '../lib/dsh/role.js';
 import { WorkspaceEditionReader } from '../lib/dsh/workspace-edition-reader.js';
 import { loadInstalledRole } from '../lib/dsh/installed-role.js';
+
 import { DeviceRoleRuntime, readInstalledRole } from '../lib/dsh/device-role-runtime.js';
 import { registerWorkspacePairingAuthorization } from '../lib/dsh/device-pairing-flow.js';
+
 
 const hash = bytes => createHash('sha256').update(bytes).digest('hex');
 const id = n => `a1234567-0000-4000-8000-${String(n).padStart(12, '0')}`;
@@ -259,7 +263,7 @@ test('desktop hard cut keeps cloud history and pins a fixed installed version in
   await exerciseDesktopCutover({ host, registration: registrationFixture, edition: input.edition });
 });
 
-test('paired Host resolves the cold real Dart Host edition produced by Go publication and CLI install', {
+test('compiled Worker resolves the cold real Dart Host edition produced by Go publication and CLI install', {
   skip: process.env.STARRY_DEVICE_WORKSPACE_TEST !== 'isolated-fixture-v1',
 }, async t => {
   const env = process.env;
@@ -278,12 +282,14 @@ test('paired Host resolves the cold real Dart Host edition produced by Go public
   t.after(unregister);
   assert.equal(flow.key, runtime.credentialKey);
   const prompts = [];
-  await assert.rejects(flow.run({ signal: new AbortController().signal, prompt: async value => {
+  await assert.rejects(flow.run({ signal: new AbortController().signal,
+    commit: async () => assert.fail("cannot commit an invalid host"), prompt: async value => {
     prompts.push(value.kind);
     return JSON.stringify({ ...host, origin: 'https://outside.example/' });
   } }), /literal loopback/);
   assert.deepEqual(prompts.splice(0), ['text']);
-  await flow.run({ signal: new AbortController().signal, prompt: async value => {
+  await flow.run({ signal: new AbortController().signal,
+    commit: async record => { await credentials.modifyRecord(runtime.credentialKey, async () => record); }, prompt: async value => {
     prompts.push(value.kind);
     return value.kind === 'secret' ? env.STARRY_DEVICE_PAIRING_TICKET : JSON.stringify(host);
   } });
@@ -317,6 +323,24 @@ test('paired Host resolves the cold real Dart Host edition produced by Go public
   assert.match(result.card.systemText, /Fixed luminous captain/);
   assert.ok(result.entries.some(entry => entry.content === 'The harbor gate is violet.'));
   if (hasDesktopHooks) {
+    const referenceReader = new WorkspaceEditionReader(host, grant);
+    const signal = new AbortController().signal;
+    await assert.rejects(
+      referenceReader.maintainReference(registration, 'register', env.STARRY_DEVICE_TEST_EDITION, 'owner-approval-fixture', signal),
+      /尚未授权维护会话引用/,
+    );
+    assert.ok(env.STARRY_DEVICE_FIXTURE_OWNER_GRANT, 'fixture requires the owner to approve reference maintenance');
+    const approval = await fetch(`${host.origin}/api/workspace/v1/local-clients/reference-authority`, {
+      method: 'POST',
+      headers: {
+        'x-starry-workspace-components': host.componentsDigest,
+        authorization: `Bearer ${env.STARRY_DEVICE_FIXTURE_OWNER_GRANT}`,
+        'content-type': 'application/json',
+      },
+      body: JSON.stringify({ client_id: clientId, enabled: true }),
+    });
+    assert.equal(approval.status, 200);
+    assert.deepEqual(await approval.json(), { enabled: true });
     await exerciseInstalledHooks({ host, registration, edition: env.STARRY_DEVICE_TEST_EDITION, skillText: 'Use the violet lantern.' });
     await exerciseDesktopCutover({ host, registration, edition: env.STARRY_DEVICE_TEST_EDITION });
   }
@@ -349,7 +373,7 @@ test('rejects missing, mismatched and malformed Host roles before execution', as
   }
 });
 
-test('paired Host resolves the durable restored edition from a cold AOT Host', {
+test('worker resolves the durable restored edition from a cold AOT Host', {
   skip: !process.env.STARRY_DSH_AOT_TICKET_FILE,
 }, async t => {
   const { connection: host, ticket } = JSON.parse(await readFile(process.env.STARRY_DSH_AOT_TICKET_FILE, 'utf8'));
@@ -463,13 +487,11 @@ test('fixed compile rejects invalid output, native failure, stale pairing and ca
   await assert.rejects(runtime.compile(prepared, request), /pairing changed/);
 });
 
-// Exercise the production listeners themselves. The separate live consumer
-// fixture connects the real reader to App's native Rust endpoints.
-test('production fixed assembly rejects native failures and deselection; readiness gates continuations', async t => {
+test('production pre-step rejects failed Rust compile without resolve or model dispatch, even after deselection', async t => {
   const home = await mkdtemp(join(tmpdir(), 'starry-compile-hook-'));
   const seams = new Map(), cleanup = [], logs = [];
   t.after(async () => {
-    for (const dispose of cleanup.reverse()) if (typeof dispose === 'function') await dispose();
+    for (const dispose of cleanup.reverse()) dispose?.();
     await rm(home, { recursive: true, force: true });
   });
   const ctx = {
@@ -490,7 +512,7 @@ test('production fixed assembly rejects native failures and deselection; readine
   let calls = 0;
   t.mock.method(DeviceRoleRuntime.prototype, 'compile', async (_step, input) => {
     if (++calls === 2) events.pop();
-    if (calls >= 3) {
+    if (calls === 3) {
       assert.deepEqual(Object.keys(input.chat), []);
       return { texts: input.blocks.map(block => block.kind === 'role' ? 'Rust-only captain' : ''), description: '', warnings: [] };
     }
@@ -498,40 +520,67 @@ test('production fixed assembly rejects native failures and deselection; readine
   });
   t.mock.method(DeviceRoleRuntime.prototype, 'assertStep', async () => {});
   const resolve = t.mock.method(DeviceRoleRuntime.prototype, 'resolve', async () => ({ entries: [] }));
-  let continuationReady = true;
-  const readiness = t.mock.method(DeviceRoleRuntime.prototype, 'assertContinuationReady', async (_step, model) => {
-    assert.equal(model, 'test');
-    if (!continuationReady) throw new Error('native_unavailable');
+  const digest = value => createHash('sha256').update(JSON.stringify(value)).digest('hex');
+  const scope = { profileKey: digest(['starry-native-profile-v1', realpathSync(home)]),
+    workspaceId: 'room', sessionId: agent.id, sessionAnchor: digest([agent.id, 1]) };
+  const bucket = digest([scope.profileKey, agent.id]);
+  agent.session.id = agent.id;
+  agent.session.readonlyView = () => ({ header: { id: agent.id, createdAt: 1, cwd: home } });
+  class DomainFacility {
+    async open(spec) {
+      return {
+        table: name => ({ get: key => name === 'bindings' && key === bucket && events.length
+          ? spec.tables.bindings.parse({ schema: 1, scope, revision: 1, selection: role,
+              receipts: [{ revision: 1, operationId: role.operationId, fingerprint: digest(role) }] })
+          : undefined }),
+        close: async () => {},
+      };
+    }
+  }
+  const storageOwner={ options: { name: '@deepseek-ai/dsh-storage-domain' }, fiber: { state: 2 },
+      moduleNamespace: { DomainFacility, defineDomain: spec => spec, domainTable: schema => schema },
+      parent: { tree: { import: async name => { assert.equal(name, 'zod'); return { z }; } } } };
+  Object.assign(ctx, {
+    get: name => name === 'systemPrompt' ? { getSectionOrder(section) {
+      assert.equal(section, 'DEPLOYMENT_PERSONA_SUFFIX');
+      return 100;
+    } } : undefined,
+    [Symbol.for('cordis.root')]: { baseUrl: ctx.baseUrl },
+    sessionController: {}, agents: {}, sessionQuery: {},
+    sessions: { get: id => id === agent.id ? agent.session : undefined },
+    workspaceRegistry: { list: () => [{ id: 'room', path: home, sessionIds: [agent.id] }], archivedSessionIds: [] },
+    connection: { fetch: { register: () => () => {} } }, storageDomain: new DomainFacility(),
+    loader: { entries: () => [storageOwner] },
   });
-  const oldFetch = globalThis.fetch;
-  let outside = 0;
-  globalThis.fetch = async () => { outside++; throw new Error('Unexpected Gateway/cloud fetch'); };
-  t.after(() => { globalThis.fetch = oldFetch; });
   apply(ctx, { endpointFile: join(home, 'no-endpoint.json'), injectRatio: 0.7, recallMaxCandidates: 0 });
   await new Promise(setImmediate);
-  const assemble = () => seams.get('system-prompt/assemble')({}, { agent, signal: new AbortController().signal },
-    async () => ({ variables: { model: 'test' }, sections: [] }));
-  const gate = msgs => seams.get('agent/pre-step')({ agent, messages: msgs }, async () => ({ kind: 'enter', messages: msgs }));
   for (const turn of [1, 2]) {
     await seams.get('agent/inbox/claimed')({ agent, message, turn });
-    assert.deepEqual((await assemble()).sections, []);
-    assert.deepEqual(await gate([message]), { kind: 'reject' });
+    const assembled = await seams.get('system-prompt/assemble')({}, { agent, signal: new AbortController().signal },
+      async () => ({ variables: { model: 'test' }, sections: [] }));
+    assert.deepEqual(assembled.sections, []);
+    const decision = await seams.get('agent/pre-step')({ agent, messages: [message] }, async () => ({ kind: 'enter', messages: [message] }));
+    assert.deepEqual(decision, { kind: 'reject' });
   }
   assert.equal(calls, 2);
   assert.equal(resolve.mock.callCount(), 0);
   events.push({ type: ROLE_RECORD, data: role });
   await seams.get('agent/inbox/claimed')({ agent, message, turn: 3 });
-  const ready = await assemble();
+  const ready = await seams.get('system-prompt/assemble')({}, { agent, signal: new AbortController().signal },
+    async () => ({ variables: { model: 'test' }, sections: [] }));
   assert.equal(ready.sections[0].text, 'Rust-only captain');
-  assert.equal((await gate([message])).kind, 'enter');
+  assert.equal(ready.sections[0].order, 100);
+  const decision = await seams.get('agent/pre-step')({ agent, messages: [message] }, async () => ({ kind: 'enter', messages: [message] }));
+  assert.equal(decision.kind, 'enter');
   assert.equal(resolve.mock.callCount(), 1);
-  assert.equal((await assemble()).sections[0].text, 'Rust-only captain');
-  assert.equal((await gate([])).kind, 'enter');
-  continuationReady = false;
-  assert.equal((await assemble()).sections[0].text, 'Rust-only captain');
-  assert.deepEqual(await gate([]), { kind: 'reject' });
-  assert.equal(readiness.mock.callCount(), 2);
-  assert.equal(resolve.mock.callCount(), 1);
-  assert.equal(outside, 0);
+  // The same session ID is not authority for another live session object.
+  const staleAgent={...agent,session:{...agent.session}};
+  await seams.get('agent/inbox/claimed')({agent:staleAgent,message,turn:4});
+  const stale=await seams.get('system-prompt/assemble')({}, {agent:staleAgent,signal:new AbortController().signal},
+    async()=>({variables:{model:'test'},sections:[]}));
+  assert.deepEqual(stale.sections,[]);
+  assert.deepEqual(await seams.get('agent/pre-step')({agent:staleAgent,messages:[message]},async()=>({kind:'enter',messages:[message]})),{kind:'reject'});
+  assert.equal(calls,3,'stale session cannot reach the fixed compiler');
+  assert.equal(resolve.mock.callCount(),1);
   assert.doesNotMatch(logs.join('\n'), /private user text/);
 });

@@ -9,6 +9,7 @@ import { flattenText, USER_PLACEHOLDER_VALUE, type BindableSession } from "./inj
 import { conversationRole, lastRoleRecord, type ConversationRole } from "./role.js";
 import type { inspectLastRequest } from "./prompt-inspection.js";
 import { INSTALLED_ROLE_SCHEMA, isInstalledRoleRecord, readInstalledRole, type InstalledRoleReference } from "./device-role-runtime.js";
+import { FIXED_ROLE_UNAVAILABLE } from "./native-fixed-role-store.js";
 
 export const CONVERSATION_CONFIG_ROUTE = "/api/starry.conversation-config";
 const MAX_BODY = 384 * 1024;
@@ -248,7 +249,7 @@ export class ConversationConfig {
           return !bundledFingerprints.has(fingerprint) && !supersededPresets.has(fingerprint);
         }),
       starter: starterOverride(local.value.starter) }, sessionRevision: session.revision,
-      libraryRevision: local.revision, role: role.titleAtSelection,
+      libraryRevision: local.revision, role: role.titleAtSelection, fixedEdition: role.schema === INSTALLED_ROLE_SCHEMA,
       scope: hash(this.directory(role)), selection: hash(JSON.stringify(role)) };
   }
 
@@ -399,7 +400,8 @@ export class ConversationConfig {
     warn: () => void = () => undefined,
     inspect?: (session: BindableSession, id: string) => Promise<ReturnType<typeof inspectLastRequest>>,
     openFixed?: (role: InstalledRoleReference, signal: AbortSignal) =>
-      Promise<{ resource: Record<string, unknown>; compile: FixedCompiler }>): Promise<Response> {
+      Promise<{ resource: Record<string, unknown>; compile: FixedCompiler }>,
+    readSelected: (session:BindableSession,id:string)=>unknown=lastRoleRecord): Promise<Response> {
     const reply = (value: object, status = 200) => Response.json(value, {
       status, headers: { "cache-control": "no-store", "x-content-type-options": "nosniff" },
     });
@@ -407,7 +409,8 @@ export class ConversationConfig {
     if (!id || !sessionId(id)) return reply({ message: "会话标识无效" }, 400);
     try {
       const selectedRole = (session: BindableSession): DialogueRole | null => {
-        const record = lastRoleRecord(session);
+        const record = readSelected(session,id);
+        if(record===FIXED_ROLE_UNAVAILABLE) return null;
         return isInstalledRoleRecord(record) ? readInstalledRole(record) : conversationRole(session);
       };
       const session = find(id);

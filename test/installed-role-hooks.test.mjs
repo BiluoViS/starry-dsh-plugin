@@ -74,8 +74,8 @@ if (process.versions.electron && process.argv[2] === '--isolated-hooks') {
     const agent = { id: session.id, session, ctx: root };
     const submitted = createUserMessage({ content: [{ type: 'text', text: 'harbor' }], source: { kind: 'user' } });
     const claim = () => root.parallel('agent/inbox/claimed', { agent, message: submitted, turn: 1 });
-    const assemble = () => root.waterfall('system-prompt/assemble', {}, { agent, signal: new AbortController().signal }, async () => ({
-      variables: { model: 'isolated-test-model' }, sections: [{ name: 'host-base', text: 'Native' }],
+    const assemble = (model = 'isolated-test-model') => root.waterfall('system-prompt/assemble', {}, { agent, signal: new AbortController().signal }, async () => ({
+      variables: { model }, sections: [{ name: 'host-base', text: 'Native' }],
     }));
     const preStep = () => root.waterfall('agent/pre-step', { agent, messages: [submitted] }, async () => ({ kind: 'enter', messages: [submitted] }));
     await claim();
@@ -94,6 +94,17 @@ if (process.versions.electron && process.argv[2] === '--isolated-hooks') {
     assert.equal((await root.skills.list({ scope: {} })).length, 0);
     for (const message of decision.messages) session.append('user/message', message, { surfaceOp: 'append' });
     assert.ok(JSON.stringify(session.deriveMessages()).includes(skillText));
+    // Model dispatch is downstream of the returned enter decision. Empty
+    // continuations neither replay claims nor append constant returned lore.
+    const continuation = (kind = 'enter') => root.waterfall('agent/pre-step', { agent, messages: [] },
+      async () => ({ kind, messages: [] }));
+    await assemble();
+    assert.deepEqual(await continuation(), { kind: 'enter', messages: [] });
+    await assemble('continuation-unavailable');
+    assert.deepEqual(await continuation(), { kind: 'reject' });
+    await assemble('continuation-unavailable');
+    assert.deepEqual(await continuation('skip'), { kind: 'skip', messages: [] });
+
     // Withdrawal between assembly and step admission must also reject.
     await claim();
     assert.equal((await assemble()).sections.at(-1).name, 'starry:conversation-preset');
