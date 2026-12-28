@@ -49,12 +49,11 @@ async function workspaceChild(parent: string, segment: string): Promise<string> 
   return directory;
 }
 
-export async function dedicatedRoleWorkspace(
-  role: RoleSelection, registry: RoleWorkspaceRegistry, signal: AbortSignal,
-  resolveDocuments = documentsDirectory,
+async function dedicatedKeyWorkspace(
+  keySource: readonly unknown[], title: string, registry: RoleWorkspaceRegistry, signal: AbortSignal,
+  resolveDocuments: () => Promise<string>,
 ): Promise<string> {
-  const character = role.assetLocators.find(locator => locatorTarget(locator).type === "character")!;
-  const key = createHash("sha256").update(JSON.stringify([role.backendId, character])).digest("hex");
+  const key = createHash("sha256").update(JSON.stringify(keySource)).digest("hex");
   const documents = await resolveDocuments();
   signal.throwIfAborted();
   await mkdir(documents, { recursive: true });
@@ -62,5 +61,21 @@ export async function dedicatedRoleWorkspace(
   const roles = await workspaceChild(starry, "角色工作区");
   const directory = await workspaceChild(roles, key);
   signal.throwIfAborted();
-  return (await registry.create(directory, role.title)).id;
+  return (await registry.create(directory, title)).id;
+}
+
+export async function dedicatedRoleWorkspace(
+  role: RoleSelection, registry: RoleWorkspaceRegistry, signal: AbortSignal,
+  resolveDocuments = documentsDirectory,
+): Promise<string> {
+  const character = role.assetLocators.find(locator => locatorTarget(locator).type === "character")!;
+  return dedicatedKeyWorkspace([role.backendId, character], role.title, registry, signal, resolveDocuments);
+}
+
+/** Installed editions have no cloud locator; the paired edition is the stable identity. */
+export async function dedicatedInstalledRoleWorkspace(
+  pairingId: string, editionId: string, title: string, registry: RoleWorkspaceRegistry, signal: AbortSignal,
+  resolveDocuments = documentsDirectory,
+): Promise<string> {
+  return dedicatedKeyWorkspace(["starry.installed-role", pairingId, editionId], title, registry, signal, resolveDocuments);
 }

@@ -8,8 +8,10 @@ import { RoleOperations } from "../lib/dsh/role-operations.js";
 import { RolePreviewChanged } from "../lib/dsh/role-commands.js";
 import { ROLE_RECORD } from "../lib/dsh/role.js";
 import { selectionRecord } from "./role-fixtures.mjs";
+import { nativeFixedRoleStore, FIXED_ROLE_UNAVAILABLE } from "../lib/dsh/native-fixed-role-store.js";
+import { fixture as storageFixture } from "./fixed-role-store-fixture.mjs";
 
-async function fixture(t) {
+async function fixture(t, useOwner = false) {
   const home = await mkdtemp(join(tmpdir(), "starry-role-op-"));
   const agents = new Map(), created = [], archived = [];
   const workspace = { id: "workspace-1", path: await import("node:fs/promises").then(fs => fs.realpath(home)),
@@ -28,12 +30,22 @@ async function fixture(t) {
   const book = "30000000-0000-4000-8000-000000000001";
   const bookLocator = old.assetLocators[0].split("#")[0] + "#worldbook/" + book;
   const host = {
-    workspaceRegistry: { get: id => id === workspace.id ? workspace : undefined, list: () => workspaces,
+    workspaceRegistry: {
+      get: id => workspaces.find(item => item.id === id),
+      list: () => workspaces,
+      async create(path, _title) {
+        const existing = workspaces.find(item => item.path === path);
+        if (existing) return { id: existing.id };
+        const createdWorkspace = { id: `workspace-${workspaces.length + 1}`, path, sessionIds: [],
+          async attachSession(id) { this.sessionIds.push(id); } };
+        workspaces.push(createdWorkspace);
+        return { id: createdWorkspace.id };
+      },
       archivedSessionIds: archived,
       archiveSession: async id => { if (!archived.includes(id)) archived.push(id); },
       unarchiveSession: async id => { if (archived.includes(id)) archived.splice(archived.indexOf(id), 1); } },
     agents: { get: id => agents.get(id) },
-    sessions: { async flush() {
+    sessions: { get: id => agents.get(id)?.session, async flush() {
       receipts.push("flush");
       if (flushFailure) throw new Error("disk busy");
       return true;
@@ -42,15 +54,17 @@ async function fixture(t) {
       assert.equal(options.projectionMode, "none");
       const agent = agents.get(id);
       if (!agent) throw Object.assign(new Error("absent"), { code: "SESSION_QUERY_SESSION_NOT_FOUND" });
-      return { header: { cwd: agent.cwd ?? workspace.path }, events: agent.events.slice(), [Symbol.dispose]() {} };
+      return { header: agent.session.readonlyView().header, events: agent.events.slice(), [Symbol.dispose]() {} };
     } },
     sessionController: {
       async create({ sessionId, workspaceId }) {
-        assert.equal(workspaceId, workspace.id);
+        const target = workspaces.find(item => item.id === workspaceId);
+        assert.ok(target, "session must belong to a registered workspace");
         const events = [];
         created.push(sessionId);
-        agents.set(sessionId, { id: sessionId, status: "idle", events, session: { snapshotEvents: () => events } });
-        await workspace.attachSession(sessionId);
+        const header = { id: sessionId, cwd: target.path, createdAt: created.length, origin: "user" };
+        agents.set(sessionId, { id: sessionId, status: "idle", cwd: target.path, events, session: { id: sessionId, snapshotEvents: () => events, readonlyView: () => ({ header: { ...header, cwd: agents.get(sessionId)?.cwd ?? header.cwd } }) } });
+        await target.attachSession(sessionId);
         return { sessionId };
       },
       async rename({ sessionId, title }) { agents.get(sessionId).title = title; },
@@ -88,7 +102,16 @@ async function fixture(t) {
   let editionDamaged = false;
   let onCheck;
   const device = {
-    list: async () => ({ roles: [{ id: installed.editionId, title: 'Fixed Device Role' }], next: '', pairingId: installed.pairingId }),
+    list: async () => ({ roles: [{ id: installed.editionId, title: 'Fixed Device Role' }], next: '', pairingId: installed.pairingId, clientId: client }),
+    installTarget: async () => ({ pairingId: installed.pairingId, clientId: client }),
+    async ensureCharacter(target, expected, accountId, requestKey, signal) {
+      signal.throwIfAborted();
+      assert.equal(expected, client);
+      assert.equal(accountId, '1001');
+      assert.equal(requestKey, 'c'.repeat(64));
+      if (target.editionId !== installed.editionId) throw new Error('installation denied');
+      receipts.push('checked');
+    },
     async check(role, signal) {
       signal.throwIfAborted();
       assert.equal(role.pairingId, installed.pairingId);
@@ -130,14 +153,25 @@ async function fixture(t) {
       agent.events.push({ type: ROLE_RECORD, data: role });
     },
   };
+  const stored=useOwner?await storageFixture():undefined;
+  const life=new AbortController();
+  const native=stored?nativeFixedRoleStore(workspace.path,host,stored.store,life.signal):undefined;
+  if(native) {
+    device.owned={read:(id,header,op)=>op?native.intended(id,op,header):native.read(id,undefined,header),reserve:native.reserve,summary:native.summary};
+    device.commit=async(agent,role,signal,guard,parked)=>{
+      assert([...pins].some(pin=>pin.startsWith(client+"/"+role.editionId+"/"+agent.id+":")));
+      receipts.push("native");
+      await native.commit(role,agent.id,{beginStep:async exact=>exact,assertStep:async()=>{}},signal,guard,parked?agent.id:undefined);
+    };
+  }
   let operations;
   const restart = (cloud = true) => {
     operations?.dispose();
     operations = new RoleOperations(home, "isolated-profile", host, cloud ? () => roleAdapter : undefined, error => assert.fail(String(error)),
-      undefined, () => ["预设「自定义」"], device);
+      async () => join(home, "documents"), () => ["预设「自定义」"], device);
   };
   restart();
-  t.after(async () => { operations.dispose(); await rm(home, { recursive: true, force: true }); });
+  t.after(async () => { operations.dispose(); life.abort(); await stored?.store.close(); await rm(home, { recursive: true, force: true }); });
   const post = async body => {
     const reply = await operations.serve(new Request("http://localhost/api/starry.role-operations", {
       method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(body),
@@ -153,7 +187,7 @@ async function fixture(t) {
     assert.fail("owner operation did not settle");
   };
   const start = requestId => post({ action: "start", kind: "new", role: parameters, workspaceId: workspace.id, requestId });
-  return { post, start, settled, restart, recover: () => operations.recover(), agents, created, archived, installed, nextId, parameters, workspaces,
+  return { post, start, settled, restart, native, stored, recover: () => operations.recover(), agents, created, archived, installed, nextId, parameters, workspaces,
     receipts, pins, replaceRegistration: () => { client = "fa04982e-b251-4356-b1e5-1f3d838cb131"; },
     referenceAuthorized: value => { referenceAuthorized = value; }, loseResponse: action => { lostAction = action; },
     unavailable: value => { unavailable = value; },
@@ -187,6 +221,42 @@ test("owner device action lists exact versions and writes only the durable refer
     data: { schema: 'starry.installed-role', schemaVersion: 1, ...suite.installed,
       titleAtSelection: 'Fixed Device Role', operationId: 'device-one' } }]);
   assert.equal((await suite.post({ ...intent, installed: { ...suite.installed, editionId: 'b'.repeat(64) } })).http, 409);
+});
+
+test("install-and-open opens only a checked paired edition in its dedicated role workspace", async t => {
+  const suite = await fixture(t);
+  suite.restart(false);
+  const input = { action: 'install-and-open', requestId: 'open-device', accountId: '1001',
+    editionId: suite.installed.editionId, requestKey: 'c'.repeat(64) };
+  assert.ok((await suite.post({ action: 'installed-list' })).clientId);
+  for (const bad of [{ editionId: 'bad' }, { requestId: undefined }, { requestKey: 'xyz' }, { accountId: 1001 },
+    { accountId: 'abc' }, { workspaceId: 'workspace-1' }, { clientId: 'fake' }, { credential: 'fake' }]) {
+    assert.equal((await suite.post({ ...input, ...bad })).http, 400);
+  }
+  await suite.post({ ...input, requestId: 'open-missing', editionId: 'b'.repeat(64) });
+  assert.match((await suite.settled('open-missing')).message, /installation denied/);
+  assert.equal(suite.created.length, 0);
+  const opened = await suite.post(input);
+  await suite.post(input);
+  assert.equal(opened.http, 200);
+  const committed = await suite.settled("open-device");
+  assert.equal(committed.status, "committed");
+  assert.equal(typeof committed.sessionId, "string");
+  assert.equal(suite.created.length, 1);
+  const agent = suite.agents.get(committed.sessionId);
+  assert.equal(agent.events.at(-1).data.operationId, "open-device");
+  assert.match(agent.cwd.replaceAll("\\", "/"), /\/documents\/Starry\/角色工作区\/[a-f0-9]{64}$/);
+  assert.equal(suite.receipts.filter(item => item === 'checked').length, 1);
+  for (const different of [{ accountId: '1002' }, { requestKey: 'f'.repeat(64) }, { editionId: 'b'.repeat(64) }]) {
+    assert.equal((await suite.post({ ...input, ...different })).http, 409);
+  }
+  await suite.post({ ...input, requestId: 'open-again' });
+  const again = await suite.settled("open-again");
+  assert.equal(again.status, "committed");
+  assert.equal(again.sessionId, committed.sessionId);
+  assert.equal(suite.created.length, 1);
+  suite.replaceRegistration();
+  assert.equal((await suite.post(input)).http, 409);
 });
 
 test("current role check reads the persisted version and never mutates session or reference", async t => {
@@ -582,4 +652,46 @@ test("batch recovery operations cannot overwrite a restored or archived conversa
   assert.equal((await suite.settled("restore")).status, "committed");
   assert.equal(agent.events.length, 3);
   assert.equal(agent.events.at(-1).data.snapshot.id, suite.nextId);
+});
+
+test("native owner journal resumes after durable selection without a second append or binding and reports exact operation receipt", async t => {
+  const suite = await fixture(t,true);
+  suite.restart(false);
+  const intent = { action: "start", kind: "new", requestId: "native-one", workspaceId: "workspace-1", installed: suite.installed };
+  suite.flushFailure(true);
+  await suite.post(intent);
+  assert.match((await suite.settled("native-one")).message, /disk busy/);
+  assert.equal(suite.created.length,1);
+  const id=suite.created[0];
+  assert.deepEqual(suite.archived,[id]);
+  assert.equal(suite.native.read(id),FIXED_ROLE_UNAVAILABLE);
+  assert.equal(suite.native.read(id,id).operationId,"native-one");
+  assert.equal(suite.agents.get(id).events.length,0);
+  const writes=()=>suite.stored.writes.filter(([name])=>name==="bindings").length;
+  assert.equal(writes(),1);
+  suite.restart(false);
+  suite.flushFailure(false);
+  await suite.post({action:"status",requestId:"native-one"});
+  const committed=await suite.settled("native-one");
+  assert.equal(committed.status,"committed");assert.equal(committed.sessionId,id);
+  assert.equal(typeof committed.targetRevision,"string");assert.equal(writes(),1);
+  assert.deepEqual(suite.archived,[]);assert.equal(suite.agents.get(id).events.length,0);
+  const rows=await suite.post({action:"summaries",sessionIds:[id,"missing"]});
+  assert.equal(rows.items[0].targetRevision,committed.targetRevision);
+  assert.equal(rows.items[0].status,"active");assert.equal(rows.items[1].status,"unavailable");
+  for(const bad of [[],[id,id],[id,"not valid"]]) assert.equal((await suite.post({action:"summaries",sessionIds:bad})).http,400);
+  async function update(op,editionId) {
+    await suite.post({action:"start",kind:"update",requestId:op,sourceId:id,installed:{...suite.installed,editionId}});
+    const preview=await suite.settled(op);assert.equal(preview.status,"prepared",JSON.stringify(preview));
+    await suite.post({action:"apply",requestId:op});
+    const done=await suite.settled(op);assert.equal(done.status,"committed",JSON.stringify(done));return done;
+  }
+  const second=await update("native-two",suite.nextId);
+  const third=await update("native-three",suite.installed.editionId);
+  assert.notEqual(second.targetRevision,committed.targetRevision);
+  assert.notEqual(third.targetRevision,committed.targetRevision);
+  assert.equal((await suite.post({action:"status",requestId:"native-one"})).http,409);
+  assert.equal((await suite.post({action:"status",requestId:"native-two"})).http,409);
+  assert.equal((await suite.post({action:"status",requestId:"native-three"})).targetRevision,third.targetRevision);
+  assert.equal(writes(),3);assert.equal(suite.created.length,1);assert.equal(suite.agents.get(id).events.length,0);
 });

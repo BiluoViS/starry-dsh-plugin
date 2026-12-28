@@ -2,6 +2,7 @@ import { createHash, randomUUID } from "node:crypto";
 import { mkdir, open, readFile, readdir, realpath, rename, stat, unlink } from "node:fs/promises";
 import { join } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
+import { FIXED_ROLE_UNAVAILABLE, type OwnedHeader, type RoleRead } from "./native-fixed-role-store.js";
 import type { BindableSession } from "./inject.js";
 import { ApiError, AuthorizationRequired, backendOrigin } from "./oauth.js";
 import { CatalogReader } from "./catalog-reader.js";
@@ -11,7 +12,7 @@ import { lastRoleRecord, parseConversationRole, parseRoleSelection, recoveryRole
 import { RolePreviewChanged, type RoleCommands } from "./role-commands.js";
 import type { UnavailableRoleSkill } from "./native-skills.js";
 import type { SnapshotGraph } from "./role-snapshot-reader.js";
-import { dedicatedRoleWorkspace, type RoleWorkspaceRegistry } from "./role-workspace.js";
+import { dedicatedInstalledRoleWorkspace, dedicatedRoleWorkspace, type RoleWorkspaceRegistry } from "./role-workspace.js";
 import { isInstalledRoleRecord, readInstalledRole, type InstalledRoleReference } from "./device-role-runtime.js";
 import { isEditionClientId } from "./workspace-edition-reader.js";
 
@@ -24,6 +25,7 @@ type Agent = { id: string; status: string; session: BindableSession };
 type Workspace = { id: string; path: string; sessionIds: readonly string[]; attachSession(id: string): Promise<unknown> };
 type Event = ReturnType<BindableSession["snapshotEvents"]>[number];
 interface Observation {
+  header?: OwnedHeader;
   cwd?: string;
   events: readonly Event[];
 }
@@ -45,7 +47,7 @@ export interface RoleOperationHost {
   sessionQuery: {
     observeSession(id: string, options: { projectionMode: "none" }): Promise<{
       events: readonly Event[];
-      header: { cwd?: string };
+      header: { cwd?: string; id?: string; createdAt?: number; origin?: string };
       [Symbol.dispose](): void;
     }>;
   };
@@ -54,7 +56,9 @@ export interface RoleOperationHost {
 type DeviceSelection = { pairingId: string; editionId: string };
 type SelectedRole = ConversationRole | InstalledRoleReference;
 interface DeviceOperations {
-  list(after: string, signal: AbortSignal): Promise<{ roles: { id: string; title: string }[]; next: string; pairingId: string }>;
+  list(after: string, signal: AbortSignal): Promise<{ roles: { id: string; title: string }[]; next: string; pairingId: string; clientId: string }>;
+  installTarget(signal: AbortSignal): Promise<{ pairingId: string; clientId: string }>;
+  ensureCharacter(target: DeviceSelection, clientId: string, accountId: string, requestKey: string, signal: AbortSignal, installing: () => void): Promise<void>;
   check(role: InstalledRoleReference, signal: AbortSignal): Promise<void>;
   prepare(selection: DeviceSelection, operationId: string, signal: AbortSignal): Promise<InstalledRoleReference>;
   confirm(role: InstalledRoleReference, signal: AbortSignal): Promise<void>;
@@ -63,7 +67,14 @@ interface DeviceOperations {
     Promise<{ pairingId: string; clientId: string }>;
   maintainReference(role: InstalledRoleReference, clientId: string, key: string,
     action: "register" | "release", signal: AbortSignal): Promise<void>;
-  commit(agent: Agent, role: InstalledRoleReference, signal: AbortSignal, guard: () => void): Promise<void>;
+  commit(agent: Agent, role: InstalledRoleReference, signal: AbortSignal, guard: () => void, parked?:boolean): Promise<void>;
+  owned?: {
+    read(id:string,header?:OwnedHeader,operationId?:string):RoleRead;
+    reserve(id:string,workspaceId:string,operationId:string,signal:AbortSignal):Promise<void>;
+    summary(id:string,header?:OwnedHeader):{
+      editionId:string;pairingId:string;titleAtSelection:string;targetRevision:string;
+    }|undefined;
+  };
 }
 
 type Intent = {
@@ -91,6 +102,7 @@ interface RoleUpdatePreview {
 }
 interface Journal {
   intent: Intent;
+  acquisition?: { accountId: string; requestKey: string };
   phase: Phase;
   selection?: RoleSelection;
   base?: string;
@@ -109,6 +121,7 @@ interface Active {
   selection?: RoleSelection;
   status: "preparing" | "authorizing" | "error";
   code?: "preview_required";
+  stage?: "installing" | "opening";
   message: string;
   authorizationUrl?: string;
   done: boolean;
@@ -121,10 +134,13 @@ function parseIntent(input: Record<string, unknown>): Intent {
   const valid = (value: unknown, pattern: RegExp): value is string => typeof value === "string" && pattern.test(value);
   if (installed !== undefined) {
     const selected = installed as Partial<DeviceSelection> | null;
+    const dedicated = dedicatedWorkspace === true;
     if (!selected || typeof selected !== "object" || Array.isArray(selected) ||
         Object.keys(selected).length !== 2 || !valid(selected.pairingId, HASH) || !valid(selected.editionId, HASH) ||
-        [snapshotId, dedicatedWorkspace, recoveryOnly, input.role].some(value => value !== undefined) ||
-        (kind === "new" ? !valid(workspaceId, ID) || sourceId !== undefined : !valid(sourceId, ID) || workspaceId !== undefined)) {
+        dedicatedWorkspace !== undefined && !dedicated || [snapshotId, recoveryOnly, input.role].some(value => value !== undefined) ||
+        (kind === "new"
+          ? sourceId !== undefined || (dedicated ? workspaceId !== undefined : !valid(workspaceId, ID))
+          : !valid(sourceId, ID) || workspaceId !== undefined || dedicated)) {
       throw new Error("已安装角色操作必须指定配对、版本及目标工作区或原会话");
     }
     const web = webUpdate as Partial<NonNullable<Intent["webUpdate"]>> | null;
@@ -133,7 +149,9 @@ function parseIntent(input: Record<string, unknown>): Intent {
         !valid(web.priorEditionId, HASH) || web.priorEditionId === selected.editionId)) {
       throw new Error("网页换版必须指定安装设备和当前会话版本");
     }
-    return { kind, ...(kind === "new" ? { workspaceId: workspaceId as string } : { sourceId: sourceId as string }),
+    return { kind, ...(kind === "new"
+        ? (workspaceId === undefined ? { dedicatedWorkspace: true as const } : { workspaceId: workspaceId as string })
+        : { sourceId: sourceId as string }),
       installed: { pairingId: selected.pairingId, editionId: selected.editionId },
       ...(web ? { webUpdate: { workspaceId: web.workspaceId!, instanceId: web.instanceId!, priorEditionId: web.priorEditionId! } } : {}) };
   }
@@ -214,6 +232,10 @@ export class RoleOperations {
     try {
       const value = JSON.parse(await readFile(join(this.directory, `${id}.json`), "utf8")) as Journal;
       value.intent = parseIntent(value.intent);
+      if (value.acquisition !== undefined && (!value.intent.installed || !value.intent.dedicatedWorkspace ||
+          !isEditionClientId(value.referenceClientId) || typeof value.acquisition?.accountId !== "string" ||
+          !/^[0-9]{1,64}$/.test(value.acquisition.accountId) || typeof value.acquisition.requestKey !== "string" ||
+          !HASH.test(value.acquisition.requestKey))) throw new Error("角色安装操作记录损坏");
       if (!["received", "prepared", "committing", "ready", "cancelled"].includes(value.phase) ||
           value.sessionId !== undefined && !ID.test(value.sessionId) ||
           value.workspaceId !== undefined && !ID.test(value.workspaceId) ||
@@ -260,12 +282,54 @@ export class RoleOperations {
   private async observe(id: string): Promise<Observation | null> {
     try {
       const view = await this.host.sessionQuery.observeSession(id, { projectionMode: "none" });
-      try { return { ...(view.header.cwd === undefined ? {} : { cwd: view.header.cwd }), events: view.events }; }
+      try {
+        const {id:sid,createdAt,cwd,origin}=view.header;
+        const header=typeof sid==="string" && sid===id && typeof createdAt==="number" ?
+          Object.freeze({id:sid,createdAt,...(cwd===undefined?{}:{cwd}),...(origin===undefined?{}:{origin})}) : undefined;
+        return { ...(header?{header}:{}), ...(cwd===undefined?{}:{cwd}), events:view.events };
+      }
       finally { view[Symbol.dispose](); }
     } catch (error) {
       if ((error as { code?: unknown }).code === "SESSION_QUERY_SESSION_NOT_FOUND") return null;
       throw error;
     }
+  }
+
+  private record(id:string,view:Observation,operationId?:string):unknown {
+    const own=this.device?.owned?.read(id,view.header,operationId);
+    if(own===FIXED_ROLE_UNAVAILABLE) throw new Error("此会话的本机固定版本不可用；请检查会话或配对。");
+    return own ?? lastRoleRecord(viewed(view.events));
+  }
+
+  private liveRecord(id:string,session:BindableSession,operationId?:string):unknown {
+    return this.record(id,{events:session.snapshotEvents()},operationId);
+  }
+
+  private hasOperation(id:string,operationId:string,view:Observation):boolean {
+    if(!this.device?.owned) return recordByOperation(view.events,operationId);
+    const own=this.device.owned.read(id,view.header,operationId);
+    return own!==undefined && own!==FIXED_ROLE_UNAVAILABLE && own.operationId===operationId;
+  }
+
+  /** Read a bounded exact session summary from the already owner-admitted route. */
+  private async summaries(ids:readonly string[],signal:AbortSignal) {
+    const rows=[];
+    for(const id of ids) {
+      signal.throwIfAborted();
+      let found:{sessionId:string;status:string;[key:string]:unknown};
+      try {
+        const view=await this.observe(id);
+        const native=view?.header && this.device?.owned?.summary(id,view.header);
+        const role=view && this.device?.owned?.read(id,view.header);
+        if(native) found={sessionId:id,status:"active",...native};
+        else if(!view || role===FIXED_ROLE_UNAVAILABLE) found={sessionId:id,status:"unavailable"};
+        else if(lastRoleRecord(viewed(view.events))!==undefined) found={sessionId:id,status:"recovery"};
+        else found={sessionId:id,status:"unbound"};
+      } catch { found={sessionId:id,status:"unavailable"}; }
+      signal.throwIfAborted();
+      rows.push(found);
+    }
+    return rows;
   }
 
   /** Resolve navigation media from the source card, independently of the selected snapshot. */
@@ -337,7 +401,11 @@ export class RoleOperations {
       }
       id = member.id;
     }
-    if (!id && role.schema === "starry.installed-role") throw new Error("已安装角色必须使用已选工作区");
+    if (!id && role.schema === "starry.installed-role") {
+      if (!value.intent.dedicatedWorkspace) throw new Error("已安装角色必须使用已选工作区");
+      const installed = value.intent.installed!;
+      id = await dedicatedInstalledRoleWorkspace(installed.pairingId, installed.editionId, role.titleAtSelection, registry, signal, this.resolveDocuments);
+    }
     id ??= await dedicatedRoleWorkspace({ ...value.selection!, title: role.titleAtSelection }, registry, signal, this.resolveDocuments);
     const workspace = registry.get(id);
     if (!workspace || !await stat(workspace.path).then(info => info.isDirectory(), () => false)) {
@@ -404,7 +472,7 @@ export class RoleOperations {
           this.host.agents.get(id)?.status === "running") continue;
       let view: Observation | null;
       try { view = await this.observe(id); } catch { continue; }
-      if (!view?.cwd || !noTurns(view.events) || !sameSnapshot(lastRoleRecord(viewed(view.events)), role)) continue;
+      if (!view?.cwd || !noTurns(view.events) || !sameSnapshot(this.record(id, view), role)) continue;
       if (await realpath(view.cwd).catch(() => null) === await realpath(workspace.path) &&
           this.host.agents.get(id)?.status !== "running") return id;
     }
@@ -446,7 +514,7 @@ export class RoleOperations {
         }
         if (draft) {
           const view = await this.observe(draft);
-          const record = view && lastRoleRecord(viewed(view.events));
+          const record = view && this.record(draft, view);
           if (!sameSnapshot(record, role)) throw new Error("任务准备期间原会话已改变");
           value.reusedReference = readInstalledRole(record);
         }
@@ -460,7 +528,7 @@ export class RoleOperations {
         const check = async () => {
           const current = await this.observe(sessionId);
           const running = this.host.agents.get(sessionId)?.status;
-          if (!current?.cwd || !noTurns(current.events) || !sameReference(lastRoleRecord(viewed(current.events)), selected) ||
+          if (!current?.cwd || !noTurns(current.events) || !sameReference(this.record(sessionId, current), selected) ||
               this.host.workspaceRegistry.archivedSessionIds.includes(sessionId) || !workspace.sessionIds.includes(sessionId) ||
               running && running !== "idle" || await realpath(current.cwd).catch(() => null) !== await realpath(workspace.path)) {
             throw new Error("任务准备期间原会话已改变");
@@ -472,9 +540,12 @@ export class RoleOperations {
         await this.save(id, { ...value, phase: "ready" });
         return;
       }
+      if(role.schema==="starry.installed-role" && this.device?.owned) {
+        await this.device.owned.reserve(value.sessionId,workspace.id,id,signal);
+      }
       let view = await this.observe(value.sessionId);
       if (role.schema === "starry.installed-role") {
-        if (view && lastRoleRecord(viewed(view.events)) && !recordByOperation(view.events, id)) {
+        if (view && this.record(value.sessionId,view,id) && !this.hasOperation(value.sessionId,id,view)) {
           throw new Error("预留会话已被使用");
         }
         await this.protect(id, value, value.sessionId, role, signal);
@@ -489,7 +560,7 @@ export class RoleOperations {
         throw new Error("宿主未确认原工作目录，未改变会话归属");
       }
       if (!workspace.sessionIds.includes(value.sessionId)) {
-        if (!noTurns(view.events) || lastRoleRecord(viewed(view.events))) throw new Error("预留会话已被使用，未改变它的工作区");
+        if (!noTurns(view.events) || this.record(value.sessionId,view,id)) throw new Error("预留会话已被使用，未改变它的工作区");
         await workspace.attachSession(value.sessionId);
       }
       if (!workspace.sessionIds.includes(value.sessionId)) throw new Error("宿主未确认工作区登记");
@@ -501,12 +572,12 @@ export class RoleOperations {
     const result = await this.host.sessionController.resolveAgent(sessionId);
     if ("error" in result) throw result.error;
     const { agent } = result;
-    if (!recordByOperation(agent.session.snapshotEvents(), id)) {
+    if (!this.hasOperation(sessionId,id,{events:agent.session.snapshotEvents()})) {
       const guard = () => {
         signal.throwIfAborted();
         const events = agent.session.snapshotEvents();
         if (agent.status !== "idle") throw new Error("请待当前回合结束后再应用角色");
-        const record = lastRoleRecord(agent.session);
+        const record = this.liveRecord(sessionId,agent.session,id);
         if ((value.intent.recoveryOnly || update && value.intent.installed) && this.host.workspaceRegistry.archivedSessionIds.includes(sessionId)) {
           throw new Error("此会话已归档，未应用角色版本");
         }
@@ -516,22 +587,22 @@ export class RoleOperations {
       };
       guard();
       if (update && role.schema === "starry.installed-role") {
-        await this.protect(id, value, sessionId, role, signal, lastRoleRecord(agent.session));
+        await this.protect(id, value, sessionId, role, signal, this.liveRecord(sessionId,agent.session,id));
       }
       if (!update) await this.host.sessionController.rename({ sessionId, title: role.titleAtSelection });
       if (role.schema === "starry.installed-role") {
         if (!this.device) throw new Error("本机角色服务尚未就绪");
-        await this.device.commit(agent, role, signal, guard);
+        await this.device.commit(agent, role, signal, guard, !update && value.parked===true);
       } else {
         await this.roles().applySelection(agent, role, signal, guard, value.preview?.unavailable);
       }
     } else if (role.schema === "starry.installed-role") {
-      if (!sameReference(lastRoleRecord(agent.session), role)) throw new Error("已安装角色的持久引用已改变");
+      if (!sameReference(this.liveRecord(sessionId,agent.session,id), role)) throw new Error("已安装角色的持久引用已改变");
       if (update) await this.protect(id, value, sessionId, role, signal);
     }
     if (!await this.host.sessions.flush(agent.session)) throw new Error("宿主未确认会话持久化");
     if (role.schema === "starry.installed-role" && value.priorReference) {
-      if (!sameReference(lastRoleRecord(agent.session), role)) throw new Error("已安装角色的持久引用已改变");
+      if (!sameReference(this.liveRecord(sessionId,agent.session,id), role)) throw new Error("已安装角色的持久引用已改变");
       const previousKey = referenceKey(sessionId, value.priorReference.operationId);
       if (previousKey !== referenceKey(sessionId, role.operationId)) {
         await this.device!.maintainReference(value.priorReference, value.referenceClientId!, previousKey, "release", signal);
@@ -552,7 +623,7 @@ export class RoleOperations {
     }
     const live = this.host.agents.get(sessionId);
     if (!view.cwd || !noTurns(view.events) ||
-        lastRoleRecord(viewed(view.events)) && !recordByOperation(view.events, id) ||
+        this.record(sessionId,view,id) && !this.hasOperation(sessionId,id,view) ||
         live && live.status !== "idle" ||
         await realpath(view.cwd).catch(() => null) !== await realpath(workspace.path)) {
       throw new Error("分配的会话已被使用，保留原会话等待处理");
@@ -606,10 +677,21 @@ export class RoleOperations {
         if (value.phase === "received" && value.intent.installed) {
           if (!this.device) throw new Error("本机角色服务尚未就绪");
           const web = value.intent.webUpdate;
+          if (value.acquisition) {
+            state.message = "正在核对并准备本机固定版…";
+            await this.device.ensureCharacter(value.intent.installed, value.referenceClientId!,
+              value.acquisition.accountId, value.acquisition.requestKey, state.controller.signal, () => {
+                state.stage = "installing";
+                state.message = "正在下载并安装固定版…";
+              });
+            state.controller.signal.throwIfAborted();
+            state.stage = "opening";
+            state.message = "正在打开角色会话…";
+          }
           if (value.intent.kind === "update") {
             const source = value.intent.sourceId!;
             const view = await this.observe(source);
-            const record = view && lastRoleRecord(viewed(view.events));
+            const record = view && this.record(source,view);
             if (!record || this.host.workspaceRegistry.archivedSessionIds.includes(source)) throw new Error("只能切换当前可见的角色会话");
             const prior = isInstalledRoleRecord(record) ? readInstalledRole(record) : roleIntent(record);
             if ("pairingId" in prior && prior.pairingId !== value.intent.installed.pairingId) {
@@ -627,8 +709,8 @@ export class RoleOperations {
             value.priorTitle = "titleAtSelection" in prior ? prior.titleAtSelection : prior.title;
           }
           const role = await this.device.prepare(value.intent.installed, id, state.controller.signal);
-          if (web && await this.device.referenceOwner(role, state.controller.signal) !== value.referenceClientId) {
-            throw new Error("设备配对已更换，请重新打开预览");
+          if ((web || value.acquisition) && await this.device.referenceOwner(role, state.controller.signal) !== value.referenceClientId) {
+            throw new Error("设备配对已更换，请重新确认");
           }
           await this.serial(async () => {
             state.controller.signal.throwIfAborted();
@@ -709,6 +791,7 @@ export class RoleOperations {
     if (value.phase === "prepared" && value.role?.schema === "starry.conversation-role") return { status: "prepared", snapshotId: value.role.snapshot.id,
       characterVersion: value.role.characterVersion, ...value.preview };
     return { status: state?.status ?? "preparing", message: state?.message ?? "正在准备角色…",
+      ...(state?.status === "preparing" && state.stage ? { stage: state.stage } : {}),
       ...(state?.code ? { code: state.code } : {}),
       authorizationUrl: state?.authorizationUrl };
   }
@@ -724,6 +807,15 @@ export class RoleOperations {
       if (raw.length > 128 << 10) return reply({ message: "角色操作请求过大" }, 413);
       const input = JSON.parse(raw);
       if (!input || typeof input !== "object") return reply({ message: "角色操作参数无效" }, 400);
+      if (input.action === "summaries") {
+        if(!this.device?.owned || Object.keys(input).length!==2 || !Array.isArray(input.sessionIds) ||
+          input.sessionIds.length<1 || input.sessionIds.length>50 ||
+          input.sessionIds.some((id:unknown)=>typeof id!=="string"||!ID.test(id)) ||
+          new Set(input.sessionIds).size!==input.sessionIds.length) {
+          return reply({message:"会话摘要请求无效"},400);
+        }
+        return reply({items:await this.summaries(input.sessionIds,request.signal)});
+      }
       if (input.action === "installed-list") {
         if (!this.device || (input.cursor !== undefined && (typeof input.cursor !== "string" || !HASH.test(input.cursor)))) {
           return reply({ message: "本机角色库不可用或翻页参数无效" }, 400);
@@ -746,13 +838,13 @@ export class RoleOperations {
         }
         const view = await this.observe(input.sourceId);
         if (!view) return reply({ message: "角色会话不存在" }, 404);
-        const record = lastRoleRecord(viewed(view.events));
-        if (!isInstalledRoleRecord(record)) return reply({ message: "此会话没有选定本机固定版" }, 409);
+        const record = this.device.owned?.read(input.sourceId,view.header) ?? this.record(input.sourceId,view);
+        if (this.device.owned && !this.device.owned.summary(input.sourceId,view.header) || !isInstalledRoleRecord(record)) return reply({ message: "此会话没有选定本机固定版" }, 409);
         const role = readInstalledRole(record);
         await this.device.check(role, request.signal);
         const current = await this.observe(input.sourceId);
         request.signal.throwIfAborted();
-        const selected = current && lastRoleRecord(viewed(current.events));
+        const selected = current && this.record(input.sourceId,current);
         if (!isInstalledRoleRecord(selected) || digest(readInstalledRole(selected)) !== digest(role)) {
           return reply({ message: "会话的角色版本已改变，请重新检查" }, 409);
         }
@@ -786,15 +878,38 @@ export class RoleOperations {
         await this.roles().disconnect(backend, input.accountId);
         return reply({ status: "disconnected" });
       }
+      if (input.action === "install-and-open") {
+        if (!this.device || Object.keys(input).length !== 5 ||
+            typeof input.accountId !== "string" || !/^[0-9]{1,64}$/.test(input.accountId) ||
+            typeof input.requestKey !== "string" || !HASH.test(input.requestKey) ||
+            typeof input.editionId !== "string" || !HASH.test(input.editionId)) {
+          return reply({ message: "本机角色打开参数无效" }, 400);
+        }
+      }
       const id = input.requestId;
       if (typeof id !== "string" || !REQUEST_ID.test(id)) return reply({ message: "角色操作标识无效" }, 400);
       return await this.serial(async () => {
         let value = await this.get(id);
-        if (input.action === "start") {
+        const install = input.action === "install-and-open";
+        if (install) {
+          const { pairingId, clientId } = await this.device!.installTarget(request.signal);
+          const acquisition = { accountId: input.accountId, requestKey: input.requestKey };
+          if (value) {
+            if (value.intent.installed?.pairingId !== pairingId || value.intent.installed.editionId !== input.editionId ||
+                value.referenceClientId !== clientId || value.acquisition?.accountId !== acquisition.accountId ||
+                value.acquisition?.requestKey !== acquisition.requestKey) return reply({ message: "同一请求不能更换配对、账号或固定版" }, 409);
+          } else {
+            const intent = parseIntent({ kind: "new", dedicatedWorkspace: true, installed: { pairingId, editionId: input.editionId } });
+            value = { intent, acquisition, referenceClientId: clientId, phase: "received" };
+            await this.save(id, value);
+          }
+        } else if (input.action === "start") {
+          if (value?.acquisition) return reply({ message: "请用原安装请求重试" }, 409);
           if (!this.cloudRoles && input.installed === undefined) {
             return reply({ message: "旧云端角色操作已退役，请选择本机已安装版本" }, 410);
           }
           const intent = parseIntent(input);
+          if(this.device?.owned && intent.webUpdate) return reply({message:"当前仅支持在原版 DSH 本机侧栏更换固定版本"},409);
           if (value && digest(value.intent) !== digest(intent)) return reply({ message: "同一请求不能改变角色或工作区" }, 409);
           if (!value) { value = { intent, phase: "received" }; await this.save(id, value); }
         }
@@ -820,13 +935,29 @@ export class RoleOperations {
           }
           if (value.phase === "prepared") { value.phase = "committing"; await this.save(id, value); }
           if (value.phase === "committing") this.launch(id, value);
-        } else if (input.action === "start" || input.action === "status") {
+        } else if (install || input.action === "start" || input.action === "status") {
           const active = this.tasks.get(id);
           if ((value.phase === "received" || value.phase === "committing") &&
-              (input.action === "start" || !active ||
+              (install || input.action === "start" || !active ||
                 value.phase === "committing" && active.done && active.status !== "error")) this.launch(id, value);
         } else return reply({ message: "未知角色操作" }, 400);
-        return reply(this.result(value, this.tasks.get(id)));
+        const result=this.result(value,this.tasks.get(id));
+        if(this.device?.owned && result.status==="committed") {
+          const current=value.sessionId && await this.observe(value.sessionId);
+          const expected=value.reusedReference??value.role;
+          const observed=value.sessionId && current && this.device.owned.read(value.sessionId,current.header);
+          const summary=value.sessionId && current && this.device.owned.summary(value.sessionId,current.header);
+          // A,B,A may return to the same edition but is a distinct mutation.
+          // Use the exact committed operation (or the journal's verified reused
+          // reference), never a later operation's fresh targetRevision.
+          if(!summary || !expected || expected.schema!=="starry.installed-role" ||
+            !sameReference(observed,expected) || summary.editionId!==expected.editionId ||
+            summary.pairingId!==expected.pairingId) {
+            return reply({message:"原操作已不是此会话的当前固定版本，未打开会话"},409);
+          }
+          return reply({...result,targetRevision:summary.targetRevision});
+        }
+        return reply(result);
       });
     } catch (error) {
       return reply({ message: error instanceof Error ? error.message : "角色操作失败" }, 409);
