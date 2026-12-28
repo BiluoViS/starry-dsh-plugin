@@ -147,6 +147,7 @@ window.__ModuleLoader__.load({
       if (!response.ok || !result) {
         var error = new Error(result?.message || "DSH 角色服务不可用，请重试");
         error.code = result?.code;
+        if (result?.retryable === false) error.retryable = false;
         throw error;
       }
       return result;
@@ -220,8 +221,9 @@ window.__ModuleLoader__.load({
       if (state) {
         if (state.fingerprint !== fingerprint) return void (await sendReply({ ok: false, retryable: false, message: "同一打开请求不能更换角色" }));
         if (!state.result) { state.waiting = [sendReply]; return; }
-        if (!state.committed || !state.result.retryable) return void (await sendReply(state.result));
-        // The durable operation already committed. Refresh its exact receipt rather than submitting another installation.
+        if (!state.result.retryable) return void (await sendReply(state.result));
+        // Retry only this exact request and fingerprint. Unknown receipt resubmits the idempotent journal key;
+        // a confirmed commit can only be inspected through status, never install again.
         state.result = null; state.waiting = [];
       } else {
         state = { fingerprint: fingerprint, waiting: [], result: null, committed: false };
@@ -258,8 +260,13 @@ window.__ModuleLoader__.load({
         state.result = { ok: false, retryable: error.retryable !== false,
           ...(error.code ? { code: error.code } : {}), message: error.message || "无法在 DSH 中打开角色" };
       }
-      for (var pending of state.waiting) { try { await pending(state.result); } catch (error) {} }
-      try { await sendReply(state.result); } catch (error) {}
+      var outcome = state.result, waiting = state.waiting;
+      state.waiting = [];
+      for (var pending of waiting) {
+        if (state.result !== outcome) break;
+        try { await pending(outcome); } catch (error) {}
+      }
+      if (state.result === outcome) { try { await sendReply(outcome); } catch (error) {} }
     }
 
     function hostHandshake(runtime, instanceId, origin) {

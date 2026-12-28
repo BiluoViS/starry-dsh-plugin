@@ -2576,6 +2576,60 @@ test("the DSH host opens a paired installed edition for the embedded Starry page
   assert.equal(calls.filter(x => x === "open:opened-session").length, 2);
 });
 
+test("a retryable unconfirmed Web role-open reuses the exact request while terminal failure stays cached", async () => {
+  const calls = [], received = [], installedOnce = new Map(), navigated = [];
+  const editionId = "a".repeat(64), pairingId = "c".repeat(64);
+  const receipt = { status: "committed", sessionId: "opened-session", targetRevision: revision, pairingId, workspaceId: "workspace-open" };
+  const api = loadClient("https://dustarry.com/", new Map(), null, {
+    accessBaseline: { owner: true }, crypto: webcrypto,
+    setTimeout: (cb, delay) => setTimeout(cb, Math.min(delay, 5)),
+    fetch: async (_, options) => {
+      const command = JSON.parse(options.body); calls.push(command);
+      assert.equal(command.action, "install-and-open", "unknown commit can resubmit only the original durable operation");
+      if (command.requestId === "cancelled") return Response.json({ status: "cancelled" });
+      if (command.requestId === "rejected") return Response.json({ message: "not retryable", retryable: false }, { status: 409 });
+      if (!installedOnce.has(command.requestId)) {
+        installedOnce.set(command.requestId, command);
+        throw new Error("synthetic committed response lost before client confirmation");
+      }
+      assert.deepEqual(command, installedOnce.get(command.requestId));
+      return Response.json(receipt);
+    },
+  });
+  const { registrations, pendingSettings } = registerClient(api);
+  const frame = renderWebPage(api, registrations).props.children.at(-1);
+  let instance;
+  const child = { postMessage(value) {
+    if (value.type === "starry.host.connect") instance = value.host.instanceId;
+    if (value.type === "starry.role.open-in-dsh.result") received.push(value);
+  } };
+  frame.props.ref.current = { contentWindow: child }; frame.props.onLoad();
+  pendingSettings.find(entry => entry.services.join() === "uiWorkspace").apply({ uiWorkspace: { openSession: id => { navigated.push(id); } } });
+  await mountSummaries(api, pendingSettings, { getSnapshot: () => ({ ids: [receipt.sessionId], byId: { [receipt.sessionId]: { id: receipt.sessionId } } }) },
+    { [receipt.sessionId]: installed("Official edition", editionId, pairingId) }, { items: [{ workspaceId: receipt.workspaceId, sessionIds: [receipt.sessionId] }] });
+  const base = { type: "starry.role.open-in-dsh", version: 1, hostInstance: instance, requestId: "unknown-commit", accountId: "1001", editionId, requestKey: "b".repeat(64), title: "Edition" };
+  const deliver = data => api.listeners.get("message")({ source: child, origin: "https://dustarry.com", data });
+  const flush = () => new Promise(resolve => setTimeout(resolve, 60));
+  deliver(base); await flush();
+  assert.equal(received.at(-1).ok, false); assert.equal(received.at(-1).retryable, true); assert.deepEqual(navigated, []);
+  for (const changed of [{ accountId: "1002" }, { editionId: "e".repeat(64) }, { requestKey: "f".repeat(64) }]) {
+    deliver({ ...base, ...changed }); await flush(); assert.equal(received.at(-1).retryable, false);
+  }
+  assert.equal(calls.length, 1, "changed identity never retries an operation");
+  deliver(base); deliver(base); await flush();
+  assert.equal(received.at(-1).ok, true, "retryable pre-commit observation must not be cached forever");
+  assert.deepEqual(navigated, [receipt.sessionId]); assert.equal(installedOnce.size, 1); assert.equal(calls.length, 2); assert.deepEqual(calls[0], calls[1]);
+  deliver(base); await flush(); assert.equal(calls.length, 2); assert.deepEqual(navigated, [receipt.sessionId]);
+  for (const requestId of ["cancelled", "rejected"]) {
+    const message = { ...base, requestId }; deliver(message); await flush();
+    assert.equal(received.at(-1).ok, false); assert.equal(received.at(-1).retryable, false);
+    deliver(message); await flush();
+    assert.equal(received.at(-1).retryable, false);
+    assert.equal(calls.filter(c => c.requestId === requestId).length, 1);
+  }
+  assert.equal(installedOnce.size, 1); assert.deepEqual(navigated, [receipt.sessionId]);
+});
+
 test("owner web guest has no role-update capability, controls, or accepted messages", async () => {
   const fetches = [], sent = [];
   const store = snapshot => ({ getSnapshot: snapshot, subscribe: () => () => {} });
