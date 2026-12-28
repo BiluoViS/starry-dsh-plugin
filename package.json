@@ -29,7 +29,6 @@
     "client",
     "presets",
     "scripts/install-cli.mjs",
-    "scripts/migrate-role-sessions.mjs",
     "scripts/restart-dsh.mjs",
     "CONTRACT.md",
     "cordis.patch.yml"
@@ -63,7 +62,7 @@
     "lint": "node scripts/lint.mjs",
     "lint:selftest": "node scripts/lint.mjs --self-test",
     "test": "node --test \"test/*.test.mjs\"",
-    "prepack": "npm run build && npm run verify:browser && node scripts/verify-release-inputs.mjs --release && node --test test/core-worker.test.mjs test/http-fixture-listener.test.mjs && node scripts/verify-cli-release.mjs",
+    "prepack": "npm run build && npm run verify:browser && node scripts/verify-release-inputs.mjs --release && node scripts/verify-stock-host.mjs && node --test test/core-worker.test.mjs test/http-fixture-listener.test.mjs && node scripts/verify-cli-release.mjs",
     "install-cli": "node scripts/install-cli.mjs",
     "restart-dsh": "node scripts/restart-dsh.mjs"
   },
