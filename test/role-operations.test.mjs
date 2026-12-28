@@ -161,7 +161,7 @@ async function fixture(t, useOwner = false) {
     device.commit=async(agent,role,signal,guard,parked)=>{
       assert([...pins].some(pin=>pin.startsWith(client+"/"+role.editionId+"/"+agent.id+":")));
       receipts.push("native");
-      await native.commit(role,agent.id,{beginStep:async exact=>exact,assertStep:async()=>{}},signal,guard,parked?agent.id:undefined);
+      await native.commit(role,agent.id,{beginStep:async exact=>exact,assertStep:async()=>{}},signal,guard,()=>{},parked?agent.id:undefined);
     };
   }
   let operations;

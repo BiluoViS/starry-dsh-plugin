@@ -744,7 +744,15 @@ export function apply(ctx: Context, config: Config) {
           referenceOwner:(role,signal)=>requireDeviceRuntime().referenceOwner(role,signal),
           matchInstallDevice:(device,signal,pairing)=>requireDeviceRuntime().matchInstallDevice(device,signal,pairing),
           maintainReference:(role,client,key,action,signal)=>requireDeviceRuntime().maintainReference(role,client,key,action,signal),
-          commit:(agent,role,signal,guard,parked)=>bindings.commit(role,agent.id,requireDeviceRuntime(),signal,guard,parked?agent.id:undefined),
+          commit:(agent,role,signal,guard,parked)=>{
+            const config=conversationConfig,runtime=requireDeviceRuntime();
+            if(!config) throw new Error("本地会话配置尚未就绪");
+            return bindings.commit(role,agent.id,runtime,signal,guard,()=>{
+              if(conversationConfig!==config || deviceRuntime!==runtime || !currentOwner())
+                throw new Error("本地会话配置所有者已变化");
+              config.initialize(role,agent.id);
+            },parked?agent.id:undefined);
+          },
           owned:{
             read:(id,header,op)=>op?bindings.intended(id,op,header):bindings.read(id,undefined,header),
             reserve:bindings.reserve,

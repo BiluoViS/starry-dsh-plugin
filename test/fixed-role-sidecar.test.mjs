@@ -95,3 +95,14 @@ test('bounded durable receipt history does not turn old revision retries into fr
   assert.deepEqual(await f.store.apply(request('op-0',0),g),{status:'conflict'});
   assert.equal(f.writes.length,20);
 });
+
+test("a durable revision conflict does not run the before-write preparation callback",async()=>{
+  const f=fixture(),g=f.guard();
+  assert.deepEqual(await f.store.apply(request("one"),g),{status:"bound-recorded",revision:1});
+  let prepares=0;
+  f.table.update=async(key,transform)=>transform({...f.table.get(key),revision:2});
+  const result=await f.store.apply(request("next",1),f.guard({beforeWrite:()=>{prepares++;}}));
+  assert.deepEqual(result,{status:"conflict"});
+  assert.equal(prepares,0);
+  assert.deepEqual(f.writes,[["put",1]]);
+});

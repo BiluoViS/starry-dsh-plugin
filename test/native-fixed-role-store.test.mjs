@@ -25,7 +25,7 @@ async function nativeFixture(t){
     async assertStep(exact){checks.push(['assert',exact.operationId]);}};
   return {...f,owner,life,parent,runtime,checks,session,sessionHeader,sessions,archived,workspaces,work,other,
     reserve:(operation='op-1',workspace='workspace-1')=>owner.reserve(id,workspace,operation,parent.signal),
-    async commit(value=role(),permit){return owner.commit(value,id,runtime,parent.signal,()=>parent.signal.throwIfAborted(),permit);}};
+    async commit(value=role(),permit,initialize=()=>{}){return owner.commit(value,id,runtime,parent.signal,()=>parent.signal.throwIfAborted(),initialize,permit);}};
 }
 
 test('reserved fixed session remains closed until owner commit and unarchive; summary changes only with binding revision',async t=>{
@@ -74,10 +74,11 @@ test('owner admission and revalidation prevent a replaced live session from comm
   await assert.rejects(f.reserve('op-1','missing-workspace'),/预留会话/);
   await f.reserve();f.sessions.set(id,f.session);
   f.runtime.beginStep=async exact=>{entered.resolve();await resume.promise;return exact;};
-  const pending=f.commit();await entered.promise;
+  let initializations=0;
+  const pending=f.commit(role(),undefined,()=>{initializations++;});await entered.promise;
   f.sessions.set(id,{id,readonlyView:()=>({header:{...f.sessionHeader,createdAt:2}})});
   const rejected=assert.rejects(pending,/未完成固定版本登记/);
   resume.resolve();await rejected;
-  assert.equal(f.rows.bindings.size,0);assert.equal(f.owner.read(id),FIXED_ROLE_UNAVAILABLE);
+  assert.equal(f.rows.bindings.size,0);assert.equal(initializations,0);assert.equal(f.owner.read(id),FIXED_ROLE_UNAVAILABLE);
   f.parent.abort();await assert.rejects(f.reserve('op-1'),/预留会话/);
 });
