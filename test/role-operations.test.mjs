@@ -259,6 +259,30 @@ test("install-and-open opens only a checked paired edition in its dedicated role
   assert.equal((await suite.post(input)).http, 409);
 });
 
+test("native install receipt names the journal pairing and unique current workspace", async t => {
+  const suite = await fixture(t, true);
+  suite.restart(false);
+  const input = { action: "install-and-open", requestId: "native-web-open", accountId: "1001", editionId: suite.installed.editionId, requestKey: "c".repeat(64) };
+  await suite.post(input);
+  const committed = await suite.settled(input.requestId);
+  assert.equal(committed.status, "committed", JSON.stringify(committed));
+  const owner = suite.workspaces.filter(workspace => workspace.sessionIds.includes(committed.sessionId));
+  assert.equal(owner.length, 1);
+  assert.equal(committed.workspaceId, owner[0].id);
+  assert.equal(committed.pairingId, suite.installed.pairingId);
+  const summary = (await suite.post({ action: "summaries", sessionIds: [committed.sessionId] })).items[0];
+  assert.equal(summary.editionId, input.editionId);
+  assert.equal(summary.pairingId, committed.pairingId);
+  assert.equal(summary.targetRevision, committed.targetRevision);
+  assert.equal(suite.created.length, 1);
+  suite.restart(false);
+  assert.deepEqual(await suite.post({ action: "status", requestId: input.requestId }), committed);
+  await suite.post(input); assert.equal(suite.created.length, 1);
+  const unrelated = suite.workspaces.find(workspace => workspace.id !== owner[0].id);
+  unrelated.sessionIds.push(committed.sessionId);
+  assert.equal((await suite.post({ action: "status", requestId: input.requestId })).http, 409);
+});
+
 test("current role check reads the persisted version and never mutates session or reference", async t => {
   const suite = await fixture(t);
   const request = { action: 'installed-check', sourceId: 'missing-session' };

@@ -961,6 +961,13 @@ export class RoleOperations {
             summary.pairingId!==expected.pairingId) {
             return reply({message:"原操作已不是此会话的当前固定版本，未打开会话"},409);
           }
+          if (value.acquisition) {
+            const member = this.host.workspaceRegistry.list().filter(workspace => workspace.sessionIds.includes(result.sessionId!));
+            if (!value.workspaceId || member.length !== 1 || member[0]!.id !== value.workspaceId) {
+              return reply({message:"Role operation no longer belongs to its selected workspace"},409);
+            }
+            return reply({...result, targetRevision:summary.targetRevision, pairingId:expected.pairingId, workspaceId:value.workspaceId});
+          }
           return reply({...result,targetRevision:summary.targetRevision});
         }
         return reply(result);
