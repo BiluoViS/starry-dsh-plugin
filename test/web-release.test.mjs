@@ -86,6 +86,7 @@ test("published bytes are pinned across sources, versions, failures and offline 
     assert(pending.includes(`https://r2.test/releases/${first}/main.dart.js`));
     const open = async instance => (await (await instance.status(true)).json()).url;
     const old = await open(preview);
+    assert(Number(new URL(old).port) >= 49152, "preview must use a browser-compatible dynamic port");
     const document = await fetch(new URL("cluster", old));
     assert.match(await document.text(), /const routes = null;/);
     assert.match(document.headers.get("content-security-policy"), /connect-src 'self'/);

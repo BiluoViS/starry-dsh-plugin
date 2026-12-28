@@ -1,3 +1,5 @@
+import { randomInt } from "node:crypto";
+import { once } from "node:events";
 import { createServer, type Server } from "node:http";
 import { extname } from "node:path";
 import { localDocument, type WebRelease, type WebReleaseCache, readReleaseFile } from "./web-release.js";
@@ -50,10 +52,9 @@ export class WebPreview {
     return (await existing).url;
   }
 
-  private listen(release: WebRelease): Promise<{ server: Server; url: string }> {
-    return new Promise((resolve, reject) => {
-      let host = "";
-      const server = createServer({ requestTimeout: 5000 }, async (request, response) => {
+  private async listen(release: WebRelease): Promise<{ server: Server; url: string }> {
+    let host = "";
+    const server = createServer({ requestTimeout: 5000 }, async (request, response) => {
         response.setHeader("Content-Security-Policy", policy);
         response.setHeader("Cross-Origin-Resource-Policy", "same-origin");
         response.setHeader("X-Content-Type-Options", "nosniff");
@@ -82,16 +83,25 @@ export class WebPreview {
           if (!response.headersSent) response.writeHead(503);
           response.end();
         }
-      });
-      server.once("error", reject);
-      server.listen({ host: "127.0.0.1", port: 0, exclusive: true }, () => {
-        const address = server.address();
-        if (!address || typeof address === "string") { server.close(); reject(new Error("Starry preview address unavailable")); return; }
-        host = `127.0.0.1:${address.port}`;
-        server.unref();
-        resolve({ server, url: `http://${host}/` });
-      });
     });
+    // Port 0 can allocate a port blocked by browsers and Fetch. Bind the
+    // actual listener in the dynamic range, without a separate port probe.
+    for (let attempt = 0; attempt < 16; attempt++) {
+      const port = randomInt(49152, 65536);
+      const listening = once(server, "listening");
+      server.listen({ host: "127.0.0.1", port, exclusive: true });
+      try {
+        await listening;
+      } catch (error) {
+        const { code } = error as NodeJS.ErrnoException;
+        if (code !== "EADDRINUSE" && code !== "EACCES") throw error;
+        continue;
+      }
+      host = `127.0.0.1:${port}`;
+      server.unref();
+      return { server, url: `http://${host}/` };
+    }
+    throw new Error("Starry preview could not bind a browser-compatible loopback port");
   }
 
   dispose(): void {
