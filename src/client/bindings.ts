@@ -17,7 +17,8 @@
  * error, so the absence of save/upsert/delete below is structural, not an
  * oversight.
  */
-import { API_VERSION, BINDINGS_PATH } from "./discovery.js";
+import { API_VERSION, BINDINGS_PATH, buildStarryInjectionHeaders } from "./discovery.js";
+import { fetchGatewayRead } from "./gateway-read.js";
 import type {
   BindingAsset,
   BindingProfile,
@@ -44,6 +45,8 @@ export interface BindingsFetchOptions {
   apiKey: string;
   timeoutMs?: number;
   fetchImpl?: typeof fetch;
+  protocolVersion?: number;
+  contractDigest?: string;
 }
 
 /**
@@ -168,17 +171,17 @@ export async function fetchBindings(
   }
 
   const timeoutMs = options.timeoutMs ?? DEFAULT_BINDINGS_TIMEOUT_MS;
-  const fetchImpl = options.fetchImpl ?? fetch;
 
   let response: Response;
   try {
-    response = await fetchImpl(`${options.baseUrl}${BINDINGS_PATH}`, {
+    response = await fetchGatewayRead(options, BINDINGS_PATH, {
       method: "GET",
-      headers: {
-        "Host": "127.0.0.1",
-        "Authorization": `Bearer ${options.apiKey}`,
-        "X-Starry-Api-Version": API_VERSION,
-      },
+      redirect: "error",
+      headers: buildStarryInjectionHeaders({
+        apiKey: options.apiKey,
+        protocolVersion: options.protocolVersion,
+        contractDigest: options.contractDigest,
+      }),
       signal: AbortSignal.timeout(timeoutMs),
     });
   } catch (error) {
@@ -188,8 +191,12 @@ export async function fetchBindings(
     };
   }
 
-  if (response.status === 401) {
-    return { kind: "unauthorized", message: "api key rejected" };
+  if (response.status === 401 || response.status === 403) {
+    return {
+      kind: "unauthorized",
+      message:
+        response.status === 403 ? "authorization revoked" : "api key rejected",
+    };
   }
   if (!response.ok) {
     return { kind: "bad-response", message: `unexpected status ${response.status}` };

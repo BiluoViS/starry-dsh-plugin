@@ -13,7 +13,8 @@
  * reportable, and treating it as an error here would collapse it back into
  * "unreachable" — the exact ambiguity the endpoint was added to remove.
  */
-import { API_VERSION, HEALTH_PATH } from "./discovery.js";
+import { API_VERSION, buildStarryInjectionHeaders, HEALTH_PATH } from "./discovery.js";
+import { fetchGatewayRead } from "./gateway-read.js";
 import type {
   InjectionHealth,
   InjectionHealthAccount,
@@ -38,6 +39,8 @@ export interface HealthCheckOptions {
   apiKey: string;
   timeoutMs?: number;
   fetchImpl?: typeof fetch;
+  protocolVersion?: number;
+  contractDigest?: string;
 }
 
 function isAccountShaped(value: unknown): value is InjectionHealthAccount {
@@ -75,17 +78,17 @@ export async function checkHealth(
   }
 
   const timeoutMs = options.timeoutMs ?? DEFAULT_HEALTH_TIMEOUT_MS;
-  const fetchImpl = options.fetchImpl ?? fetch;
 
   let response: Response;
   try {
-    response = await fetchImpl(`${options.baseUrl}${HEALTH_PATH}`, {
+    response = await fetchGatewayRead(options, HEALTH_PATH, {
       method: "GET",
-      headers: {
-        "Host": "127.0.0.1",
-        "Authorization": `Bearer ${options.apiKey}`,
-        "X-Starry-Api-Version": API_VERSION,
-      },
+      redirect: "error",
+      headers: buildStarryInjectionHeaders({
+        apiKey: options.apiKey,
+        protocolVersion: options.protocolVersion,
+        contractDigest: options.contractDigest,
+      }),
       signal: AbortSignal.timeout(timeoutMs),
     });
   } catch (error) {
@@ -97,10 +100,16 @@ export async function checkHealth(
     };
   }
 
-  if (response.status === 401) {
-    // Reachable but rejecting us: the published key changed under a running
-    // plugin. Distinct from `offline`, and the fix is different.
-    return { state: "unauthorized", message: "api key rejected", checkedAt };
+  if (response.status === 401 || response.status === 403) {
+    // Reachable but rejecting us: the published key changed or authorization
+    // was revoked under a running plugin. Distinct from `offline`, and the fix
+    // is different.
+    return {
+      state: "unauthorized",
+      message:
+        response.status === 403 ? "authorization revoked" : "api key rejected",
+      checkedAt,
+    };
   }
   if (!response.ok) {
     return {

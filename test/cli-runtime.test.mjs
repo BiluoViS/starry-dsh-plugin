@@ -73,12 +73,22 @@ async function release(t, options, info = version) {
       return new Response(url.endsWith("/SHA256SUMS") ? `${digest}  ${prefix}.tar.gz\n` : bytes);
     } };
 }
-installTest("installation roots belong to the local user across all platforms", () => {
+test("installation roots belong to the local user across all platforms", () => {
   assert.equal(cliInstallRoot({ home: "/user", platform: "darwin" }), "/user/Library/Application Support/starry-cli/runtime");
   assert.equal(cliInstallRoot({ home: "/user", platform: "linux", env: { XDG_DATA_HOME: "/data" } }), "/data/starry-cli/runtime");
-  assert.equal(cliInstallRoot({ home: "/user", platform: "win32", env: { LOCALAPPDATA: "/local" } }), "/local/starry-cli/runtime");
+  assert.equal(cliInstallRoot({ home: "/user", platform: "linux", env: {} }), "/user/.local/share/starry-cli/runtime");
+  assert.equal(
+    cliInstallRoot({ home: "C:\\Users\\user", platform: "win32", env: { LOCALAPPDATA: "C:\\Users\\user\\AppData\\Local" } }),
+    "C:\\Users\\user\\AppData\\Local\\starry-cli\\runtime",
+  );
+  assert.equal(
+    cliInstallRoot({ home: "C:\\Users\\user", platform: "win32", env: {} }),
+    "C:\\Users\\user\\AppData\\Local\\starry-cli\\runtime",
+  );
+  assert.equal(cliInstallRoot({ home: "/user", platform: "win32", env: { LOCALAPPDATA: "/local" } }), "\\local\\starry-cli\\runtime");
   assert.equal(cliTarget({ platform: "win32", arch: "x64" }), "windows-amd64");
   assert.throws(() => cliTarget({ platform: "linux", arch: "ia32" }), /requires/);
+  assert.throws(() => cliInstallRoot({ home: "/user", platform: "freebsd" }), /does not support/);
 });
 installTest("explicit and PATH installations are reused without download or config rewrite", async t => {
   const options = await fixture(t), path = await binary(join(options.home, "existing cli"));

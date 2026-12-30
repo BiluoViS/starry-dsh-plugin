@@ -5,7 +5,8 @@
  * plan or a classified failure. Every failure is a *failure to report*, not a
  * throw — the host adapter decides fail-open behavior from the kind.
  */
-import { API_VERSION, RESOLVE_INJECTIONS_PATH } from "./discovery.js";
+import { API_VERSION, buildStarryInjectionHeaders, RESOLVE_INJECTIONS_PATH } from "./discovery.js";
+import { fetchGatewayRead } from "./gateway-read.js";
 import type {
   InjectionFailure,
   InjectionFailureKind,
@@ -50,11 +51,13 @@ export interface InjectionCallOptions {
   apiKey: string;
   timeoutMs?: number;
   fetchImpl?: typeof fetch;
+  protocolVersion?: number;
+  contractDigest?: string;
 }
 
 /** Map an HTTP status onto the fail-open kinds defined by §7. */
 function classify(status: number): InjectionFailureKind {
-  if (status === 401) return "unauthorized";
+  if (status === 401 || status === 403) return "unauthorized";
   if (status === 404) return "not-found";
   if (status >= 400 && status < 500) return "bad-request";
   return "unavailable"; // 5xx and anything else
@@ -129,18 +132,18 @@ export async function resolveInjections(
 ): Promise<ResolveInjectionsResult | InjectionFailure | null> {
   if (options.baseUrl.length === 0 || options.apiKey.length === 0) return null;
   const timeoutMs = options.timeoutMs ?? DEFAULT_TIMEOUT_MS;
-  const fetchImpl = options.fetchImpl ?? fetch;
 
   let response: Response;
   try {
-    response = await fetchImpl(`${options.baseUrl}${RESOLVE_INJECTIONS_PATH}`, {
+    response = await fetchGatewayRead(options, RESOLVE_INJECTIONS_PATH, {
       method: "POST",
-      headers: {
-        "Host": "127.0.0.1",
-        "Authorization": `Bearer ${options.apiKey}`,
-        "X-Starry-Api-Version": API_VERSION,
-        "Content-Type": "application/json",
-      },
+      redirect: "error",
+      headers: buildStarryInjectionHeaders({
+        apiKey: options.apiKey,
+        protocolVersion: options.protocolVersion,
+        contractDigest: options.contractDigest,
+        contentType: "application/json",
+      }),
       body: JSON.stringify(request),
       signal: AbortSignal.timeout(timeoutMs),
     });

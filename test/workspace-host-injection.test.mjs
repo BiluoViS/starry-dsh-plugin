@@ -9,6 +9,7 @@ import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { createInterface } from "node:readline";
 
+import { ordinaryRoleStorage } from "./ordinary-role-storage.mjs";
 import { apply } from "../lib/dsh/index.js";
 
 const hostBinary = process.env.STARRY_WORKSPACE_HOST_TEST_EXECUTABLE;
@@ -139,9 +140,10 @@ test("current Workspace Host feeds production seams and applies binding changes 
   const disposers = [];
   t.after(() => { for (const dispose of disposers) dispose(); });
   apply({
+    ...ordinaryRoleStorage(scratch),
     on(event, listener) { seams.set(event, listener); },
     inject(services, callback) {
-      if (services.every(service => this[service] !== undefined)) callback(this);
+      if (services.includes("storageDomain") || services.includes("workspaces")) callback(this);
     },
     effect(fn) { const cleanup = fn(); if (typeof cleanup === "function") disposers.push(cleanup); },
     logger: { info() {}, debug() {}, warn(line) { warnings.push(line); }, error(line) { warnings.push(line); } },
@@ -149,6 +151,7 @@ test("current Workspace Host feeds production seams and applies binding changes 
       workspaceId: "project-alpha", path: "/projects/alpha/child", sessionIds: ["agent"],
     }] }) } },
   }, { endpointFile: discovery });
+  await new Promise(setImmediate);
   const agent = { id: "agent", session: { events: [], snapshotEvents() { return this.events; }, read: () => ({ messages: [] }) } };
   async function assemble() {
     return await seams.get("system-prompt/assemble")({}, { agent }, async () => ({

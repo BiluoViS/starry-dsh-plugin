@@ -37,7 +37,7 @@ X-Starry-Api-Version: 1             # 契约版本；不匹配 → 400
 Content-Type: application/json      # 仅 resolve 需要；health / bindings 无请求体
 ```
 
-`<port>` 来自发现文件（见 §4），默认 44777。
+直连服务的 `<port>` 来自发现文件，默认 44777。DSH 自动发现使用 §4 中的 Rust Host 回环地址和 Gateway 前缀。
 
 **校验顺序（服务侧硬约束）**：版本头**先于**鉴权检查。版本不匹配说明对方讲的是另一套协议，此时回 401 会把调用方引向一个它并不存在的 key 问题。
 
@@ -343,9 +343,15 @@ BM25 分数**跨 query 不可比**，任何能挡住 4.228 的阈值同时会挡
 
 **已知未实现**：`sticky` / `cooldown` / `delay` 三个时序字段目前只有存储，`worldinfo/` 下零引用。ST 源码里每个递归门都带 `&& !isSticky` 豁免，本轮**故意不加**——现在加会写出永假分支，看着像实现了其实是死代码，还会掩盖「时序效果整体缺失」这一事实。时序效果需要会话消息计数状态，与当前无状态的 resolve 契约有本质冲突，应作为独立一轮实现。这是有意取舍，不是遗漏。
 
-## 4. 发现文件（端口 + key 一体化）
+## 4. 本机发现
 
-Starry 主程序启动时（**不要求已登录**，理由见 §4.1）：
+DSH 普通会话默认只读 `~/.starry-v1/runtime/dsh-gateway-connection.json`。指定 `STARRY_WORKSPACE_ROOT` 时仅读该根下的同名运行文件。每次请求前检查票据、有效期、唯一作用域 `gateway.inject`、回环地址和 E15 契约，经 Rust Host 的 `/api/workspace/v1/gateway` 代理注入。缺失或无效时放行普通会话并跳过注入，不创建目录、不请求桌面授权、不改读平台 API key。显式配置的直连服务仍按 §4.1 和 §5 工作。
+
+固定版资料库通过可信 CLI 的 `device host-discover` 定位。显式指定分发清单与 SHA-256 时先验该组合，其次尊重显式独立 CLI 和摘要。macOS 与 Linux 默认读取 `device host-install` 在用户配置目录写入的私有 `starry-workspace/programs/active.json`，核对目录归属、权限、清单摘要、V1 契约和 CLI 文件后再执行。已选记录损坏时停止发现。没有安装记录时才使用已校验的独立 CLI。Windows 和自定义安装目录可通过 `STARRY_DISCOVERY_WORKSPACE_PROGRAMS` 与 `STARRY_DISCOVERY_WORKSPACE_PROGRAMS_SHA256` 指定可信清单绝对路径和独立取得的发行摘要。工作区 CLI 只用于发现，不接管全局工具或 Skill。
+
+### 4.1 直连注入服务的发现文件
+
+直连服务启动后公布端口和 key，无需用户登录。
 
 - 确保 key 存在；不存在则生成（平台 key，`sk-starry-` 前缀 + ≥32 位 hex）
 - 连同实际端口写入约定路径，权限 0600：
@@ -367,7 +373,7 @@ Linux:   $XDG_CONFIG_HOME/Starry/endpoint.json（未设置或为空白则 ~/.con
 
 - key 撤销：app 内一键撤销 → 换新 key 重写发现文件；插件请求 401 → fail-open + 日志提示，下次探测自动换新。
 
-### 4.1 服务生命周期与账号解耦
+#### 服务生命周期与账号解耦
 
 **服务随主程序进程起停，不随账号登录/登出起停。** 由 Flutter 主程序托管，读账号私有库。
 
@@ -381,7 +387,9 @@ Linux:   $XDG_CONFIG_HOME/Starry/endpoint.json（未设置或为空白则 ~/.con
 
 **`bin/serve.dart` 是测试与开发入口**，不是第二套业务实现：它走文件资产源、承载 CLI 故障注入（`--fault` / `--delay-ms`），默认不发布正式发现文件，以免与主程序抢 44777。
 
-## 5. 首次授权流程（pending-auth，无 HTTP 接口）
+## 5. 显式直连注入服务的首次授权
+
+仅显式指定 `endpointFile` 为 `endpoint.json` 且没有可用地址和 key 时适用。Rust Host 自动发现不走此流程。
 
 1. 插件启动 → 读发现文件：
    - 有 key → 正常注入

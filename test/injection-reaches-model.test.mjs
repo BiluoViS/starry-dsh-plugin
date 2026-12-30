@@ -39,6 +39,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { writeHttpSeamAssets } from "./http-seam-assets.mjs";
 
+import { ordinaryRoleStorage } from "./ordinary-role-storage.mjs";
 import { apply } from "../lib/dsh/index.js";
 import { availableInjectionTokens, resolveInjections, RESOLVE_INJECTIONS_PATH } from "../lib/client/index.js";
 
@@ -72,8 +73,10 @@ const seams = new Map();
 const warnings = [];
 
 /** Minimal ctx: enough for `apply` to install its seams, nothing more. */
+const disposers = [];
 function makeCtx() {
   return {
+    ...ordinaryRoleStorage(scratch),
     on(event, listener) {
       seams.set(event, listener);
       return () => {};
@@ -82,7 +85,7 @@ function makeCtx() {
     // settings service the section never mounts and the composition entry stays
     // the source -- the headless case.
     inject(services, callback) {
-      if (services.every(service => this[service] !== undefined)) callback(this);
+      if (services.includes("storageDomain") || services.includes("workspaces")) callback(this);
     },
     logger: {
       info: () => {},
@@ -90,7 +93,7 @@ function makeCtx() {
       error: (line) => warnings.push(line),
       debug: () => {},
     },
-    effect: (fn) => fn(),
+    effect(fn) { const cleanup = fn(); if (typeof cleanup === "function") disposers.push(cleanup); },
     // The host maps a session to a workspace through this service; the plugin
     // submits the path it finds here together with the current-step model. One
     // session is in the bound workspace and one is in an unbound workspace.
@@ -213,6 +216,7 @@ before(async () => {
   };
 
   apply(makeCtx(), { endpointFile: discoveryFile, injectRatio: 0.7 });
+  await new Promise(setImmediate);
 
   assert.ok(seams.has("system-prompt/assemble"), "card seam did not register");
   assert.ok(seams.has("agent/pre-step"), "worldbook seam did not register");
@@ -220,6 +224,7 @@ before(async () => {
 
 after(async () => {
   if (SKIP) return;
+  for (const dispose of disposers) await dispose();
   globalThis.fetch = originalFetch;
   if (service?.pid !== undefined && !serviceExited) {
     if (process.platform === "win32") {
@@ -483,6 +488,7 @@ test("the recall override reaches the service on the worldbook call only", async
     recallMinScore: 0.3,
     recallMaxCandidates: 2,
   });
+  await new Promise(setImmediate);
 
   const agent = makeAgent();
   const cardSeam = localSeams.get("system-prompt/assemble");
