@@ -7,7 +7,7 @@ export const releaseInputs = {
     starry_domain_entities: '20e201622eb978690c6db799036cde81c8b87876',
     starry_character_card_codec: 'c3712e2ef19e1397fe247ce0b7deb6af7a4c51a5',
     starry_injection_service: 'fac1bd0a640c04a70197dbfedcda052e8f1cfec8',
-    'starry-cli': 'ab979dd1c276dcb053d15c710b214c1e796a5433',
+    'starry-cli': '7df7bd07ae39c71cc09773119148b40a5cb9e2ce',
   },
   compiler: '669ebd19cf5d6c082be3e2f3b8555ea3a08a03c6',
   compilerBuild: '48aa71f432b80f0a',
