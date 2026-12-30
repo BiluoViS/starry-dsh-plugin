@@ -16,6 +16,14 @@ export interface EditionHostIdentity {
   workspaceId: string;
   instanceId: string;
   componentsDigest: string;
+  /** Optional S1-Cutover E15 protocol version when talking to V1 Rust Host. */
+  protocolVersion?: number;
+  /** Optional S1-Cutover E15 contract digest when talking to V1 Rust Host. */
+  contractDigest?: string;
+  /** Optional stable V1 node/workspace identity captured from `/identity` across restarts. */
+  nodeId?: string;
+  authorityId?: string;
+  streamId?: string;
 }
 
 export interface EditionRegistration {
@@ -78,13 +86,36 @@ function validSecret(value: unknown): value is string {
 export function normalizeEditionHost(host: EditionHostIdentity): Readonly<EditionHostIdentity> {
   // Require literal spelling; URL parsing alone accepts hexadecimal and integer aliases.
   const endpoint = typeof host.origin === "string" && /^http:\/\/(127\.0\.0\.1|\[::1\]):([1-9][0-9]{0,4})\/?$/.exec(host.origin);
-  const id = /^[A-Za-z0-9][A-Za-z0-9-]{0,127}$/;
+  const id = /^[A-Za-z0-9][A-Za-z0-9_-]{0,127}$/;
   if (!endpoint || Number(endpoint[2]) > 65535 || typeof host.workspaceId !== "string" || !id.test(host.workspaceId) ||
       typeof host.instanceId !== "string" || !id.test(host.instanceId) || typeof host.componentsDigest !== "string" || !digest.test(host.componentsDigest)) {
     throw new Error("An explicit literal loopback Workspace Host identity is required");
   }
-  return Object.freeze({ origin: host.origin.replace(/\/$/, ""), workspaceId: host.workspaceId,
-    instanceId: host.instanceId, componentsDigest: host.componentsDigest });
+  if ((host.protocolVersion !== undefined || host.contractDigest !== undefined) &&
+      (host.protocolVersion !== 1 || typeof host.contractDigest !== "string" || !digest.test(host.contractDigest))) {
+    throw new Error("An exact V1 protocol and contract digest are required together");
+  }
+  const stableField = (value: unknown, label: string): string | undefined => {
+    if (value === undefined) return undefined;
+    if (typeof value !== "string" || !id.test(value)) {
+      throw new Error(`Invalid Workspace Host ${label}`);
+    }
+    return value;
+  };
+  const nodeId = stableField(host.nodeId, "nodeId");
+  const authorityId = stableField(host.authorityId, "authorityId");
+  const streamId = stableField(host.streamId, "streamId");
+  return Object.freeze({
+    origin: host.origin.replace(/\/$/, ""),
+    workspaceId: host.workspaceId,
+    instanceId: host.instanceId,
+    componentsDigest: host.componentsDigest,
+    ...(host.protocolVersion !== undefined ? { protocolVersion: host.protocolVersion } : {}),
+    ...(host.contractDigest ? { contractDigest: host.contractDigest } : {}),
+    ...(nodeId ? { nodeId } : {}),
+    ...(authorityId ? { authorityId } : {}),
+    ...(streamId ? { streamId } : {}),
+  });
 }
 
 /** Pairing is provided by the owner; grants are never in URLs or caller input to individual reads. */
@@ -134,8 +165,22 @@ export class WorkspaceEditionReader {
     return response.grant;
   }
 
-  static #verifiedIdentity(host: EditionHostIdentity, bytes: Buffer): Record<string, unknown> {
+  static #verifiedIdentity(host: EditionHostIdentity, bytes: Buffer, checkStableFields = false): Record<string, unknown> {
     const identity = decodeObject(bytes);
+    if (host.protocolVersion !== undefined && host.componentsDigest === host.contractDigest) {
+      if (identity.protocol_version !== host.protocolVersion || identity.contract_digest !== host.contractDigest ||
+          identity.workspace_id !== host.workspaceId || identity.instance_id !== host.instanceId) {
+        throw new EditionHostChanged();
+      }
+      if (checkStableFields) {
+        if ((host.nodeId !== undefined && identity.node_id !== host.nodeId) ||
+            (host.authorityId !== undefined && identity.authority_id !== host.authorityId) ||
+            (host.streamId !== undefined && identity.stream_id !== host.streamId)) {
+          throw new EditionHostChanged();
+        }
+      }
+      return identity;
+    }
     if (identity.protocol !== "starry-workspace" || identity.version !== 1 ||
         identity.workspace_id !== host.workspaceId || identity.instance_id !== host.instanceId ||
         sha(canonical(object(identity.components))) !== host.componentsDigest) {
@@ -144,13 +189,28 @@ export class WorkspaceEditionReader {
     return identity;
   }
 
-  static async #identify(host: EditionHostIdentity, signal?: AbortSignal): Promise<void> {
+  static async #identify(host: EditionHostIdentity, signal?: AbortSignal): Promise<Record<string, unknown>> {
     try {
-      this.#verifiedIdentity(host, await this.#request(host, "identity", json, 64 << 10, signal));
+      return this.#verifiedIdentity(host, await this.#request(host, "identity", json, 64 << 10, signal), true);
     } catch (error) {
       if (signal?.aborted || error instanceof EditionHostUnavailable) throw error;
       throw new EditionHostChanged();
     }
+  }
+
+  /** Verifies `/identity` and captures stable V1 node/workspace identifiers when present. */
+  static async captureStableIdentity(host: EditionHostIdentity, signal?: AbortSignal): Promise<Readonly<EditionHostIdentity>> {
+    const expected = normalizeEditionHost(host);
+    const identity = await this.#identify(expected, signal);
+    if (expected.protocolVersion !== 1 || expected.componentsDigest !== expected.contractDigest) {
+      return expected;
+    }
+    return normalizeEditionHost({
+      ...expected,
+      ...(typeof identity.node_id === "string" ? { nodeId: identity.node_id } : {}),
+      ...(typeof identity.authority_id === "string" ? { authorityId: identity.authority_id } : {}),
+      ...(typeof identity.stream_id === "string" ? { streamId: identity.stream_id } : {}),
+    });
   }
 
   async identify(signal?: AbortSignal): Promise<void> {
@@ -364,18 +424,28 @@ export class WorkspaceEditionReader {
       const abort = signal ? AbortSignal.any([deadline, signal]) : deadline;
       const req = request(`${host.origin}${root}${path}`, {
         method: body === undefined ? "GET" : "POST", agent: false, signal: abort,
-        headers: { accept: contentType, [componentHeader]: host.componentsDigest,
+        headers: {
+          accept: contentType,
+          [componentHeader]: host.componentsDigest,
+          ...(host.protocolVersion === undefined ? {} : { "x-starry-protocol-version": String(host.protocolVersion) }),
+          ...(host.contractDigest ? { "x-starry-contract-digest": host.contractDigest } : {}),
           ...(grant === undefined ? {} : { authorization: `Bearer ${grant}` }),
-          ...(body === undefined ? {} : { "content-type": json, "content-length": Buffer.byteLength(body) }) },
+          ...(body === undefined ? {} : { "content-type": json, "content-length": Buffer.byteLength(body) }),
+        },
       }, res => {
         const length = res.headers["content-length"];
         const failureCodes = res.statusCode === undefined ? undefined : errorCodes?.[res.statusCode];
         const responseLimit = failureCodes === undefined ? limit : Math.min(limit, 8 << 10);
+        // The engine publishes E15 in its identity body. Only legacy Hosts
+        // also echo a workspace component hash on every response.
+        const validComponent = res.headers[componentHeader] === host.componentsDigest ||
+          (host.protocolVersion === 1 && host.contractDigest === host.componentsDigest &&
+            res.headers[componentHeader] === undefined);
         if ((res.statusCode !== 200 && failureCodes === undefined) ||
-            res.headers[componentHeader] !== host.componentsDigest ||
+            !validComponent ||
             res.headers["content-type"]?.split(";", 1)[0] !== contentType || res.headers["content-encoding"] ||
             (length !== undefined && (!/^[0-9]+$/.test(length) || Number(length) > responseLimit))) {
-          const message = res.statusCode === undefined || res.headers[componentHeader] !== host.componentsDigest
+          const message = res.statusCode === undefined || !validComponent
             ? undefined : errors?.[res.statusCode];
           reject(message instanceof Error ? message :
             new Error(message ?? "Workspace Host rejected request or sent an invalid response"));

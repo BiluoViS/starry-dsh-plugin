@@ -25,12 +25,12 @@
  */
 import { inspectLastRequest, type HostReplay } from "./prompt-inspection.js";
 import { createMountedReplayReader, type ReplayOwnerScope } from "./mounted-replay-reader.js";
-import { homedir } from "node:os";
 import { createHash } from "node:crypto";
-import { dirname, join } from "node:path";
+import { basename, dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import z from "@deepseek-ai/schemastery";
 import type { Context } from "@deepseek-ai/cordis";
+import { defaultGatewayFilePath } from "../client/discovery.js";
 import {
   DEFAULT_INJECT_RATIO,
   DEFAULT_TIMEOUT_MS,
@@ -38,12 +38,12 @@ import {
   checkHealth,
   fetchBindings,
   isBindingsFailure,
-  defaultEndpointFilePaths,
   pluginFingerprint,
   resolveInjections,
   writePendingAuth,
 } from "../client/index.js";
 import type {
+  DiscoveredEndpoint,
   InjectionBudget,
   InjectionFailure,
   InjectionHealth,
@@ -436,28 +436,19 @@ export function apply(ctx: Context, config: Config) {
     settingsCtx.effect(() => settings.configure({ auto: false }, ctx.fiber));
   });
 
-  const discovery = new EndpointDiscovery(
-    config.endpointFile ? [config.endpointFile] : undefined,
-    {
-      // A candidate that exists but cannot be read or parsed is reported once
-      // and then SKIPPED: the next candidate (e.g. the ~/.starry dev fallback)
-      // may still be valid. Without this, a corrupt %APPDATA%/Starry/endpoint.json
-      // made discovery return null forever — "no injection" with no log line.
-      // The message carries no path and no key, only the candidate index.
-      onBadCandidate: (d) => {
-        adapter.logger.warn(
-          `starry: endpoint discovery candidate #${d.index} is ${d.kind}; `
-          + `ignoring it and trying the next candidate.`,
-        );
-      },
-    },
-  );
-  const pendingPath = config.endpointFile
+  // The Host publishes a scoped ticket. Discovery must never initialize its
+  // workspace or switch to a different service while the Host is offline.
+  const discovery = new EndpointDiscovery([config.endpointFile || defaultGatewayFilePath()], {
+    onBadCandidate: d => adapter.logger.warn(`starry: endpoint discovery candidate #${d.index} is ${d.kind}`),
+  });
+  // Only a directly configured injection service uses interactive key requests.
+  const pendingPath = config.endpointFile && basename(config.endpointFile) === "endpoint.json"
     ? join(dirname(config.endpointFile), "pending-auth.json")
-    : join(dirname(discovery.firstExistingPath() ?? defaultFirstEndpointPath()), "pending-auth.json");
+    : undefined;
   let lastPendingWrite = 0;
 
   const maybeWritePendingAuth = () => {
+    if (!pendingPath) return;
     const now = Date.now();
     if (now - lastPendingWrite < PENDING_WRITE_INTERVAL_MS) return;
     lastPendingWrite = now;
@@ -531,10 +522,7 @@ export function apply(ctx: Context, config: Config) {
       await publishBindings({ state: "unknown", checkedAt: Date.now() });
       return;
     }
-    const health = await checkHealth({
-      baseUrl: endpoint.baseUrl,
-      apiKey: endpoint.apiKey,
-    });
+    const health = await checkHealth(endpoint);
     await publishHealth(health);
     // Only ask what is bound once the service answered at all: on an offline
     // endpoint the bindings read would fail the same way and overwrite a
@@ -596,11 +584,8 @@ export function apply(ctx: Context, config: Config) {
     }
   };
 
-  const probeBindings = async (endpoint: { baseUrl: string; apiKey: string }): Promise<void> => {
-    const view = await fetchBindings({
-      baseUrl: endpoint.baseUrl,
-      apiKey: endpoint.apiKey,
-    });
+  const probeBindings = async (endpoint: InjectionEndpoint): Promise<void> => {
+    const view = await fetchBindings(endpoint);
     const checkedAt = Date.now();
     if (isBindingsFailure(view)) {
       await publishBindings({
@@ -660,15 +645,14 @@ export function apply(ctx: Context, config: Config) {
   };
 
   /** The call options for this moment, or null when Starry is not reachable (fail-open). */
-  const endpointOrFailOpen = (): { baseUrl: string; apiKey: string; timeoutMs?: number } | null => {
+  const endpointOrFailOpen = (): (InjectionEndpoint & {timeoutMs?: number}) | null => {
     const endpoint = resolveEndpoint(source(), config, discovery, adapter);
     if (endpoint === null) {
       maybeWritePendingAuth();
       return null;
     }
     return {
-      baseUrl: endpoint.baseUrl,
-      apiKey: endpoint.apiKey,
+      ...endpoint,
       ...config.timeoutMs === undefined ? {} : { timeoutMs: config.timeoutMs },
     };
   };
@@ -958,6 +942,8 @@ export function apply(ctx: Context, config: Config) {
     const key = JSON.stringify([
       options.baseUrl,
       options.apiKey,
+      options.protocolVersion,
+      options.contractDigest,
       JSON.stringify([fields, model]),
     ]);
     const inFlight = cardInFlight.get(key);
@@ -1335,12 +1321,14 @@ let warnedPartialOverride = "";
  * of thing a later refactor would "simplify" into passing a keyless request
  * through. A test pins both.
  */
+type InjectionEndpoint = Omit<DiscoveredEndpoint, "port">;
+
 export function resolveEndpoint(
   resolved: StarrySettings,
   config: Config,
   discovery: EndpointDiscovery,
   ctx: AdapterCtx,
-): { baseUrl: string; apiKey: string } | null {
+): InjectionEndpoint | null {
   for (const [source, baseUrl, apiKey] of [
     ["settings", resolved.baseUrl, resolved.apiKey],
     ["config", liveValue(config.baseUrl) ?? "", liveValue(config.apiKey) ?? ""],
@@ -1486,23 +1474,6 @@ function buildBudget(
 /** Distinguish a classified failure from a usable result. */
 function isFailure(result: ResolveInjectionsResult | InjectionFailure): result is InjectionFailure {
   return (result as InjectionFailure).kind !== undefined;
-}
-
-/**
- * Where to drop pending-auth when no discovery file exists yet.
- *
- * Calls the client helper rather than restating its first candidate. The copy
- * this replaces had already drifted: it knew only win32 and a macOS path, so on
- * Linux it wrote the marker under ~/Library, where the app never looks -- and
- * the authorization dialog would simply never appear.
- */
-function defaultFirstEndpointPath(): string {
-  const [first] = defaultEndpointFilePaths();
-  // The list is only ever empty on win32 with APPDATA unset. Falling back to
-  // ~/.starry rather than "" keeps this a real directory to write beside: an
-  // empty string would resolve pending-auth.json to the process cwd, which the
-  // app never reads, reproducing the silent-no-dialog bug on a third platform.
-  return first ?? join(homedir(), ".starry", "endpoint.json");
 }
 
 /**

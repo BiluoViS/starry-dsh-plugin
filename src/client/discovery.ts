@@ -9,15 +9,69 @@
  * trigger the app's authorization dialog.
  */
 import { createHash } from "node:crypto";
-import { existsSync, readFileSync, statSync, writeFileSync, mkdirSync } from "node:fs";
+import { closeSync, constants, existsSync, fstatSync, openSync, readFileSync, lstatSync, writeFileSync, mkdirSync } from "node:fs";
 import { homedir } from "node:os";
-import { join } from "node:path";
+import { basename, dirname, join } from "node:path";
 
 export interface DiscoveredEndpoint {
   port: number;
   apiKey: string;
-  /** base URL for the injection endpoint, e.g. http://127.0.0.1:44777 */
+  /** base URL for the injection endpoint, e.g. http://127.0.0.1:44777 or http://127.0.0.1:<port>/api/workspace/v1/gateway */
   baseUrl: string;
+  /** Optional S1-Cutover E15 protocol version when proxying through Rust Host. */
+  protocolVersion?: number;
+  /** Optional S1-Cutover E15 contract digest when proxying through Rust Host. */
+  contractDigest?: string;
+}
+
+// This file is minted by the Host for the gateway only. The owner ticket
+// may signal that legacy discovery is stale, but must never be opened here.
+const gatewayFile = "dsh-gateway-connection.json";
+const ownerFile = "local-connection.json";
+export const V1_CONTRACT_DIGEST = "fa54263d29adc322bcc76679dd4a91aeebae789af1dcf63438c6f919f0d36629";
+export const V1_GATEWAY_PATH_PREFIX = "/api/workspace/v1/gateway";
+const gatewayOrigin = /^http:\/\/(127\.0\.0\.1|\[::1\]):([1-9][0-9]{0,4})(?![\s\S])/;
+const gatewayKey = /^gw1-[0-9a-f]{64}(?![\s\S])/;
+
+export function isScopedGateway(endpoint: Omit<DiscoveredEndpoint, "port">): boolean {
+  if (!endpoint.baseUrl.endsWith(V1_GATEWAY_PATH_PREFIX)) return false;
+  const address = gatewayOrigin.exec(endpoint.baseUrl.slice(0, -V1_GATEWAY_PATH_PREFIX.length));
+  return !!address && Number(address[2]) <= 65535 && gatewayKey.test(endpoint.apiKey)
+    && endpoint.protocolVersion === 1 && endpoint.contractDigest === V1_CONTRACT_DIGEST;
+}
+
+/** The desktop Host owns this directory, including creation on first start. */
+export function defaultGatewayFilePath(): string {
+  const root = process.env.STARRY_WORKSPACE_ROOT?.trim() || join(homedir(), ".starry-v1");
+  return join(root, "runtime", gatewayFile);
+}
+
+/**
+ * Builds standard headers for either direct legacy `/v1/*` or S1-Cutover Rust
+ * Host `/api/workspace/v1/gateway/*` requests (attaching E15 protocol headers
+ * when configured).
+ */
+export function buildStarryInjectionHeaders(options: {
+  apiKey: string;
+  protocolVersion?: number;
+  contractDigest?: string;
+  contentType?: string;
+}): Record<string, string> {
+  const headers: Record<string, string> = {
+    "Host": "127.0.0.1",
+    "Authorization": `Bearer ${options.apiKey}`,
+    "X-Starry-Api-Version": API_VERSION,
+  };
+  if (options.protocolVersion !== undefined) {
+    headers["X-Starry-Protocol-Version"] = String(options.protocolVersion);
+  }
+  if (options.contractDigest && options.contractDigest.length > 0) {
+    headers["X-Starry-Contract-Digest"] = options.contractDigest;
+  }
+  if (options.contentType) {
+    headers["Content-Type"] = options.contentType;
+  }
+  return headers;
 }
 
 export const DEFAULT_PORT = 44777;
@@ -78,6 +132,9 @@ export function defaultEndpointFilePaths(): string[] {
   } else {
     candidates.push(join(home, "Library", "Application Support", "Starry", "endpoint.json"));
   }
+  // Never fall through to a different workspace when one was selected.
+  if (process.env.STARRY_WORKSPACE_ROOT?.trim()) return [defaultGatewayFilePath()];
+  candidates.push(defaultGatewayFilePath());
   // fallbacks kept for dev builds / other layouts
   candidates.push(join(home, ".starry", "endpoint.json"));
   return candidates;
@@ -110,8 +167,9 @@ export interface EndpointDiscoveryOptions {
 }
 
 /**
- * Read the discovery file with a cheap mtime cache.
- * Returns null when no file exists (Starry not installed / not running).
+ * Re-read a scoped Host ticket on every call, including expiry and permission
+ * checks. An existing V1 owner or an unreadable ticket suppresses legacy keys.
+ * Only legacy endpoints use the mtime cache and candidate fallback below.
  *
  * Three outcomes, deliberately distinct:
  *
@@ -133,12 +191,19 @@ export class EndpointDiscovery {
   private readonly onBadCandidate: NonNullable<EndpointDiscoveryOptions["onBadCandidate"]> | null;
   private cached: DiscoveredEndpoint | null = null;
   private cachedMtimeMs = -1;
+  private cachedPath = "";
 
   constructor(
     filePaths: string[] = defaultEndpointFilePaths(),
     options: EndpointDiscoveryOptions = {},
   ) {
-    this.filePaths = filePaths;
+    // An active V1 ticket takes precedence over stale legacy discovery.
+    const priority = (path: string) => {
+      const name = basename(path).toLowerCase();
+      if (name === gatewayFile) return 2;
+      return name === ownerFile ? 1 : 0;
+    };
+    this.filePaths = [...filePaths].sort((a, b) => priority(b) - priority(a));
     this.onBadCandidate = options.onBadCandidate ?? null;
   }
 
@@ -149,32 +214,94 @@ export class EndpointDiscovery {
   }
 
   /**
-   * Re-read only when the file's mtime changed since the last read.
-   * Cheap enough to call before every request.
+   * Resolve immediately before each request so Host rotation takes effect.
    */
   discover(): DiscoveredEndpoint | null {
     for (let index = 0; index < this.filePaths.length; index += 1) {
       const p = this.filePaths[index]!;
-      if (!existsSync(p)) continue;
+      if (basename(p).toLowerCase() === ownerFile) return null;
+      const ticket = basename(p).toLowerCase() === gatewayFile;
       let raw: string;
       let mtimeMs = 0;
       try {
-        const st = statSync(p);
-        if (this.cached !== null && st.mtimeMs === this.cachedMtimeMs) return this.cached;
+        const st = lstatSync(p, { throwIfNoEntry: false });
+        if (!st) {
+          if (ticket && (
+            lstatSync(join(dirname(p), ownerFile), { throwIfNoEntry: false })
+            || (basename(dirname(p)).toLowerCase() === "runtime"
+              && lstatSync(join(dirname(dirname(p)), "node.db"), { throwIfNoEntry: false }))
+          )) {
+            return null;
+          }
+          continue;
+        }
+        if (!st.isFile() || (ticket && (!lstatSync(dirname(p)).isDirectory() || st.size > 65536 ||
+          (process.platform !== "win32" && ((st.mode & 0o777) !== 0o600 || st.uid !== process.getuid?.()))))) {
+          this.onBadCandidate?.({ kind: "unreadable", index });
+          if (ticket) return null;
+          continue;
+        }
+        if (!ticket && this.cachedPath === p && this.cached !== null && st.mtimeMs === this.cachedMtimeMs) return this.cached;
         mtimeMs = st.mtimeMs;
-        raw = readFileSync(p, "utf8");
+        const fd = openSync(p, constants.O_RDONLY | (constants.O_NOFOLLOW ?? 0));
+        try {
+          const actual = fstatSync(fd);
+          if (!actual.isFile() || actual.dev !== st.dev || actual.ino !== st.ino ||
+              (ticket && (actual.size > 65536 || actual.nlink !== 1 || actual.mode !== st.mode || actual.uid !== st.uid))) {
+            throw new Error("Discovery file changed");
+          }
+          raw = readFileSync(fd, "utf8");
+        } finally {
+          closeSync(fd);
+        }
       } catch {
-        // Read/stat failed (permissions, EISDIR, race). Report and try the
-        // next candidate rather than declaring the endpoint gone.
+        // Legacy files may fall through. A scoped ticket must fail closed.
         this.onBadCandidate?.({ kind: "unreadable", index });
+        if (ticket) return null;
         continue;
       }
-      let parsed: { port?: unknown; apiKey?: unknown };
+      let parsed: {
+        port?: unknown;
+        apiKey?: unknown;
+        schema_version?: unknown;
+        scopes?: unknown;
+        workspace_id?: unknown;
+        instance_id?: unknown;
+        expires_at_ms?: unknown;
+        origin?: unknown;
+        bearer_token?: unknown;
+        protocol_version?: unknown;
+        contract_digest?: unknown;
+      };
       try {
-        parsed = JSON.parse(raw) as { port?: unknown; apiKey?: unknown };
+        parsed = JSON.parse(raw) as typeof parsed;
+        if (!parsed || typeof parsed !== "object") throw new Error("invalid discovery document");
       } catch {
         this.onBadCandidate?.({ kind: "corrupt", index });
+        if (ticket) return null;
         continue;
+      }
+      if (ticket) {
+        const id = /^[A-Za-z0-9][A-Za-z0-9_-]{0,127}(?![\s\S])/;
+        const address = typeof parsed.origin === "string" &&
+          gatewayOrigin.exec(parsed.origin);
+        if (parsed.schema_version !== 1 || !address || Number(address[2]) > 65535 ||
+            !Array.isArray(parsed.scopes) || parsed.scopes.length !== 1 || parsed.scopes[0] !== "gateway.inject" ||
+            typeof parsed.workspace_id !== "string" || !id.test(parsed.workspace_id) ||
+            typeof parsed.instance_id !== "string" || !id.test(parsed.instance_id) ||
+            typeof parsed.expires_at_ms !== "number" || !Number.isSafeInteger(parsed.expires_at_ms) ||
+            parsed.expires_at_ms <= Date.now() || parsed.protocol_version !== 1 || parsed.contract_digest !== V1_CONTRACT_DIGEST ||
+            typeof parsed.bearer_token !== "string" || !gatewayKey.test(parsed.bearer_token)) {
+          this.onBadCandidate?.({ kind: "corrupt", index });
+          return null;
+        }
+        return {
+          port: Number(address[2]),
+          apiKey: parsed.bearer_token,
+          baseUrl: String(parsed.origin) + V1_GATEWAY_PATH_PREFIX,
+          protocolVersion: parsed.protocol_version,
+          contractDigest: parsed.contract_digest,
+        };
       }
       if (
         typeof parsed.port !== "number"
@@ -190,6 +317,7 @@ export class EndpointDiscovery {
         apiKey: parsed.apiKey,
         baseUrl: `http://127.0.0.1:${parsed.port}`,
       };
+      this.cachedPath = p;
       this.cachedMtimeMs = mtimeMs;
       return this.cached;
     }

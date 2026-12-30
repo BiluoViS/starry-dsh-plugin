@@ -65,7 +65,7 @@ export class DeviceRoleRuntime {
   #active = new AbortController();
   #closed = false;
   #writes: Promise<unknown> = Promise.resolve();
-  #authorized?: { digest: string; origin: string; reader: WorkspaceEditionReader };
+  #authorized?: { digest: string; origin: string; instanceId: string; reader: WorkspaceEditionReader };
   #stepRecords = new WeakMap<DeviceRoleStep, string>();
   readonly #profileId: string;
   readonly #credentials: DeviceCredentials;
@@ -137,15 +137,24 @@ export class DeviceRoleRuntime {
       const current = this.signal(signal);
       const identity = normalizeEditionBinding(host);
       const address = await this.discoverPairingHost(identity, current);
-      const { clientId, credential, grant } = await WorkspaceEditionReader.pair(address, ticket, current);
-      const reader = new WorkspaceEditionReader(address, grant);
+      const stableAddress = address.protocolVersion === 1
+        ? await WorkspaceEditionReader.captureStableIdentity(address, current)
+        : address;
+      const { clientId, credential, grant } = await WorkspaceEditionReader.pair(stableAddress, ticket, current);
+      const reader = new WorkspaceEditionReader(stableAddress, grant);
       await reader.assertRead(current);
       current.throwIfAborted();
-      await commit({ kind: "grant", payload: { schemaVersion: 1, host: identity, clientId, credential } }, current);
+      const persistedHost = { ...identity, ...stableAddress };
+      await commit({ kind: "grant", payload: { schemaVersion: 1, host: persistedHost, clientId, credential } }, current);
       // A successful host commit may itself emit a credential-update event
       // that aborts this runtime signal. Persistence has already succeeded.
       this.credentialUpdated(this.credentialKey);
-      this.#authorized = { digest: fingerprint([identity, clientId, credential]), origin: address.origin, reader };
+      this.#authorized = {
+        digest: fingerprint([persistedHost, clientId, credential]),
+        origin: stableAddress.origin,
+        instanceId: stableAddress.instanceId,
+        reader,
+      };
       return { pairingId: this.pairingId(identity.workspaceId) };
     });
   }
@@ -176,10 +185,16 @@ export class DeviceRoleRuntime {
       throw new Error("Pair the Workspace Host again to enable local read registration");
     }
     const { host, clientId, credential } = payload;
-    const { origin, workspaceId, instanceId, componentsDigest, workspaceRoot } = object(host);
+    const { origin, workspaceId, instanceId, componentsDigest, workspaceRoot, protocolVersion, contractDigest, nodeId, authorityId, streamId } = object(host);
     if (typeof origin !== "string" || typeof workspaceId !== "string" || typeof instanceId !== "string" ||
         typeof componentsDigest !== "string" || typeof workspaceRoot !== "string") throw new Error("Invalid Workspace pairing record");
-    const identity = normalizeEditionBinding({ origin, workspaceId, instanceId, componentsDigest, workspaceRoot });
+    if ((protocolVersion !== undefined || contractDigest !== undefined) &&
+        (protocolVersion !== 1 || typeof contractDigest !== "string")) throw new Error("Invalid Workspace execution contract");
+    const identity = normalizeEditionBinding({ origin, workspaceId, instanceId, componentsDigest, workspaceRoot,
+      ...(protocolVersion === 1 && typeof contractDigest === "string" ? { protocolVersion, contractDigest } : {}),
+      ...(typeof nodeId === "string" ? { nodeId } : {}),
+      ...(typeof authorityId === "string" ? { authorityId } : {}),
+      ...(typeof streamId === "string" ? { streamId } : {}) });
     const selected = this.pairingId(identity.workspaceId);
     if (pairingId !== undefined && selected !== pairingId) throw new Error("The installed role belongs to a different paired workspace");
     return { identity, clientId, credential, pairingId: selected, digest: fingerprint([identity, clientId, credential]) };
@@ -207,13 +222,31 @@ export class DeviceRoleRuntime {
         await this.#authorized.reader.assertRead(signal);
         return this.#authorized.reader;
       }
-      const address = await this.#discover(selected.identity, signal);
-      if (cached?.origin === address.origin && connectionFailure) throw connectionFailure;
+      const discovered = normalizeEditionHost(await this.#discover(selected.identity, signal));
+      const isV1 = selected.identity.protocolVersion === 1 || discovered.protocolVersion === 1;
+      if (discovered.workspaceId !== selected.identity.workspaceId ||
+          discovered.componentsDigest !== selected.identity.componentsDigest ||
+          (!isV1 && discovered.instanceId !== selected.identity.instanceId) ||
+          (isV1 && (discovered.protocolVersion !== 1 || discovered.contractDigest !== selected.identity.componentsDigest)) ||
+          (selected.identity.nodeId !== undefined && discovered.nodeId !== undefined && discovered.nodeId !== selected.identity.nodeId) ||
+          (selected.identity.authorityId !== undefined && discovered.authorityId !== undefined && discovered.authorityId !== selected.identity.authorityId) ||
+          (selected.identity.streamId !== undefined && discovered.streamId !== undefined && discovered.streamId !== selected.identity.streamId)) {
+        throw new EditionHostChanged();
+      }
+      const address = normalizeEditionHost({
+        ...discovered,
+        ...(selected.identity.nodeId ? { nodeId: selected.identity.nodeId } : {}),
+        ...(selected.identity.authorityId ? { authorityId: selected.identity.authorityId } : {}),
+        ...(selected.identity.streamId ? { streamId: selected.identity.streamId } : {}),
+      });
+      if (cached?.origin === address.origin && cached.instanceId === address.instanceId && connectionFailure) {
+        throw connectionFailure;
+      }
       const grant = await WorkspaceEditionReader.renew(address, selected, signal);
       const renewed = new WorkspaceEditionReader(address, grant);
       await renewed.assertRead(signal);
       signal.throwIfAborted();
-      this.#authorized = { digest: selected.digest, origin: address.origin, reader: renewed };
+      this.#authorized = { digest: selected.digest, origin: address.origin, instanceId: address.instanceId, reader: renewed };
       return renewed;
     });
     return { ...selected, reader };
@@ -271,9 +304,19 @@ export class DeviceRoleRuntime {
   }
 
   async matchInstallDevice(device: { workspaceId: string; instanceId: string }, parent: AbortSignal, pairingId?: string) {
-    const selected = await this.credential(this.signal(parent), pairingId);
-    if (selected.identity.workspaceId !== device.workspaceId || selected.identity.instanceId !== device.instanceId) {
+    const signal = this.signal(parent);
+    const selected = await this.credential(signal, pairingId);
+    if (selected.identity.workspaceId !== device.workspaceId) {
       throw new Error("网页安装的设备与原会话配对的设备不符");
+    }
+    if (selected.identity.instanceId !== device.instanceId) {
+      if (selected.identity.protocolVersion !== 1) {
+        throw new Error("网页安装的设备与原会话配对的设备不符");
+      }
+      await this.authorized(signal, selected.pairingId, selected.digest);
+      if (this.#authorized?.instanceId !== device.instanceId) {
+        throw new Error("网页安装的设备与原会话配对的设备不符");
+      }
     }
     return { pairingId: selected.pairingId, clientId: selected.clientId };
   }

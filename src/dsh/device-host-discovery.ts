@@ -24,13 +24,47 @@ export async function discoverEditionHost(host: EditionHostBinding, signal: Abor
   const binary = await verifiedWorkspaceDiscoveryCli();
   if (!binary) throw new Error("请安装同批兼容的 Starry CLI，以定位原资料库。");
   const result = await runCli(binary, ["device", "host-discover", "--workspace", root], { signal, timeoutMs: 5000 });
-  if (result.exitCode !== 0) throw new Error("原 Workspace Host 未运行或未通过验证。请用 Starry CLI 检查并启动原资料库，再重试。");
+  if (result.exitCode !== 0) {
+    let code: unknown;
+    try { code = JSON.parse(result.stderr)?.error?.code; }
+    catch { code = undefined; }
+    if (code === "host_incompatible") {
+      throw new Error("CLI 无法验证本机 Host。请检查安装目录和权限，并使用同批 V1 工作区分发包内的 CLI。");
+    }
+    throw new Error("原 Workspace Host 未运行或未通过验证。请用 Starry CLI 检查并启动原资料库，再重试。");
+  }
   let row: Record<string, unknown>;
   try { row = JSON.parse(result.stdout); }
   catch { throw new Error("Invalid Workspace Host discovery"); }
   if (row?.status !== "identity_verified" || typeof row.origin !== "string" ||
-      row.workspace_id !== host.workspaceId || row.instance_id !== host.instanceId ||
-      row.components_sha256 !== host.componentsDigest) throw new Error("Discovered Workspace Host does not match pairing");
-  return normalizeEditionHost({ origin: row.origin, workspaceId: host.workspaceId,
-    instanceId: host.instanceId, componentsDigest: host.componentsDigest });
+      row.workspace_id !== host.workspaceId || typeof row.instance_id !== "string" ||
+      row.components_sha256 !== host.componentsDigest) {
+    throw new Error("Discovered Workspace Host does not match pairing");
+  }
+  if (row.protocol_version !== undefined || row.contract_digest !== undefined) {
+    if (row.protocol_version !== 1 || row.contract_digest !== host.componentsDigest ||
+        (host.protocolVersion !== undefined && host.protocolVersion !== row.protocol_version) ||
+        (host.contractDigest !== undefined && host.contractDigest !== row.contract_digest)) {
+      throw new Error("Discovered Workspace Host has a different execution contract");
+    }
+    if ((host.nodeId !== undefined && row.node_id !== undefined && row.node_id !== host.nodeId) ||
+        (host.authorityId !== undefined && row.authority_id !== undefined && row.authority_id !== host.authorityId) ||
+        (host.streamId !== undefined && row.stream_id !== undefined && row.stream_id !== host.streamId)) {
+      throw new Error("Discovered Workspace Host does not match pairing");
+    }
+    // V1 Rust Host generates a fresh per-process `instance_id` on every restart while keeping
+    // `workspace_id`, execution contract, and stable `/identity` (`node_id`/`authority_id`/`stream_id`).
+    return normalizeEditionHost({
+      ...host,
+      origin: row.origin,
+      instanceId: row.instance_id,
+      protocolVersion: row.protocol_version,
+      contractDigest: row.contract_digest,
+    });
+  }
+  if (row.instance_id !== host.instanceId) {
+    throw new Error("Discovered Workspace Host does not match pairing");
+  }
+  if (host.protocolVersion !== undefined) throw new Error("Missing V1 execution contract in discovery");
+  return normalizeEditionHost({ ...host, origin: row.origin });
 }

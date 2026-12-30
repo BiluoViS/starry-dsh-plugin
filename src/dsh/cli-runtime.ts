@@ -1,13 +1,14 @@
 import { spawn } from "node:child_process";
 import { createHash, randomUUID } from "node:crypto";
 import { constants, createReadStream } from "node:fs";
-import { access, chmod, mkdir, readFile, realpath, rename, rm, stat, writeFile } from "node:fs/promises";
+import { access, chmod, lstat, mkdir, readFile, realpath, rename, rm, stat, writeFile } from "node:fs/promises";
 import { homedir } from "node:os";
 import { delimiter, dirname, isAbsolute, join, posix, relative, win32 } from "node:path";
 import { StringDecoder } from "node:string_decoder";
 import { setTimeout as delay } from "node:timers/promises";
 import { gunzipSync } from "node:zlib";
 import { releaseInputs } from './release-inputs.js';
+import { V1_CONTRACT_DIGEST } from "../client/discovery.js";
 
 const REPOSITORY = "BiluoViS/starry-cli";
 export const CLI_RELEASE = releaseInputs.cli;
@@ -409,25 +410,84 @@ export async function ensureCli(options: CliOptions = {}): Promise<string> {
   }
 }
 
-/** Explicitly pins the workspace distribution's native CLI for Host discovery.
- * It is not an alternate source of global Starry skills or CLI tool downloads.
- * The engineering and standalone packages may use different layouts.
- */
-export async function verifiedWorkspaceDiscoveryCli(options:CliOptions={}):Promise<string|undefined> {
-  const env=options.env??process.env;
-  const path=env.STARRY_DISCOVERY_WORKSPACE_PROGRAMS;
-  const expected=env.STARRY_DISCOVERY_WORKSPACE_PROGRAMS_SHA256;
-  if(path===undefined && expected===undefined) return (await findVerifiedLocalCli(options))?.binary;
+// Match the POSIX owner and directory checks used by device host-install.
+// Its private active.json is the receipt for the independently pinned install.
+// Never take a pin or an executable location from the selected workspace.
+async function checkInstalledFile(path: string, programs: string, maxSize: number): Promise<void> {
+  const uid = process.geteuid?.();
+  const file = await lstat(path);
+  if (uid === undefined || !file.isFile() || file.uid !== uid || file.nlink !== 1 || (file.mode & 0o077) ||
+      file.size < 1 || file.size > maxSize) throw new Error("工作区安装文件不受保护或大小异常");
+  let privateDir = true;
+  for (let dir = dirname(path); ; dir = dirname(dir)) {
+    const info = await lstat(dir);
+    const protectedDir = privateDir
+      ? info.uid === uid && (info.mode & 0o077) === 0
+      : (info.uid === uid || info.uid === 0) && ((info.mode & 0o022) === 0 || (info.mode & 0o1000) !== 0);
+    if (!info.isDirectory() || !protectedDir) {
+      throw new Error("工作区程序目录不受保护或已重定向");
+    }
+    if (dir === programs) privateDir = false;
+    if (dirname(dir) === dir) break;
+  }
+}
+
+async function installedWorkspacePrograms(options: CliOptions) {
+  const platform = options.platform ?? process.platform;
+  // POSIX permissions cannot establish an NTFS ACL. Windows requires an explicit pin.
+  if (platform !== "darwin" && platform !== "linux") return undefined;
+  const home = options.home ?? homedir();
+  const config = platform === "darwin" ? join(home, "Library", "Application Support")
+    : (options.env ?? process.env).XDG_CONFIG_HOME || join(home, ".config");
+  if (!isAbsolute(config)) throw new Error("工作区安装目录需要绝对路径");
+  const programs = join(config, "starry-workspace", "programs");
+  const active = join(programs, "active.json");
+  try {
+    await checkInstalledFile(active, programs, 4096);
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === "ENOENT") return undefined;
+    throw error;
+  }
+  const text = await packageText(active);
+  let receipt;
+  try { receipt = JSON.parse(text); }
+  catch { throw new Error("工作区安装记录格式错误"); }
+  const expected = receipt?.programs_sha256;
+  if (typeof expected !== "string" || !/^[a-f0-9]{64}$/.test(expected) ||
+      receipt.directory !== join(programs, expected)) throw new Error("工作区安装记录与程序目录不匹配");
+  const path = join(receipt.directory, "workspace-programs.json");
+  await checkInstalledFile(path, programs, 8 << 20);
+  return { path, expected, programs };
+}
+
+/** Select a CLI for read-only Host discovery only. Skills and tools stay on the standalone CLI. */
+export async function verifiedWorkspaceDiscoveryCli(options: CliOptions = {}): Promise<string | undefined> {
+  const env = options.env ?? process.env;
+  let path = env.STARRY_DISCOVERY_WORKSPACE_PROGRAMS;
+  let expected = env.STARRY_DISCOVERY_WORKSPACE_PROGRAMS_SHA256;
+  let programs: string | undefined;
+  if (path === undefined && expected === undefined) {
+    const installed = env.STARRY_CLI_BIN ? undefined : await installedWorkspacePrograms(options);
+    if (!installed) return (await findVerifiedLocalCli(options))?.binary;
+    ({ path, expected, programs } = installed);
+  }
   if(!path||!isAbsolute(path)||!expected||!/^[a-f0-9]{64}$/.test(expected)) throw new Error("运行包发现配置需要绝对清单路径和固定校验值");
   const file=await realpath(path);
-  if(file!==path||!file.endsWith("workspace-programs.json")) throw new Error("运行包清单不在预期的原目录");
-  const raw=await packageText(file);
-  if(createHash("sha256").update(raw,"utf8").digest("hex")!==expected) throw new Error("运行包清单校验失败");
-  const m=JSON.parse(raw);
+  if(file!==path||file!==join(dirname(file),"workspace-programs.json")) throw new Error("运行包清单不在预期的原目录");
+  const raw = await readFile(file);
+  if (createHash("sha256").update(raw).digest("hex") !== expected) throw new Error("运行包清单校验失败");
+  const m = JSON.parse(raw.toString("utf8"));
+  if (programs) {
+    const engine = m?.components?.engine;
+    if (m?.components?.release !== m?.release || m?.components?.rust?.package !== "starry-host-desktop" ||
+        engine?.protocol !== "starry-engine-v1" || engine.protocol_version !== 1 ||
+        engine.contract_digest !== V1_CONTRACT_DIGEST) throw new Error("已安装工作区程序与当前 V1 契约不匹配");
+  }
   const platform=options.platform??process.platform,arch=options.arch??process.arch;
-  // Node reports win32; workspace manifests and the native Go CLI use windows.
-  const os=platform==="win32"?"windows":platform;
-  if(m?.schema_version!==1 || m.platform!==os || m.architecture!==arch ||
+  // Node reports win32/darwin; workspace manifests use windows/macos while the native Go CLI reports runtime.GOOS (windows/darwin/linux).
+  const manifestPlatform=platform==="win32"?"windows":platform==="darwin"?"macos":platform;
+  const cliOs=platform==="win32"?"windows":platform;
+  if(m?.schema_version!==1 || m.platform!==manifestPlatform || m.architecture!==arch ||
     typeof m.release!=="string" || !/^starry-agent-[0-9]+\.[0-9]+\.[0-9]+$/.test(m.release) ||
     !Array.isArray(m.files) || m.files.length>256) throw new Error("运行包格式与当前 DSH 平台不匹配");
   const name=platform==="win32"?"starry-cli.exe":"starry-cli";
@@ -437,12 +497,13 @@ export async function verifiedWorkspaceDiscoveryCli(options:CliOptions={}):Promi
   if(rows.length!==1||row.executable!==true||!/^[a-f0-9]{64}$/.test(row.sha256)||
     !Number.isSafeInteger(row.size)||row.size<1||row.size>MAX_ARCHIVE) throw new Error("运行包未声明经过校验的本机 CLI");
   const binary=join(dirname(file),...key.split("/"));
+  if (programs) await checkInstalledFile(binary, programs, MAX_ARCHIVE);
   if(await realpath(binary)!==binary || (await stat(binary)).size!==row.size || await cliExecutableDigest(binary)!==row.sha256)
     throw new Error("本机 CLI 不匹配固定的运行包清单");
   await access(binary,constants.X_OK);
   const checked=await runCli(binary,["--version"],{env,timeoutMs:5000});
   const data=JSON.parse(checked.stdout)?.data;
-  if(checked.exitCode!==0 || data?.deviceHostDiscovery!==1 || data.os!==os ||
+  if(checked.exitCode!==0 || data?.deviceHostDiscovery!==1 || data.os!==cliOs ||
     data.arch!==(arch==="x64"?"amd64":arch)) throw new Error("运行包 CLI 不支持所需的工作区识别");
   return binary;
 }

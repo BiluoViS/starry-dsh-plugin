@@ -40,6 +40,7 @@ import { join } from "node:path";
 import { writeHttpSeamAssets } from "./http-seam-assets.mjs";
 import { withEmptyOwnerDomain } from "./gateway-owner-fixture.mjs";
 
+import { ordinaryRoleStorage } from "./ordinary-role-storage.mjs";
 import { apply } from "../lib/dsh/index.js";
 import { availableInjectionTokens, resolveInjections, RESOLVE_INJECTIONS_PATH } from "../lib/client/index.js";
 
@@ -74,8 +75,10 @@ const seams = new Map();
 const warnings = [];
 
 /** Minimal ctx: enough for `apply` to install its seams, nothing more. */
+const disposers = [];
 function makeCtx() {
   return {
+    ...ordinaryRoleStorage(scratch),
     on(event, listener) {
       seams.set(event, listener);
       return () => {};
@@ -84,7 +87,7 @@ function makeCtx() {
     // settings service the section never mounts and the composition entry stays
     // the source -- the headless case.
     inject(services, callback) {
-      if (services.every(service => this[service] !== undefined)) callback(this);
+      if (services.includes("storageDomain") || services.includes("workspaces")) callback(this);
     },
     logger: {
       info: () => {},
@@ -92,7 +95,7 @@ function makeCtx() {
       error: (line) => warnings.push(line),
       debug: () => {},
     },
-    effect: (fn) => fn(),
+    effect(fn) { const cleanup = fn(); if (typeof cleanup === "function") disposers.push(cleanup); },
     // The host maps a session to a workspace through this service; the plugin
     // submits the path it finds here together with the current-step model. One
     // session is in the bound workspace and one is in an unbound workspace.

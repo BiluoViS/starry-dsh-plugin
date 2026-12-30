@@ -140,7 +140,7 @@ test("current Workspace Host feeds production seams and applies binding changes 
   const ctx = {
     on(event, listener) { seams.set(event, listener); },
     inject(services, callback) {
-      if (services.every(service => this[service] !== undefined)) callback(this);
+      if (services.includes("storageDomain") || services.includes("workspaces")) callback(this);
     },
     logger: { info() {}, debug() {}, warn(line) { warnings.push(line); }, error(line) { warnings.push(line); } },
     workspaces: { list: { get: () => ({ items: [{

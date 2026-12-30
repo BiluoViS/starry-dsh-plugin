@@ -1,3 +1,4 @@
+import { buildStarryInjectionHeaders } from "../client/discovery.js";
 import { EndpointDiscovery, type DiscoveredEndpoint } from "../client/index.js";
 import type { ResolveInjectionsRequest, ResolveInjectionsResult, ResolvedEntry } from "../client/index.js";
 import { expandLocalPreset, expandLocalPrompt, type LocalPromptResult, type PresetMessage, type PromptRole } from "./local-prompt.js";
@@ -43,7 +44,7 @@ export type SnapshotPayload = {
 } & ({ accountId: string; editionId?: never } | { editionId: string; accountId?: never });
 
 /** Endpoint the running injection service publishes in its discovery file. */
-export type CoreEndpoint = Pick<DiscoveredEndpoint, "baseUrl" | "apiKey">;
+export type CoreEndpoint = Omit<DiscoveredEndpoint, "port">;
 export type CoreEndpointSource = () => CoreEndpoint | null;
 export interface InjectionCoreOptions {
   timeoutMs?: number;
@@ -117,11 +118,8 @@ export class InjectionCoreWorker {
     try {
       const response = await this.fetchImpl(`${endpoint.baseUrl}${CORE_PATH}`, {
         method: "POST",
-        headers: {
-          "Authorization": `Bearer ${endpoint.apiKey}`,
-          "X-Starry-Api-Version": "1",
-          "Content-Type": "application/json",
-        },
+        headers: buildStarryInjectionHeaders({ ...endpoint, contentType: "application/json" }),
+        redirect: "error",
         body: input,
         signal: controller.signal,
       });

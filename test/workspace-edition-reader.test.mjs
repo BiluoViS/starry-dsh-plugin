@@ -4,7 +4,7 @@ import { createServer } from 'node:http';
 import { once } from 'node:events';
 import test from 'node:test';
 import { DeviceRoleRuntime } from '../lib/dsh/device-role-runtime.js';
-import { WorkspaceEditionReader } from '../lib/dsh/workspace-edition-reader.js';
+import { normalizeEditionHost, WorkspaceEditionReader } from '../lib/dsh/workspace-edition-reader.js';
 
 const hash = bytes => createHash('sha256').update(bytes).digest('hex');
 const edition = hash('fixed edition');
@@ -297,4 +297,98 @@ test('refuses another Host, redirects and URL aliases without leaking the grant'
   assert.equal(calls.length, 3);
   assert.ok(!calls.some(([url]) => url === '/credential-sink'));
   await assert.rejects(reader.role(edition + '/../../attachments'), /Invalid edition digest/);
+});
+
+test('accepts underscore workspace and stable V1 host identifiers while rejecting invalid characters', async t => {
+  const contractDigest = 'd'.repeat(64);
+  const wsId = 'ws_custom_1';
+  const instId = 'inst_v1_01';
+  const nodeId = 'node_custom_1';
+  const authorityId = 'auth_custom_1';
+  const streamId = 'stream_custom_1';
+  const server = createServer(async (req, res) => {
+    res.setHeader('content-type', 'application/json');
+    if (req.url === '/api/workspace/v1/identity') {
+      res.end(JSON.stringify({
+        protocol_version: 1,
+        contract_digest: contractDigest,
+        workspace_id: wsId,
+        instance_id: instId,
+        node_id: nodeId,
+        authority_id: authorityId,
+        stream_id: streamId,
+      }));
+      return;
+    }
+    if (req.url === '/api/workspace/v1/local-clients/pair' || req.url === '/api/workspace/v1/local-clients/renew') {
+      const chunks = [];
+      for await (const chunk of req) chunks.push(chunk);
+      const body = JSON.parse(Buffer.concat(chunks));
+      assert.equal(body.workspace_id, wsId);
+      assert.equal(body.instance_id, instId);
+      res.end(JSON.stringify({
+        protocol_version: 1,
+        contract_digest: contractDigest,
+        workspace_id: wsId,
+        instance_id: instId,
+        client_id: registration.clientId,
+        ...(req.url.endsWith('/pair') ? { credential: registration.credential } : {}),
+        grant,
+        scopes: ['editionRead'],
+      }));
+      return;
+    }
+    if (req.url === '/api/workspace/v1/library/editions/authorization') {
+      res.end('{"authorized":true}');
+      return;
+    }
+    if (req.url.startsWith('/api/workspace/v1/library/editions?')) {
+      res.end(JSON.stringify({ items: [], next_cursor: '' }));
+      return;
+    }
+    res.writeHead(404);
+    res.end('{}');
+  });
+  server.listen(0, '127.0.0.1');
+  await once(server, 'listening');
+  t.after(() => new Promise(resolve => server.close(resolve)));
+
+  const base = {
+    origin: `http://127.0.0.1:${server.address().port}`,
+    workspaceId: wsId,
+    instanceId: instId,
+    componentsDigest: contractDigest,
+    protocolVersion: 1,
+    contractDigest,
+  };
+  const captured = await WorkspaceEditionReader.captureStableIdentity(base);
+  assert.equal(captured.workspaceId, wsId);
+  assert.equal(captured.instanceId, instId);
+  assert.equal(captured.nodeId, nodeId);
+  assert.equal(captured.authorityId, authorityId);
+  assert.equal(captured.streamId, streamId);
+
+  const paired = await WorkspaceEditionReader.pair(captured, 'one-time-underscore');
+  assert.deepEqual(paired, { ...registration, grant });
+  const renewed = await WorkspaceEditionReader.renew(captured, registration, new AbortController().signal);
+  assert.equal(renewed, grant);
+
+  const entries = new Map();
+  const credentials = {
+    readRecord: async key => entries.get(key),
+    modifyRecord: async (key, update) => entries.set(key, await update(entries.get(key))),
+    deleteRecord: async key => entries.delete(key),
+  };
+  const binding = { ...captured, workspaceRoot: process.cwd() };
+  const runtime = new DeviceRoleRuntime('dsh-profile-underscore', credentials, async () => captured);
+  t.after(() => runtime.dispose());
+  const { pairingId } = await runtime.pair(binding, 'one-time-underscore');
+  assert.equal((await runtime.list()).pairingId, pairingId);
+
+  for (const bad of ['_leading_underscore', 'ws/slash', 'ws space', 'ws..dot', 'a'.repeat(129)]) {
+    assert.throws(() => normalizeEditionHost({ ...base, workspaceId: bad }), /loopback Workspace Host identity/);
+    assert.throws(() => normalizeEditionHost({ ...base, nodeId: bad }), /Invalid Workspace Host nodeId/);
+    assert.throws(() => normalizeEditionHost({ ...base, authorityId: bad }), /Invalid Workspace Host authorityId/);
+    assert.throws(() => normalizeEditionHost({ ...base, streamId: bad }), /Invalid Workspace Host streamId/);
+  }
 });
