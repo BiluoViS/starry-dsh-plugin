@@ -1,5 +1,3 @@
-import { Worker } from "node:worker_threads";
-import { checkPromptTextBudget, PromptOutputLimitError } from "./local-prompt-limits.js";
 import { EndpointDiscovery, type DiscoveredEndpoint } from "../client/index.js";
 import type { ResolveInjectionsRequest, ResolveInjectionsResult, ResolvedEntry } from "../client/index.js";
 import { expandLocalPreset, expandLocalPrompt, type LocalPromptResult, type PresetMessage, type PromptRole } from "./local-prompt.js";
@@ -68,7 +66,6 @@ export class InjectionCoreWorker {
   private readonly endpoint: CoreEndpointSource;
   private readonly fetchImpl: typeof fetch;
   private readonly discovery = new EndpointDiscovery();
-  private readonly regexWorkers = new Set<Worker>();
 
   constructor(options: InjectionCoreOptions | number = {}) {
     if (typeof options === "number") {
@@ -101,44 +98,13 @@ export class InjectionCoreWorker {
   }
 
   async prompt<T extends { texts: string[] }>(localPrompt: T): Promise<LocalPromptResult> {
-    const input = localPrompt as unknown as Record<string, unknown>;
-    const result = input.rule === undefined ? expandLocalPrompt(input) : await this.editorRegex(input);
+    const result = expandLocalPrompt(localPrompt as unknown as Record<string, unknown>);
     if (!Array.isArray(result?.texts) || result.texts.length !== localPrompt.texts.length ||
         result.texts.some(text => typeof text !== "string") || !Array.isArray(result.warnings) ||
         result.warnings.some(warning => typeof warning !== "string")) {
       throw new Error("Starry core returned invalid prompt output");
     }
-    checkPromptTextBudget(result.texts);
     return result;
-  }
-
-  // Regex previews are local editing only. Unlike fixed role compilation,
-  // JS regular expressions have no synchronous cancellation API, so execute
-  // them outside the owner event loop with a finite lifetime and heap.
-  private async editorRegex(input: Record<string, unknown>): Promise<LocalPromptResult> {
-    const wire = JSON.stringify(input);
-    if (Buffer.byteLength(wire) > 2 << 20) throw new Error("Editor regex input exceeds limit");
-    const worker = new Worker(new URL("./local-regex-thread.js", import.meta.url), {
-      workerData: JSON.parse(wire), resourceLimits: { maxOldGenerationSizeMb: 64 },
-    });
-    this.regexWorkers.add(worker);
-    let timer: ReturnType<typeof setTimeout> | undefined;
-    try {
-      return await new Promise<LocalPromptResult>((resolve, reject) => {
-        timer = setTimeout(() => reject(new Error("Editor regex timed out")), this.timeoutMs);
-        worker.once("message", (result: { ok: boolean; value?: LocalPromptResult; error?: string }) => {
-          if (result.ok && result.value) resolve(result.value);
-          else if (result.error === "output_limit") reject(new PromptOutputLimitError());
-          else reject(new Error("Editor regex rejected input"));
-        });
-        worker.once("error", () => reject(new Error("Editor regex failed")));
-        worker.once("exit", () => reject(new Error("Editor regex worker stopped")));
-      });
-    } finally {
-      clearTimeout(timer);
-      this.regexWorkers.delete(worker);
-      await worker.terminate();
-    }
   }
 
   private async call(data: object): Promise<unknown> {
@@ -176,8 +142,7 @@ export class InjectionCoreWorker {
   }
 
   reset(): void {
-    for (const worker of this.regexWorkers) void worker.terminate();
-    this.regexWorkers.clear();
-    // HTTP requests remain bounded by the AbortController in `call`.
+    // HTTP requests are bounded by the AbortController in `call`; nothing to
+    // terminate between calls.
   }
 }

@@ -15,9 +15,7 @@ and the Starry injection protocol; it does not embed a Dart or Rust compiler.
   the generated browser entrypoint.
 - Discover the real endpoint written by the service, including XDG on Linux.
   Bind sessions to the actual authorized role/edition/workspace; no implicit
-  broad access or separate compilation authority. Role bindings are owned by
-  the current native storage domain; old history is read-only. Web role open
-  requires a verified owner receipt; existing-role changes remain native-only.
+  broad access or separate compilation authority.
 - Retain the documented non-DSH direct client contract unless its external
   consumers and migration are established. A no-reference count in DSH is
   not sufficient.
@@ -25,9 +23,8 @@ and the Starry injection protocol; it does not embed a Dart or Rust compiler.
 ## Conventions and verification
 
 Follow `AGENTS.md`, `CONTRACT.md`, and `package.json`. Use the locked Node
-dependencies, build and verify generated output, and run the affected tests
-plus necessary stock-host/pack validations. Explicit fixed-source integration
-checks must use the actual clean Git producers; an optional skip is not a pass. TypeScript and browser output must correspond to
+dependencies, build and verify generated output, and run the current tests and
+stock-host/pack validations. TypeScript and browser output must correspond to
 the sources under test. A local fixture cannot certify a real paired Host.
 
 The active specifications govern the current contract; old line locations,

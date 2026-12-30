@@ -1,6 +1,5 @@
 import assert from "node:assert/strict";
-import { mkdtemp, rm, readFile, writeFile } from "node:fs/promises";
-import { createHash } from "node:crypto";
+import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { setTimeout } from "node:timers/promises";
 import { join } from "node:path";
@@ -9,10 +8,8 @@ import { RoleOperations } from "../lib/dsh/role-operations.js";
 import { RolePreviewChanged } from "../lib/dsh/role-commands.js";
 import { ROLE_RECORD } from "../lib/dsh/role.js";
 import { selectionRecord } from "./role-fixtures.mjs";
-import { nativeFixedRoleStore, FIXED_ROLE_UNAVAILABLE } from "../lib/dsh/native-fixed-role-store.js";
-import { fixture as storageFixture } from "./fixed-role-store-fixture.mjs";
 
-async function fixture(t, useOwner = false, warn = error => assert.fail(String(error))) {
+async function fixture(t) {
   const home = await mkdtemp(join(tmpdir(), "starry-role-op-"));
   const agents = new Map(), created = [], archived = [];
   const workspace = { id: "workspace-1", path: await import("node:fs/promises").then(fs => fs.realpath(home)),
@@ -46,7 +43,7 @@ async function fixture(t, useOwner = false, warn = error => assert.fail(String(e
       archiveSession: async id => { if (!archived.includes(id)) archived.push(id); },
       unarchiveSession: async id => { if (archived.includes(id)) archived.splice(archived.indexOf(id), 1); } },
     agents: { get: id => agents.get(id) },
-    sessions: { get: id => agents.get(id)?.session, async flush() {
+    sessions: { async flush() {
       receipts.push("flush");
       if (flushFailure) throw new Error("disk busy");
       return true;
@@ -55,7 +52,7 @@ async function fixture(t, useOwner = false, warn = error => assert.fail(String(e
       assert.equal(options.projectionMode, "none");
       const agent = agents.get(id);
       if (!agent) throw Object.assign(new Error("absent"), { code: "SESSION_QUERY_SESSION_NOT_FOUND" });
-      return { header: agent.session.readonlyView().header, events: agent.events.slice(), [Symbol.dispose]() {} };
+      return { header: { cwd: agent.cwd ?? workspace.path }, events: agent.events.slice(), [Symbol.dispose]() {} };
     } },
     sessionController: {
       async create({ sessionId, workspaceId }) {
@@ -63,8 +60,7 @@ async function fixture(t, useOwner = false, warn = error => assert.fail(String(e
         assert.ok(target, "session must belong to a registered workspace");
         const events = [];
         created.push(sessionId);
-        const header = { id: sessionId, cwd: target.path, createdAt: created.length, origin: "user" };
-        agents.set(sessionId, { id: sessionId, status: "idle", cwd: target.path, events, session: { id: sessionId, snapshotEvents: () => events, readonlyView: () => ({ header: { ...header, cwd: agents.get(sessionId)?.cwd ?? header.cwd } }) } });
+        agents.set(sessionId, { id: sessionId, status: "idle", cwd: target.path, events, session: { snapshotEvents: () => events } });
         await target.attachSession(sessionId);
         return { sessionId };
       },
@@ -130,6 +126,12 @@ async function fixture(t, useOwner = false, warn = error => assert.fail(String(e
       assert.equal(role.pairingId, installed.pairingId);
     },
     async referenceOwner() { return client; },
+    async matchInstallDevice(device, _signal, pairing = installed.pairingId) {
+      if (pairing !== installed.pairingId || device.workspaceId !== "host-library" || device.instanceId !== "host-instance") {
+        throw new Error("another installation device");
+      }
+      return { pairingId: pairing, clientId: client };
+    },
     async maintainReference(role, expected, key, action, signal) {
       signal.throwIfAborted();
       if (expected !== client) throw new Error("registration has changed");
@@ -148,25 +150,14 @@ async function fixture(t, useOwner = false, warn = error => assert.fail(String(e
       agent.events.push({ type: ROLE_RECORD, data: role });
     },
   };
-  const stored=useOwner?await storageFixture():undefined;
-  const life=new AbortController();
-  const native=stored?nativeFixedRoleStore(workspace.path,host,stored.store,life.signal):undefined;
-  if(native) {
-    device.owned={read:(id,header,op)=>op?native.intended(id,op,header):native.read(id,undefined,header),reserve:native.reserve,summary:native.summary};
-    device.commit=async(agent,role,signal,guard,parked)=>{
-      assert([...pins].some(pin=>pin.startsWith(client+"/"+role.editionId+"/"+agent.id+":")));
-      receipts.push("native");
-      await native.commit(role,agent.id,{beginStep:async exact=>exact,assertStep:async()=>{}},signal,guard,()=>{},parked?agent.id:undefined);
-    };
-  }
   let operations;
   const restart = (cloud = true) => {
     operations?.dispose();
-    operations = new RoleOperations(home, "isolated-profile", host, cloud ? () => roleAdapter : undefined, warn,
+    operations = new RoleOperations(home, "isolated-profile", host, cloud ? () => roleAdapter : undefined, error => assert.fail(String(error)),
       async () => join(home, "documents"), () => ["预设「自定义」"], device);
   };
   restart();
-  t.after(async () => { operations.dispose(); life.abort(); await stored?.store.close(); await rm(home, { recursive: true, force: true }); });
+  t.after(async () => { operations.dispose(); await rm(home, { recursive: true, force: true }); });
   const post = async body => {
     const reply = await operations.serve(new Request("http://localhost/api/starry.role-operations", {
       method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(body),
@@ -182,8 +173,7 @@ async function fixture(t, useOwner = false, warn = error => assert.fail(String(e
     assert.fail("owner operation did not settle");
   };
   const start = requestId => post({ action: "start", kind: "new", role: parameters, workspaceId: workspace.id, requestId });
-  const journalPath = id => join(home, "starry", createHash("sha256").update(JSON.stringify("isolated-profile")).digest("hex"), "role-operations", id + ".json");
-  return { post, start, settled, restart, native, stored, journalPath, recover: () => operations.recover(), agents, created, archived, installed, nextId, parameters, workspaces,
+  return { post, start, settled, restart, recover: () => operations.recover(), agents, created, archived, installed, nextId, parameters, workspaces,
     receipts, pins, replaceRegistration: () => { client = "fa04982e-b251-4356-b1e5-1f3d838cb131"; },
     referenceAuthorized: value => { referenceAuthorized = value; }, loseResponse: action => { lostAction = action; },
     unavailable: value => { unavailable = value; },
@@ -253,30 +243,6 @@ test("install-and-open opens only a checked paired edition in its dedicated role
   assert.equal(suite.created.length, 1);
   suite.replaceRegistration();
   assert.equal((await suite.post(input)).http, 409);
-});
-
-test("native install receipt names the journal pairing and unique current workspace", async t => {
-  const suite = await fixture(t, true);
-  suite.restart(false);
-  const input = { action: "install-and-open", requestId: "native-web-open", accountId: "1001", editionId: suite.installed.editionId, requestKey: "c".repeat(64) };
-  await suite.post(input);
-  const committed = await suite.settled(input.requestId);
-  assert.equal(committed.status, "committed", JSON.stringify(committed));
-  const owner = suite.workspaces.filter(workspace => workspace.sessionIds.includes(committed.sessionId));
-  assert.equal(owner.length, 1);
-  assert.equal(committed.workspaceId, owner[0].id);
-  assert.equal(committed.pairingId, suite.installed.pairingId);
-  const summary = (await suite.post({ action: "summaries", sessionIds: [committed.sessionId] })).items[0];
-  assert.equal(summary.editionId, input.editionId);
-  assert.equal(summary.pairingId, committed.pairingId);
-  assert.equal(summary.targetRevision, committed.targetRevision);
-  assert.equal(suite.created.length, 1);
-  suite.restart(false);
-  assert.deepEqual(await suite.post({ action: "status", requestId: input.requestId }), committed);
-  await suite.post(input); assert.equal(suite.created.length, 1);
-  const unrelated = suite.workspaces.find(workspace => workspace.id !== owner[0].id);
-  unrelated.sessionIds.push(committed.sessionId);
-  assert.equal((await suite.post({ action: "status", requestId: input.requestId })).http, 409);
 });
 
 test("current role check reads the persisted version and never mutates session or reference", async t => {
@@ -372,74 +338,52 @@ test("edition changes preserve history and both pins until flush; release is saf
   assert.equal(suite.pins.size, 1);
 });
 
-test("retired Web role updates are rejected without state changes; native role update remains available", async t => {
-  for (const owned of [true, false]) {
-    const suite = await fixture(t, owned); suite.restart(false);
-    const match = { action: "installed-match", workspaceId: "host-library", instanceId: "host-instance" };
-    assert.ok((await suite.post(match)).http >= 400, "retired match must not disclose a pairing");
-    await suite.post({ action: "start", kind: "new", requestId: "existing", installed: suite.installed, workspaceId: "workspace-1" });
-    const { sessionId } = await suite.settled("existing");
-    const read = () => owned ? suite.native.read(sessionId) : suite.agents.get(sessionId).events.at(-1).data;
-    const prior = structuredClone(read()), pins = [...suite.pins], events = structuredClone(suite.agents.get(sessionId).events);
-    const start = { action: "start", kind: "update", requestId: "native-preview", sourceId: sessionId,
-      installed: { ...suite.installed, editionId: suite.nextId } };
-    const webUpdate = { workspaceId: "host-library", instanceId: "host-instance", priorEditionId: suite.installed.editionId };
-    for (const candidate of [webUpdate, null, {}]) {
-      assert.equal((await suite.post({ ...start, requestId: "retired-web-preview", webUpdate: candidate })).http, 409);
-      assert.equal((await suite.post({ action: "status", requestId: "retired-web-preview" })).http, 404);
-      assert.deepEqual(read(), prior); assert.deepEqual([...suite.pins], pins);
-      assert.deepEqual(suite.agents.get(sessionId).events, events);
-    }
-    await suite.post(start); assert.equal((await suite.settled(start.requestId)).status, "prepared");
-    assert.deepEqual(read(), prior);
-    await suite.post({ action: "apply", requestId: start.requestId });
-    const accepted = await suite.settled(start.requestId); assert.equal(accepted.status, "committed", JSON.stringify(accepted));
-    assert.equal(accepted.sessionId, sessionId); assert.equal(read().editionId, suite.nextId); assert.equal(suite.created.length, 1);
-    if (owned) assert.deepEqual(suite.agents.get(sessionId).events, events);
-  }
-});
-
-test("retired persisted Web intent cannot resume as a native confirmation", async t => {
-  const warnings = [];
-  const suite = await fixture(t, true, error => warnings.push(String(error))); suite.restart(false);
+test("Web preview freezes the installation device, prior edition and registration", async t => {
+  const suite = await fixture(t);
+  const match = { action: "installed-match", workspaceId: "host-library", instanceId: "host-instance" };
+  assert.deepEqual(await suite.post(match), { http: 200, pairingId: suite.installed.pairingId });
+  assert.match((await suite.post({ ...match, instanceId: "wrong" })).message, /another installation device/);
   await suite.post({ action: "start", kind: "new", requestId: "existing", installed: suite.installed, workspaceId: "workspace-1" });
   const { sessionId } = await suite.settled("existing");
-  const requestId = "retired-journal";
-  await suite.post({ action: "start", kind: "update", sourceId: sessionId, requestId, installed: { ...suite.installed, editionId: suite.nextId } });
-  assert.equal((await suite.settled(requestId)).status, "prepared");
-  const file = suite.journalPath(requestId), journal = JSON.parse(await readFile(file, "utf8"));
-  journal.intent.webUpdate = { workspaceId: "host-library", instanceId: "host-instance", priorEditionId: suite.installed.editionId };
-  journal.phase = "committing";
-  const raw = JSON.stringify(journal); await writeFile(file, raw);
+  const agent = suite.agents.get(sessionId);
+  const initial = agent.events.slice();
+  const start = { action: "start", kind: "update", requestId: "web-preview", sourceId: sessionId,
+    installed: { ...suite.installed, editionId: suite.nextId },
+    webUpdate: { workspaceId: "host-library", instanceId: "host-instance", priorEditionId: suite.installed.editionId } };
+  await suite.post({ ...start, requestId: "different-install", webUpdate: { ...start.webUpdate, instanceId: "wrong" } });
+  assert.match((await suite.settled("different-install")).message, /another installation device/);
+  await suite.post({ ...start, requestId: "changed-binding", webUpdate: { ...start.webUpdate, priorEditionId: "c".repeat(64) } });
+  assert.match((await suite.settled("changed-binding")).message, /原会话版本已改变/);
+  await suite.post(start);
+  assert.equal((await suite.settled(start.requestId)).snapshotId, suite.nextId);
+  assert.deepEqual(agent.events, initial);
+  assert.equal(suite.pins.size, 1);
+  suite.replaceRegistration();
   suite.restart(false);
-  const prior = structuredClone(suite.native.read(sessionId)), pins = [...suite.pins];
-  await suite.recover();
-  assert.equal(warnings.length, 1);
-  assert.equal((await suite.post({ action: "status", requestId })).http, 409);
-  assert.equal((await suite.post({ action: "apply", requestId })).http, 409);
-  assert.deepEqual(suite.native.read(sessionId), prior); assert.deepEqual([...suite.pins], pins);
-  assert.equal(await readFile(file, "utf8"), raw, "retired journal is not modified or replayed");
+  await suite.post({ action: "apply", requestId: start.requestId });
+  assert.match((await suite.settled(start.requestId)).message, /registration has changed/);
+  assert.deepEqual(agent.events, initial);
+  assert.equal(suite.pins.size, 1);
 });
 
-test("a prepared native confirmation cannot replace a binding that went away and back", async t => {
-  const suite = await fixture(t, true); suite.restart(false);
+test("a prepared Web confirmation cannot replace a binding that went away and back", async t => {
+  const suite = await fixture(t);
   await suite.post({ action: "start", kind: "new", requestId: "existing", installed: suite.installed, workspaceId: "workspace-1" });
   const { sessionId } = await suite.settled("existing");
   const next = { ...suite.installed, editionId: suite.nextId };
   const base = { action: "start", kind: "update", sourceId: sessionId, installed: next };
-  await suite.post({ ...base, requestId: "native-old-preview" });
-  assert.equal((await suite.settled("native-old-preview")).status, "prepared");
+  await suite.post({ ...base, requestId: "web-old-preview",
+    webUpdate: { workspaceId: "host-library", instanceId: "host-instance", priorEditionId: suite.installed.editionId } });
+  assert.equal((await suite.settled("web-old-preview")).status, "prepared");
   for (const [requestId, installed] of [["independent-update", next], ["return-to-old-edition", suite.installed]]) {
     await suite.post({ ...base, requestId, installed });
     assert.equal((await suite.settled(requestId)).status, "prepared");
     await suite.post({ action: "apply", requestId });
     assert.equal((await suite.settled(requestId)).sessionId, sessionId);
   }
-  const prior = structuredClone(suite.native.read(sessionId));
   const events = suite.agents.get(sessionId).events.slice();
-  await suite.post({ action: "apply", requestId: "native-old-preview" });
-  assert.equal((await suite.settled("native-old-preview")).status, "error");
-  assert.deepEqual(suite.native.read(sessionId), prior);
+  await suite.post({ action: "apply", requestId: "web-old-preview" });
+  assert.match((await suite.settled("web-old-preview")).message, /会话在准备期间已改变/);
   assert.deepEqual(suite.agents.get(sessionId).events, events);
   assert.equal(suite.pins.size, 1);
 });
@@ -694,78 +638,4 @@ test("batch recovery operations cannot overwrite a restored or archived conversa
   assert.equal((await suite.settled("restore")).status, "committed");
   assert.equal(agent.events.length, 3);
   assert.equal(agent.events.at(-1).data.snapshot.id, suite.nextId);
-});
-
-test("native owner journal resumes after durable selection without a second append or binding and reports exact operation receipt", async t => {
-  const suite = await fixture(t,true);
-  suite.restart(false);
-  const intent = { action: "start", kind: "new", requestId: "native-one", workspaceId: "workspace-1", installed: suite.installed };
-  suite.flushFailure(true);
-  await suite.post(intent);
-  assert.match((await suite.settled("native-one")).message, /disk busy/);
-  assert.equal(suite.created.length,1);
-  const id=suite.created[0];
-  assert.deepEqual(suite.archived,[id]);
-  assert.equal(suite.native.read(id),FIXED_ROLE_UNAVAILABLE);
-  assert.equal(suite.native.read(id,id).operationId,"native-one");
-  assert.equal(suite.agents.get(id).events.length,0);
-  const writes=()=>suite.stored.writes.filter(([name])=>name==="bindings").length;
-  assert.equal(writes(),1);
-  suite.restart(false);
-  suite.flushFailure(false);
-  await suite.post({action:"status",requestId:"native-one"});
-  const committed=await suite.settled("native-one");
-  assert.equal(committed.status,"committed");assert.equal(committed.sessionId,id);
-  assert.equal(typeof committed.targetRevision,"string");assert.equal(writes(),1);
-  assert.deepEqual(suite.archived,[]);assert.equal(suite.agents.get(id).events.length,0);
-  const rows=await suite.post({action:"summaries",sessionIds:[id,"missing"]});
-  assert.equal(rows.items[0].targetRevision,committed.targetRevision);
-  assert.equal(rows.items[0].status,"active");assert.equal(rows.items[1].status,"unavailable");
-  for(const bad of [[],[id,id],[id,"not valid"]]) assert.equal((await suite.post({action:"summaries",sessionIds:bad})).http,400);
-  async function update(op,editionId) {
-    await suite.post({action:"start",kind:"update",requestId:op,sourceId:id,installed:{...suite.installed,editionId}});
-    const preview=await suite.settled(op);assert.equal(preview.status,"prepared",JSON.stringify(preview));
-    await suite.post({action:"apply",requestId:op});
-    const done=await suite.settled(op);assert.equal(done.status,"committed",JSON.stringify(done));return done;
-  }
-  const second=await update("native-two",suite.nextId);
-  const third=await update("native-three",suite.installed.editionId);
-  assert.notEqual(second.targetRevision,committed.targetRevision);
-  assert.notEqual(third.targetRevision,committed.targetRevision);
-  assert.equal((await suite.post({action:"status",requestId:"native-one"})).http,409);
-  assert.equal((await suite.post({action:"status",requestId:"native-two"})).http,409);
-  assert.equal((await suite.post({action:"status",requestId:"native-three"})).targetRevision,third.targetRevision);
-  assert.equal(writes(),3);assert.equal(suite.created.length,1);assert.equal(suite.agents.get(id).events.length,0);
-});
-
-test("unavailable native candidates do not block reusable or new fixed sessions; direct unavailable selection stays closed", async t=>{
-  const suite=await fixture(t,true);suite.restart(false);
-  const start=requestId=>suite.post({action:"start",kind:"new",requestId,workspaceId:"workspace-1",installed:suite.installed});
-  await start("available-origin");
-  const first=await suite.settled("available-origin");
-  assert.equal(first.status,"committed");
-  const workspace=suite.workspaces[0], unavailable="closed-candidate",events=[];
-  await suite.native.reserve(unavailable,workspace.id,"unavailable-reservation",new AbortController().signal);
-  suite.agents.set(unavailable,{id:unavailable,status:"idle",cwd:workspace.path,events,session:{
-    id:unavailable,snapshotEvents:()=>events,readonlyView:()=>({header:{id:unavailable,cwd:workspace.path,createdAt:2,origin:"user"}})
-  }});
-  workspace.sessionIds.push(unavailable);
-  assert.equal(suite.native.read(unavailable),FIXED_ROLE_UNAVAILABLE);
-  await start("reuse-available");
-  const reused=await suite.settled("reuse-available");
-  assert.equal(reused.status,"committed",JSON.stringify(reused));
-  assert.equal(reused.sessionId,first.sessionId);
-  assert.equal(suite.created.length,1);
-  suite.agents.get(first.sessionId).events.push({type:"user/message",data:{text:"in use"}});
-  await start("no-reusable");
-  const fresh=await suite.settled("no-reusable");
-  assert.equal(fresh.status,"committed",JSON.stringify(fresh));
-  assert.notEqual(fresh.sessionId,first.sessionId);assert.notEqual(fresh.sessionId,unavailable);
-  assert.equal(suite.created.length,2);
-  const checked=await suite.post({action:"installed-check",sourceId:unavailable});
-  assert.equal(checked.http,409);
-  await suite.post({action:"start",kind:"update",sourceId:unavailable,requestId:"explicit-unavailable",installed:suite.installed});
-  assert.match((await suite.settled("explicit-unavailable")).message,/固定版本不可用/);
-  assert.equal(suite.native.read(unavailable),FIXED_ROLE_UNAVAILABLE);
-  assert.equal(events.length,0);
 });

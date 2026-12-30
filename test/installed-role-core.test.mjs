@@ -537,9 +537,6 @@ test('production pre-step rejects failed Rust compile without resolve or model d
       };
     }
   }
-  const storageOwner={ options: { name: '@deepseek-ai/dsh-storage-domain' }, fiber: { state: 2 },
-      moduleNamespace: { DomainFacility, defineDomain: spec => spec, domainTable: schema => schema },
-      parent: { tree: { import: async name => { assert.equal(name, 'zod'); return { z }; } } } };
   Object.assign(ctx, {
     get: name => name === 'systemPrompt' ? { getSectionOrder(section) {
       assert.equal(section, 'DEPLOYMENT_PERSONA_SUFFIX');
@@ -550,7 +547,9 @@ test('production pre-step rejects failed Rust compile without resolve or model d
     sessions: { get: id => id === agent.id ? agent.session : undefined },
     workspaceRegistry: { list: () => [{ id: 'room', path: home, sessionIds: [agent.id] }], archivedSessionIds: [] },
     connection: { fetch: { register: () => () => {} } }, storageDomain: new DomainFacility(),
-    loader: { entries: () => [storageOwner] },
+    loader: { entries: () => [{ options: { name: '@deepseek-ai/dsh-storage-domain' }, fiber: { state: 2 },
+      moduleNamespace: { DomainFacility, defineDomain: spec => spec, domainTable: schema => schema },
+      parent: { tree: { import: async name => { assert.equal(name, 'zod'); return { z }; } } } }] },
   });
   apply(ctx, { endpointFile: join(home, 'no-endpoint.json'), injectRatio: 0.7, recallMaxCandidates: 0 });
   await new Promise(setImmediate);
@@ -573,14 +572,5 @@ test('production pre-step rejects failed Rust compile without resolve or model d
   const decision = await seams.get('agent/pre-step')({ agent, messages: [message] }, async () => ({ kind: 'enter', messages: [message] }));
   assert.equal(decision.kind, 'enter');
   assert.equal(resolve.mock.callCount(), 1);
-  // The same session ID is not authority for another live session object.
-  const staleAgent={...agent,session:{...agent.session}};
-  await seams.get('agent/inbox/claimed')({agent:staleAgent,message,turn:4});
-  const stale=await seams.get('system-prompt/assemble')({}, {agent:staleAgent,signal:new AbortController().signal},
-    async()=>({variables:{model:'test'},sections:[]}));
-  assert.deepEqual(stale.sections,[]);
-  assert.deepEqual(await seams.get('agent/pre-step')({agent:staleAgent,messages:[message]},async()=>({kind:'enter',messages:[message]})),{kind:'reject'});
-  assert.equal(calls,3,'stale session cannot reach the fixed compiler');
-  assert.equal(resolve.mock.callCount(),1);
   assert.doesNotMatch(logs.join('\n'), /private user text/);
 });

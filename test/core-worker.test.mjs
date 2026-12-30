@@ -102,9 +102,4 @@ test("prompt and preset expand locally and reject malformed input", async (t) =>
     { kind: "examples", text: "没有说话者的示例" } ], character: "Ada", user: "User" });
   assert.deepEqual(unparsed.unparsed, [0]);
   await assert.rejects(worker.prompt({ texts: ["x".repeat(24_001)] }), /exceeds limit/);
-  assert.deepEqual((await worker.prompt({ texts: ["Ada Ada"], rule: { pattern: "Ada", flags: "g", replacement: "Keeper" } })).texts, ["Keeper Keeper"]);
-  const bounded = new InjectionCoreWorker({ endpoint: () => null, timeoutMs: 1 });
-  t.after(() => bounded.reset());
-  await assert.rejects(bounded.prompt({ texts: ["Ada"], rule: { pattern: "Ada", flags: "g", replacement: "Keeper" } }), /timed out/);
-  assert.deepEqual((await worker.prompt({ texts: ["Ada"], rule: { pattern: "Ada", flags: "g", replacement: "Keeper" } })).texts, ["Keeper"]);
 });

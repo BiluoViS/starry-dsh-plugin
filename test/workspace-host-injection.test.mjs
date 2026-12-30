@@ -6,15 +6,14 @@ import { createHash, randomUUID } from "node:crypto";
 import { mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { checkFixedTestSource } from "../scripts/verify-release-inputs.mjs";
+import { fileURLToPath } from "node:url";
 import { createInterface } from "node:readline";
 import { withEmptyOwnerDomain } from "./gateway-owner-fixture.mjs";
 
 import { apply } from "../lib/dsh/index.js";
 
 const hostBinary = process.env.STARRY_WORKSPACE_HOST_TEST_EXECUTABLE;
-const mainRepo = hostBinary ? checkFixedTestSource("Workspace Host fixture", process.env.STARRY_WORKSPACE_HOST_TEST_SOURCE,
-  process.env.STARRY_WORKSPACE_HOST_TEST_REVISION, ["lib/core/model_catalog/models_dev_upstream_full.json", "assets/identity"]) : undefined;
+const mainRepo = process.env.STARRY_WORKSPACE_HOST_TEST_SOURCE ?? fileURLToPath(new URL("../../starry/", import.meta.url));
 function canonical(value) {
   if (Array.isArray(value)) return value.map(canonical);
   if (value && typeof value === "object") {
@@ -24,7 +23,7 @@ function canonical(value) {
 }
 
 test("current Workspace Host feeds production seams and applies binding changes next step", {
-  skip: hostBinary ? false : "Requires explicit AOT Workspace Host executable, Rust runtime and fixed App source/revision",
+  skip: hostBinary ? false : "Requires current AOT Workspace Host and Rust runtime",
   timeout: 30_000,
 }, async (t) => {
   const scratch = mkdtempSync(join(tmpdir(), "starry-host-plugin-"));

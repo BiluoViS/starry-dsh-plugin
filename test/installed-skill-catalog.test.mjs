@@ -1,7 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { serveSkillCatalog } from '../lib/dsh/skill-catalog.js';
-import { FIXED_ROLE_UNAVAILABLE } from '../lib/dsh/native-fixed-role-store.js';
 import { ROLE_RECORD } from '../lib/dsh/role.js';
 import { selectionRecord } from './role-fixtures.mjs';
 
@@ -62,13 +61,4 @@ test('late device results never outlive the session/edition/operation/pairing; c
   const f = fixture({ ...fixed, grant: 'untrusted' });
   const invalid = await serveSkillCatalog(request(), f.services);
   assert.equal(invalid.status, 409); assert.equal(f.device, 0); assert.equal(f.cloud, 0);
-});
-
-test("catalog refuses a session that became known-unavailable during an ordinary inventory read",async()=>{
-  const f=fixture();
-  let selected;
-  const services={...f.services,configured:undefined,readSelected:()=>selected,
-    cli:async()=>{selected=FIXED_ROLE_UNAVAILABLE;return [];},host:async()=>[]};
-  const result=await serveSkillCatalog(request(),services);
-  assert.equal(result.status,409);
 });

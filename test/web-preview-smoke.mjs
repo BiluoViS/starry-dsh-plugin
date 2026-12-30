@@ -4,13 +4,12 @@ import { spawn } from "node:child_process";
 import { mkdtemp, readFile, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
-import { checkFixedTestSource } from "../scripts/verify-release-inputs.mjs";
+import { fileURLToPath } from "node:url";
 import { OFFICIAL_WEB, WebReleaseCache } from "../lib/dsh/web-release.js";
 import { WebPreview } from "../lib/dsh/web-preview.js";
 
 const [artifact, output] = process.argv.slice(2);
 assert.ok(artifact && output, "Usage: node test/web-preview-smoke.mjs RELEASE_DIRECTORY BROWSER_OUTPUT_DIRECTORY");
-const mainRepo = checkFixedTestSource("Web preview smoke", process.env.STARRY_WEB_PERF_SOURCE, process.env.STARRY_WEB_PERF_REVISION, ["tools/web_performance.mjs"]);
 const directory = await mkdtemp(join(tmpdir(), "starry-web-preview-smoke-"));
 const pagesSource = await readFile(join(artifact, "_worker.js"), "utf8");
 const { default: pages } = await import(`data:text/javascript;base64,${Buffer.from(pagesSource).toString("base64")}`);
@@ -41,7 +40,7 @@ try {
   assert.equal(response.status, 200);
   const { url } = await response.json();
   assert.equal((await cache.current()).id, prepared.id);
-  const probe = join(mainRepo, "tools/web_performance.mjs");
+  const probe = fileURLToPath(new URL("../../starry/tools/web_performance.mjs", import.meta.url));
   await new Promise((accept, reject) => {
     const child = spawn(process.execPath, [probe, url, resolve(output), "1", "1000", "0"], {
       stdio: "inherit",

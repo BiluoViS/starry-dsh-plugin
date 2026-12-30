@@ -2,7 +2,6 @@ import { createHash } from "node:crypto";
 import { request } from "node:http";
 import type { ResolveInjectionsRequest } from "../client/index.js";
 import { fixedCompileBody, fixedCompileResult, FixedCompileError, type FixedCompileInput } from "./fixed-compile.js";
-import { PromptOutputLimitError } from "./local-prompt-limits.js";
 import { validateSnapshotResolveResult, type SnapshotResolveResult, type WorldInfoContext } from "./core-worker.js";
 
 const digest = /^[a-f0-9]{64}(?![\s\S])/;
@@ -302,7 +301,7 @@ export class WorkspaceEditionReader {
       return fixedCompileResult(response, input.blocks);
     } catch (error) {
       signal?.throwIfAborted();
-      if (error instanceof FixedCompileError || error instanceof EditionGrantRejected || error instanceof PromptOutputLimitError) throw error;
+      if (error instanceof FixedCompileError || error instanceof EditionGrantRejected) throw error;
       if (error instanceof Error) {
         if (error.message === "native_unavailable") throw new FixedCompileError("本机 Rust 编译组件不可用，请检查组件版本并重启 Workspace Host");
         if (error.message === "request_timeout") throw new FixedCompileError("本机 Rust 编译超时，请稍后重试");

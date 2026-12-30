@@ -140,7 +140,7 @@ test('paired installation checks exact status, authority, receipt, independent r
   }, async () => config);
   t.after(() => runtime.dispose());
   const signal = new AbortController().signal;
-  const { pairingId } = await runtime.pairViaAuthorization({ ...config, workspaceRoot: process.cwd() }, 'test-one-time', signal, async record => { entry=record; });
+  const { pairingId } = await runtime.pair({ ...config, workspaceRoot: process.cwd() }, 'test-one-time');
   const target = await runtime.installTarget(signal);
   assert.deepEqual(target, { pairingId, clientId: registration.clientId });
   const run = () => runtime.ensureCharacter({ pairingId, editionId: edition }, target.clientId, '1001', 'c'.repeat(64), signal);
@@ -186,7 +186,7 @@ test('cold runtime resumes registration and refreshes expired grants without rep
   let located = config;
   const locate = async () => located;
   const first = new DeviceRoleRuntime('dsh-profile', credentials, locate);
-  const { pairingId } = await first.pairViaAuthorization(binding, 'test-one-time', new AbortController().signal, async record => { entries.set(first.credentialKey,record); });
+  const { pairingId } = await first.pair(binding, 'test-one-time');
   const stored = entries.get(first.credentialKey);
   assert.deepEqual(stored.payload, { schemaVersion: 1, host: binding, ...registration });
   first.dispose();

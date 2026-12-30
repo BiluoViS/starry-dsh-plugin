@@ -1,10 +1,9 @@
 import assert from 'node:assert/strict';
 import { existsSync, readFileSync, realpathSync } from 'node:fs';
 import { execFileSync } from 'node:child_process';
-import { dirname, isAbsolute, resolve } from 'node:path';
+import { resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { releaseInputs as pins } from '../lib/dsh/release-inputs.js';
-export { checkWorkspaceCli } from '../lib/dsh/cli-runtime.js';
 import ts from 'typescript';
 
 const read = name => readFileSync(new URL('../' + name, import.meta.url), 'utf8');
@@ -40,27 +39,10 @@ export function parseWorkspaceReleaseLock(text) {
 }
 
 export function readWorkspaceGit(repo) {
-  assert.ok(existsSync(resolve(repo, '.git')), 'Missing repository: '+repo);
+  assert.ok(existsSync(resolve(repo, '.git')), 'Missing sibling repository');
   const git = (...args) => execFileSync('git', ['--no-optional-locks', '-C', repo, ...args], { encoding: 'utf8' }).trim();
-  assert.equal(realpathSync(git('rev-parse', '--show-toplevel')), realpathSync(repo), 'Not the expected Git worktree: '+repo);
+  assert.equal(realpathSync(git('rev-parse', '--show-toplevel')), realpathSync(repo), 'Not the expected sibling Git worktree');
   return { head: git('rev-parse', '--verify', 'HEAD'), status: git('status', '--porcelain=v1', '--untracked-files=all') };
-}
-
-// Integration fixtures must name their own exact clean producer; an opt-in
-// missing either the checkout or its revision fails before touching a repo.
-export function checkFixedTestSource(label, root, expectedRevision, files) {
-  assert.ok(typeof root === 'string' && isAbsolute(root), `${label} requires an explicit absolute producer source directory`);
-  assert.ok(typeof expectedRevision === 'string' && revision.test(expectedRevision), `${label} requires an explicit 40-hex producer revision`);
-  const canonical = realpathSync(root), actual = readWorkspaceGit(canonical);
-  assert.equal(actual.head, expectedRevision, `${label} producer revision differs`);
-  assert.equal(actual.status, '', `${label} has dirty producer input`);
-  for (const file of files) {
-    assert.ok(typeof file === 'string' && !isAbsolute(file) && !file.split(/[\\/]/).some(part => !part || part === '.' || part === '..'), 'Invalid required producer path');
-    assert.ok(existsSync(resolve(canonical, file)), `${label} missing required producer path: ${file}`);
-    const tracked = execFileSync('git', ['--no-optional-locks', '-C', canonical, 'ls-tree', 'HEAD', '--', file], { encoding: 'utf8' }).trim();
-    assert.ok(tracked, `${label} required producer path is not in the fixed revision: ${file}`);
-  }
-  return canonical;
 }
 
 export function checkWorkspaceSources(lock, inspect) {
@@ -87,6 +69,12 @@ export function checkPublishedCliSource(sourceRevisions = pins.sourceRevisions, 
   checkSourceProjection(sourceRevisions);
   assert.equal(publishedRevision, sourceRevisions['starry-cli'],
     'Published CLI commit differs from candidate source; matching real release artifact required');
+}
+
+export function checkWorkspaceCli(version) {
+  assert.equal(version.deviceHostDiscovery, 1, 'CLI discovery capability missing');
+  assert.equal(version.workspaceHostLayout, 2, 'CLI lacks Workspace layout 2 support');
+  assert.equal(version.workspaceCompilerReceiptAbi, 1, 'CLI lacks compiler receipt ABI 1 support');
 }
 
 export function checkPlugin(pkg, lock) {
@@ -116,52 +104,18 @@ export function checkDartPackageGraph(files) {
   }
 }
 
-// The ordinary formal checkout has the canonical sibling "starry". Isolated
-// rebuilding may deliberately use a different name (starry-terminal). Never
-// substitute a different App tree when an explicit root is missing or invalid.
-export function parseReleaseArgs(args, defaultAppRoot = fileURLToPath(new URL('../../starry/', import.meta.url))) {
-  let workspace = false, release = false, appRoot;
-  for (let i = 0; i < args.length; i++) {
-    const arg = args[i];
-    if (arg === '--workspace' && !workspace) workspace = true;
-    else if (arg === '--release' && !release) release = true;
-    else if (arg === '--app-root' && appRoot === undefined) {
-      appRoot = args[++i];
-      assert.ok(typeof appRoot === 'string' && isAbsolute(appRoot), '--app-root must be an absolute Git worktree path');
-    } else throw new Error('Unknown or duplicate release argument: '+arg);
-  }
-  assert.ok(workspace || appRoot === undefined, '--app-root requires --workspace');
-  return { workspace, release, appRoot: resolve(appRoot ?? defaultAppRoot) };
-}
-
-export function checkWorkspace(appRoot) {
-  const root = realpathSync(appRoot);
-  const app = readWorkspaceGit(root);
-  const appPath = file => resolve(root, file);
-  const readApp = file => readFileSync(appPath(file), 'utf8');
-  const sibling = name => resolve(dirname(root), name);
-  const workspaceLock = parseWorkspaceReleaseLock(readApp('tools/release-sources-v1.json'));
-  checkWorkspaceSources(workspaceLock, name => readWorkspaceGit(sibling(name)));
-  assert.equal(app.status, '', 'Dirty App workspace input: '+root);
-  const files = Object.fromEntries([
-    ...['pubspec.yaml', 'pubspec.lock'].map(file => [appPath(file), readApp(file)]),
-    ...['starry_domain_entities', 'starry_character_card_codec', 'starry_injection_service', 'starry_ui']
-      .map(name => resolve(sibling(name), 'pubspec.yaml')).map(path => [path, readFileSync(path, 'utf8')]),
-  ]);
-  checkDartPackageGraph(files);
-  checkHost(readApp('rust/crates/starry-runtime-core/Cargo.toml'), readApp('rust/Cargo.lock'),
-    JSON.parse(readApp('rust/prompt-compiler-source.json')), JSON.parse(readApp('docs/contracts/workspace-components-v1.json')));
-}
-
 if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
-  const args = parseReleaseArgs(process.argv.slice(2));
-  // A candidate source cannot be signed as an already-published executable.
-  // This is deliberately before package checks and every network/archive step.
-  if (args.release) checkPublishedCliSource();
-  if (args.workspace) {
-    console.log('Verifying App workspace: '+args.appRoot);
-    checkWorkspace(args.appRoot);
-  }
   checkPlugin(json('package.json'), json('package-lock.json'));
+  if (process.argv.includes('--workspace')) {
+    const workspaceLock = parseWorkspaceReleaseLock(read('../starry/tools/release-sources-v1.json'));
+    checkWorkspaceSources(workspaceLock, name => readWorkspaceGit(fileURLToPath(new URL(`../../${name}/`, import.meta.url))));
+    const paths = ['starry', 'starry_domain_entities', 'starry_character_card_codec', 'starry_injection_service', 'starry_ui']
+      .flatMap(repo => (repo === 'starry' ? ['pubspec.yaml', 'pubspec.lock'] : ['pubspec.yaml'])
+        .map(file => `../${repo}/${file}`));
+    checkDartPackageGraph(Object.fromEntries(paths.map(path => [path, read(path)])));
+    checkHost(read('../starry/rust/crates/starry-runtime-core/Cargo.toml'), read('../starry/rust/Cargo.lock'),
+      json('../starry/rust/prompt-compiler-source.json'), json('../starry/docs/contracts/workspace-components-v1.json'));
+  }
+  if (process.argv.includes('--release')) checkPublishedCliSource();
   console.log(`Verified plugin ${pins.plugin}, peers ${pins.host}, CLI ${pins.cli}`);
 }

@@ -6,7 +6,7 @@
 
 Pair the local library in the plugin authorization screen. Match the registration ID in the DSH character picker with the entry in Starry's device settings. The library owner enables reference maintenance and, for automatic installation, authorizes installation for the same signed-in account. Installation permission lasts only for the current Host process and account session.
 
-In the official Starry panel, select a character in Square or My Library, click **Open in DSH**, and confirm once. Starry acquires and installs the edition as needed, then opens the conversation without sending a message. You can also select an installed character and workspace in the sidebar and check the full `edition_id` from the CLI. Changing the edition of an existing conversation is available only in the native DSH sidebar, not the embedded Web page. Enter pairing credentials only in the authorization screen.
+In the official Starry panel, select a character in Square or My Library, click **Open in DSH**, and confirm once. Starry acquires and installs the edition as needed, then opens the conversation without sending a message. You can also select an installed character and workspace in the sidebar and check the full `edition_id` from the CLI. Enter pairing credentials only in the authorization screen.
 
 The Starry plugin lets [DeepSeek Harness](https://github.com/deepseek-ai/deepseek-harness) start a chat from a character version installed in a paired local library. It loads the character’s settings, matches worldbook entries, and makes the character’s linked Skills available in the chat. Use the [Starry](https://dustarry.com) panel to browse and save resources.
 
@@ -29,7 +29,7 @@ On a machine with Harness installed, substitute the absolute path to the generat
 dsh plugin --profile web add "/path/to/starry-dsh-plugin-VERSION.tgz"
 ```
 
-Restart Harness. The packaged plugin runs without a Dart toolchain. Ordinary workspace injection uses the running Starry service. Installed-role sessions instead read and compile through the paired Workspace Host and never fall back to an unrelated service. You can still sign in to Starry in the sidebar to browse and save resources. Local character chats use the separate pairing flow below.
+Restart Harness. The packaged plugin runs without a Dart toolchain. Snapshot resolution asks the running Starry service, so local character chats need that service available. You can still sign in to Starry in the sidebar to browse and save resources. Local character chats use the separate pairing flow below.
 
 ## Use a local character without opening Starry Web
 
@@ -46,17 +46,16 @@ If a character cannot run, use “检查当前版本” (Check current version) 
 
 ## Development
 
-Build the TypeScript and generated browser module, then run focused tests for the affected change:
+Build and test with Node.js only:
 
 ```sh
 npm run build
-npm run verify:browser
-node --test test/core-worker.test.mjs
+npm test
 ```
 
-Use `npm test` when the complete local suite is necessary. Ordinary tests do not opt in to Dart. A real injection-service run explicitly sets `STARRY_TEST_DART`, absolute `STARRY_SERVICE_DIR`, and exact `STARRY_SERVICE_REVISION`. The optional AOT Workspace Host test requires `STARRY_WORKSPACE_HOST_TEST_EXECUTABLE`, `STARRY_WORKSPACE_HOST_TEST_SOURCE`, and `STARRY_WORKSPACE_HOST_TEST_REVISION`; the Web preview smoke explicitly sets `STARRY_WEB_PERF_SOURCE` and `STARRY_WEB_PERF_REVISION`. All producer checkouts must be clean and match the exact Git revision; there is no fallback to an unrelated checkout. A skipped integration is not a pass.
+The test suite does not set `STARRY_TEST_DART` and does not compile or execute Dart. Snapshot resolution is covered through a local `/v1/core` fixture; the real resolver belongs to the injection service. Set `STARRY_TEST_DART` and `STARRY_SERVICE_DIR` only when you intentionally want the optional end-to-end run against a locally checked-out service.
 
-Use `npm run verify:candidate -- --app-root ABS_APP_GIT_ROOT` after the candidate App source lock and all referenced producers are ready. `npm pack` enforces real stock package members and the matching published CLI revision before distribution. A local snapshot or offline dry run is not a published artifact and does not certify a real stock Host.
+`npm pack` checks the pinned CLI release for the current platform in a temporary install directory.
 
 ## License
 

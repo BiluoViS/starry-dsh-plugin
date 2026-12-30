@@ -2,7 +2,8 @@ import assert from "node:assert/strict";
 import { mkdtemp, readFile, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { CLI_RELEASE, checkWorkspaceCli, cliInstallRoot, ensureVerifiedCli, runCli } from "../lib/dsh/cli-runtime.js";
+import { checkWorkspaceCli } from "./verify-release-inputs.mjs";
+import { CLI_RELEASE, cliInstallRoot, ensureVerifiedCli, runCli } from "../lib/dsh/cli-runtime.js";
 
 const home = await mkdtemp(join(tmpdir(), "starry-cli-release-check-"));
 // Use the real installer and published archive with no existing CLI/config override.

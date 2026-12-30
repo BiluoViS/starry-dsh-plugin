@@ -679,12 +679,12 @@ export function apply(ctx: Context, config: Config) {
     if (!deviceRuntime) throw new Error("本机角色服务尚未就绪");
     return deviceRuntime;
   };
-  let nativeRoleState: { bindings:ReturnType<typeof nativeFixedRoleStore>; current:()=>boolean }|undefined;
+  let nativeRoleState: ReturnType<typeof nativeFixedRoleStore>|undefined;
   const runtimeRole=(session:BindableSession,id:string):unknown=>{
     const history=lastRoleRecord(session);
     const store=nativeRoleState;
-    if(!store || !store.current()) return FIXED_ROLE_UNAVAILABLE;
-    const owned=store.bindings.readForSession(session,id);
+    if(!store) return FIXED_ROLE_UNAVAILABLE;
+    const owned=store.read(id);
     if(owned!==undefined) return owned;
     // Historical records are useful for replay and explicit migration; not a
     // current live binding or permission to fall through to the Gateway.
@@ -705,34 +705,24 @@ export function apply(ctx: Context, config: Config) {
     const lifecycle=new AbortController();
     let operations:RoleOperations|undefined;
     let stored:Awaited<ReturnType<typeof openStarryFixedRoleStore>>|undefined;
-    let ownerState:typeof nativeRoleState;
-    let currentOwner=()=>false;
+    let ownerState:ReturnType<typeof nativeFixedRoleStore>|undefined;
     operationCtx.effect(()=>mount.connection.fetch.register({path:ROLE_OPERATIONS_ROUTE,methods:["POST"],requestBody:"buffered",
-      fetch:request=>(currentOwner()?operations?.serve(request):undefined)??Promise.resolve(Response.json({message:"固定版本服务未就绪"},{status:503}))}));
+      fetch:request=>operations?.serve(request)??Promise.resolve(Response.json({message:"固定版本服务未就绪"},{status:503}))}));
     operationCtx.effect(()=>()=>{lifecycle.abort();operations?.dispose();if(nativeRoleState===ownerState) nativeRoleState=undefined;
       return stored?.close();});
     void (async ()=>{
-      const select=()=>{
-        const rows=[...mount.loader.entries()].filter(row=>row.options?.name==="@deepseek-ai/dsh-storage-domain"&&row.fiber?.state===2);
-        return rows.length===1 ? rows[0] : undefined;
-      };
-      const owner=select();
+      const rows=[...mount.loader.entries()].filter(row=>row.options?.name==="@deepseek-ai/dsh-storage-domain"&&row.fiber?.state===2);
+      const owner=rows.length===1 ? rows[0] : undefined;
       const api=owner?.moduleNamespace as StorageDomainExports&{DomainFacility?:Function}|undefined;
       if(!owner?.parent || !api || typeof api.DomainFacility!=="function" || !(mount.storageDomain instanceof api.DomainFacility) ||
           typeof api.defineDomain!=="function" || typeof api.domainTable!=="function") throw new Error("owner storage domain unavailable");
-      const tree=owner.parent.tree,fiber=owner.fiber,facility=mount.storageDomain;
-      currentOwner=()=>{
-        try {return !lifecycle.signal.aborted && select()===owner && owner.fiber===fiber &&
-          owner.parent?.tree===tree && owner.moduleNamespace===api && mount.storageDomain===facility;}
-        catch {return false;}
-      };
-      const zod=await tree.import("zod") as {z:Parameters<typeof openStarryFixedRoleStore>[2]};
-      if(!currentOwner()) return;
-      const store=await openStarryFixedRoleStore(facility,api,zod.z);
-      if(!currentOwner()) {await store.close();return;}
+      const zod=await owner.parent.tree.import("zod") as {z:Parameters<typeof openStarryFixedRoleStore>[2]};
+      if(lifecycle.signal.aborted) return;
+      const store=await openStarryFixedRoleStore(mount.storageDomain,api,zod.z);
+      if(lifecycle.signal.aborted) {await store.close();return;}
       stored=store;
-      const bindings=nativeFixedRoleStore(profilePath,mount,store,lifecycle.signal,currentOwner);
-      ownerState={bindings,current:currentOwner}; nativeRoleState=ownerState;
+      const bindings=nativeFixedRoleStore(profilePath,mount,store,lifecycle.signal);
+      ownerState=bindings; nativeRoleState=bindings;
       operations=new RoleOperations(mount.dshHomePath(),profilePath,mount,undefined,
         error=>adapter.logger.warn(`starry: role operation: ${message(error)}`),undefined,undefined,{
           list:(after,signal)=>requireDeviceRuntime().list(after,signal),
@@ -742,16 +732,9 @@ export function apply(ctx: Context, config: Config) {
           prepare:async(selection,id,signal)=>(await requireDeviceRuntime().prepare(selection.editionId,id,signal,selection.pairingId)).role,
           confirm:(role,signal)=>requireDeviceRuntime().confirmReference(role,signal),
           referenceOwner:(role,signal)=>requireDeviceRuntime().referenceOwner(role,signal),
+          matchInstallDevice:(device,signal,pairing)=>requireDeviceRuntime().matchInstallDevice(device,signal,pairing),
           maintainReference:(role,client,key,action,signal)=>requireDeviceRuntime().maintainReference(role,client,key,action,signal),
-          commit:(agent,role,signal,guard,parked)=>{
-            const config=conversationConfig,runtime=requireDeviceRuntime();
-            if(!config) throw new Error("本地会话配置尚未就绪");
-            return bindings.commit(role,agent.id,runtime,signal,guard,()=>{
-              if(conversationConfig!==config || deviceRuntime!==runtime || !currentOwner())
-                throw new Error("本地会话配置所有者已变化");
-              config.initialize(role,agent.id);
-            },parked?agent.id:undefined);
-          },
+          commit:(agent,role,signal,guard,parked)=>bindings.commit(role,agent.id,requireDeviceRuntime(),signal,guard,parked?agent.id:undefined),
           owned:{
             read:(id,header,op)=>op?bindings.intended(id,op,header):bindings.read(id,undefined,header),
             reserve:bindings.reserve,
@@ -921,7 +904,8 @@ export function apply(ctx: Context, config: Config) {
     const { credentials, authorization } = pairingCtx as unknown as {
       credentials: DeviceCredentials; authorization: WorkspaceAuthorizationHost;
     };
-    if (typeof credentials.readRecord !== "function" || typeof credentials.deleteRecord !== "function") return;
+    if (typeof credentials.readRecord !== "function" || typeof credentials.modifyRecord !== "function" ||
+        typeof credentials.deleteRecord !== "function") return;
     const runtime = new DeviceRoleRuntime(profilePath, credentials);
     deviceRuntime = runtime;
     (pairingCtx.on as AdapterCtx["on"])("credentials/record-updated", (key: string) => runtime.credentialUpdated(key));

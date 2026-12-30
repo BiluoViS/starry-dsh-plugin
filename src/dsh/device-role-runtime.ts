@@ -19,6 +19,7 @@ type CredentialRecord = Grant | { kind: "api-key" };
 /** Structural subset of the DSH credentials record service (not environment fallback refs). */
 export interface DeviceCredentials {
   readRecord(key: string): Promise<CredentialRecord | undefined>;
+  modifyRecord(key: string, modify: (prior: CredentialRecord | undefined) => Promise<Grant>): Promise<unknown>;
   deleteRecord(key: string): Promise<unknown>;
 }
 export interface InstalledRoleReference {
@@ -114,8 +115,23 @@ export class DeviceRoleRuntime {
     return address;
   }
 
-  pairViaAuthorization(host: EditionHostBinding, ticket: string, signal: AbortSignal,
+  async pair(host: EditionHostBinding, ticket: string, signal?: AbortSignal): Promise<{ pairingId: string }> {
+    // Keep the in-process storage adapter; native authorization supplies its own commit.
+    return this.finishPairing(host, ticket, signal, async (record, current) => {
+      await this.#credentials.modifyRecord(this.credentialKey, async () => {
+        current.throwIfAborted();
+        return record;
+      });
+    });
+  }
+
+  async pairViaAuthorization(host: EditionHostBinding, ticket: string, signal: AbortSignal,
     commit: (record: DevicePairingGrant) => Promise<void>): Promise<{ pairingId: string }> {
+    return this.finishPairing(host, ticket, signal, commit);
+  }
+
+  private finishPairing(host: EditionHostBinding, ticket: string, signal: AbortSignal | undefined,
+    commit: (record: DevicePairingGrant, current: AbortSignal) => Promise<void>): Promise<{ pairingId: string }> {
     // Called only by an explicit owner action; each ticket is consumed once.
     return this.serialize(async () => {
       const current = this.signal(signal);
@@ -125,7 +141,7 @@ export class DeviceRoleRuntime {
       const reader = new WorkspaceEditionReader(address, grant);
       await reader.assertRead(current);
       current.throwIfAborted();
-      await commit({ kind: "grant", payload: { schemaVersion: 1, host: identity, clientId, credential } });
+      await commit({ kind: "grant", payload: { schemaVersion: 1, host: identity, clientId, credential } }, current);
       // A successful host commit may itself emit a credential-update event
       // that aborts this runtime signal. Persistence has already succeeded.
       this.credentialUpdated(this.credentialKey);
@@ -252,6 +268,14 @@ export class DeviceRoleRuntime {
 
   async referenceOwner(role: InstalledRoleReference, parent: AbortSignal): Promise<string> {
     return (await this.credential(this.signal(parent), role.pairingId)).clientId;
+  }
+
+  async matchInstallDevice(device: { workspaceId: string; instanceId: string }, parent: AbortSignal, pairingId?: string) {
+    const selected = await this.credential(this.signal(parent), pairingId);
+    if (selected.identity.workspaceId !== device.workspaceId || selected.identity.instanceId !== device.instanceId) {
+      throw new Error("网页安装的设备与原会话配对的设备不符");
+    }
+    return { pairingId: selected.pairingId, clientId: selected.clientId };
   }
 
   async maintainReference(role: InstalledRoleReference, clientId: string, referenceKey: string,

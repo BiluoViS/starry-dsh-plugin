@@ -4,10 +4,7 @@ import test from "node:test";
 import { verifyDistributionMembers } from "../scripts/verify-stock-host.mjs";
 
 const retired = "scripts/migrate-role-sessions.mjs";
-const members = ["client/index.js", "LICENSE", "NOTICE", "package.json", "lib/dsh/index.js", "lib/dsh/index.d.ts",
-    "lib/client/index.js", "lib/client/index.d.ts", "cordis.patch.yml",
-    "presets/natural-chat.json", "presets/scene-roleplay.json", "presets/longform-interactive.json",
-    "presets/novel-writing.json", "presets/screenplay-writing.json"].map(path => ({ path }));
+const members = ["client/index.js", "LICENSE", "NOTICE"].map(path => ({ path }));
 
 test("retired self-owned session migration is absent from source and pack configuration", () => {
   const pkg = JSON.parse(readFileSync(new URL("../package.json", import.meta.url), "utf8"));

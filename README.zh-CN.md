@@ -6,7 +6,7 @@
 
 在插件授权页配对本机资料库。打开 DSH 角色选择器核对登记 ID，由本机所有者在 Starry 设置的「DSH 固定版授权」中开启引用维护；若要自动安装，还需为同一登录账号开启角色安装。安装授权仅在当前 Host 进程和账号会话有效。
 
-在 DSH 官方 Starry 面板的「广场 / 我的」选择角色，点击「在 DSH 内打开」并确认一次。系统按需获取、安装并打开对应固定版会话，不自动发送消息。也可在侧栏手动选择本机已安装角色和工作区，粘贴 CLI 返回的完整 `edition_id` 核对同名版本。只在授权页输入配对凭证。已有会话换版仅使用原生 DSH 侧栏，不由内嵌网页操作。
+在 DSH 官方 Starry 面板的「广场 / 我的」选择角色，点击「在 DSH 内打开」并确认一次。系统按需获取、安装并打开对应固定版会话，不自动发送消息。也可在侧栏手动选择本机已安装角色和工作区，粘贴 CLI 返回的完整 `edition_id` 核对同名版本。只在授权页输入配对凭证。
 
 在 [DeepSeek Harness](https://github.com/deepseek-ai/deepseek-harness) 中，可从已配对资料库选择已安装的角色版本发起对话。插件会载入角色设定、匹配相关世界书条目，并提供角色绑定的 Skill。侧栏的 [Starry](https://dustarry.com) 网页用于浏览和保存资源。
 
@@ -29,7 +29,7 @@ npm pack
 dsh plugin --profile web add "/path/to/starry-dsh-plugin-VERSION.tgz"
 ```
 
-重启 Harness。安装已打包的插件无需 Dart 工具链。普通工作区注入使用运行中的 Starry 服务；安装版角色由配对 Workspace Host 读取和编译，不回退其他服务。侧栏的 Starry 网页仍可登录、浏览和保存资源；本机角色对话使用下面的独立配对流程。
+重启 Harness。安装已打包的插件无需 Dart 工具链。快照解析会请求运行中的 Starry 服务，因此本机角色对话需要该服务可用。侧栏的 Starry 网页仍可登录、浏览和保存资源；本机角色对话使用下面的独立配对流程。
 
 ## 不打开 Starry 网页，使用本机角色
 
@@ -46,17 +46,16 @@ macOS/Linux 需要同批兼容的 [Starry CLI](https://github.com/BiluoViS/starr
 
 ## 开发
 
-构建 TypeScript 和唯一浏览器生成物，并优先运行受影响的定向测试：
+只用 Node.js 构建和测试：
 
 ```sh
 npm run build
-npm run verify:browser
-node --test test/core-worker.test.mjs
+npm test
 ```
 
-确需完整本地套件时使用 `npm test`。普通测试不启用 Dart 实测；如需真实注入服务，显式设置 `STARRY_TEST_DART`、绝对 `STARRY_SERVICE_DIR` 与精确 `STARRY_SERVICE_REVISION`。可选 AOT Workspace Host 测试须明确 `STARRY_WORKSPACE_HOST_TEST_EXECUTABLE`、`STARRY_WORKSPACE_HOST_TEST_SOURCE`、`STARRY_WORKSPACE_HOST_TEST_REVISION`；Web preview smoke 须明确 `STARRY_WEB_PERF_SOURCE` 与 `STARRY_WEB_PERF_REVISION`。每个生产者必须是干净 Git 根且匹配指定修订，不隐式切换其他检出；跳过不等于验收。
+测试不设置 `STARRY_TEST_DART`，也不编译或执行 Dart。快照解析由本地 `/v1/core` 夹具覆盖；真实解析器属于注入服务。只有明确要对本地检出的服务跑可选端到端时，才设置 `STARRY_TEST_DART` 与 `STARRY_SERVICE_DIR`。
 
-候选 App 发布源锁与关联仓准备好后，用 `npm run verify:candidate -- --app-root ABS_APP_GIT_ROOT` 检查实际来源。`npm pack` 正式分发必须通过 stock 成员门禁并匹配真实已发行 CLI 提交；本地候选或离线 dry-run 不代表已经发布或实际官方宿主通过。
+`npm pack` 随后在临时目录验证当前平台的固定 CLI 发行包。
 
 ## 许可证
 

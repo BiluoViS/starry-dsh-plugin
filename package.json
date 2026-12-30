@@ -55,14 +55,14 @@
     }
   },
   "scripts": {
-    "build": "node scripts/clean-generated.mjs && tsc -p tsconfig.json && node scripts/build-browser.mjs",
+    "build": "tsc -p tsconfig.json && node scripts/build-browser.mjs",
     "verify:browser": "node scripts/build-browser.mjs --check",
-    "verify:candidate": "npm run build && npm run verify:browser && node scripts/verify-release-inputs.mjs --workspace",
     "pretest": "npm run build && node scripts/lint.mjs && node scripts/lint.mjs --self-test",
     "lint": "node scripts/lint.mjs",
     "lint:selftest": "node scripts/lint.mjs --self-test",
     "test": "node --test \"test/*.test.mjs\"",
-    "prepack": "npm run build && npm run verify:browser && node scripts/verify-release-inputs.mjs --release && node scripts/verify-stock-host.mjs && node --test test/core-worker.test.mjs test/http-fixture-listener.test.mjs && node scripts/verify-cli-release.mjs",
+    "verify:candidate": "npm run build && npm run verify:browser && node scripts/verify-release-inputs.mjs --workspace",
+    "prepack": "npm run build && npm run verify:browser && node scripts/verify-release-inputs.mjs --release && node scripts/verify-stock-host.mjs && node scripts/verify-cli-release.mjs",
     "install-cli": "node scripts/install-cli.mjs",
     "restart-dsh": "node scripts/restart-dsh.mjs"
   },

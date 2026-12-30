@@ -88,10 +88,10 @@ export function privateFixedRoleBindings(table:FixedRoleBindingTable) {
         const receipt=Object.freeze({operationId,fingerprint,revision});
         const build=(old:FixedRoleBindingRow|undefined):FixedRoleBindingRow=>{
           if(!live()) throw new BindingDenied();
-          if((old?.revision??0)!==expectedRevision || old && digest(scopeValue(old.scope))!==scopeHash)
-            throw new BindingConflict();
           guard.beforeWrite?.();
           if(!live()) throw new BindingDenied();
+          if((old?.revision??0)!==expectedRevision || old && digest(scopeValue(old.scope))!==scopeHash)
+            throw new BindingConflict();
           return Object.freeze({schema:1,scope:initial,revision,selection,
             receipts:Object.freeze([...(old?.receipts??[]).slice(1-historyLimit),receipt])});
         };

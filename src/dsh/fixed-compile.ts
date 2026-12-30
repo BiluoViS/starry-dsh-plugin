@@ -1,5 +1,3 @@
-import { checkPromptTextBudget } from "./local-prompt-limits.js";
-
 /** Only this projection crosses the fixed-edition compile boundary. No card, session, or history. */
 export interface FixedCompileInput {
   blocks: { kind: string; text: string }[];
@@ -95,7 +93,5 @@ export function fixedCompileResult(response: Record<string, unknown>, blocks: Fi
       typeof result.description !== "string" || !Array.isArray(result.warnings) || !result.warnings.every(text => typeof text === "string")) {
     throw new FixedCompileError("本机 Rust 编译返回格式无效，请确认组件版本一致");
   }
-  checkPromptTextBudget(result.texts);
-  checkPromptTextBudget([result.description]);
   return { texts: result.texts, description: result.description, warnings: result.warnings };
 }

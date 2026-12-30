@@ -26,13 +26,13 @@ export type RoleRead = InstalledRoleReference | typeof FIXED_ROLE_UNAVAILABLE | 
  * Request is never evidence of owner in a generic API or called entrypoint;
  * no request field is used as profile, membership, or session incarnation.
  */
-export function nativeFixedRoleStore(profilePath:string, host:NativeMembership, store:Store, lifetime:AbortSignal, ownerCurrent:()=>boolean=()=>true) {
+export function nativeFixedRoleStore(profilePath:string, host:NativeMembership, store:Store, lifetime:AbortSignal) {
   const profileKey=hash(["starry-native-profile-v1",realpathSync(profilePath)]);
   const pendingKey=(id:string)=>hash([profileKey,id]);
   const reserved=(id:string)=>store.pending(pendingKey(id));
   function scopeFromHeader(id:string,h:OwnedHeader, archivedPermit?:string):FixedRoleScope|null {
     try {
-      if(lifetime.aborted || !ownerCurrent() || !plainId.test(id) || host.workspaceRegistry.archivedSessionIds.includes(id) && id!==archivedPermit) return null;
+      if(lifetime.aborted || !plainId.test(id) || host.workspaceRegistry.archivedSessionIds.includes(id) && id!==archivedPermit) return null;
       const members=host.workspaceRegistry.list().filter(w=>w.sessionIds.includes(id));
       if(members.length!==1) return null;
       const workspace=members[0]!;
@@ -59,13 +59,6 @@ export function nativeFixedRoleStore(profilePath:string, host:NativeMembership, 
       return entry(sessionId,header,archivedPermit)?.selection ?? FIXED_ROLE_UNAVAILABLE;
     } catch { return FIXED_ROLE_UNAVAILABLE; }
   }
-  function readForSession(session:BindableSession,id:string):RoleRead {
-    const row=read(id);
-    if(typeof row!=="object") return row;
-    const live=host.sessions.get(id);
-    if(!live || live!==session || !scope(live)) return FIXED_ROLE_UNAVAILABLE;
-    return row;
-  }
   function intended(id:string,operationId:string,header?:OwnedHeader):RoleRead {
     // This is for the serialized operation only, not the runtime read: that
     // path must keep the durably reserved session closed until commit.
@@ -80,7 +73,7 @@ export function nativeFixedRoleStore(profilePath:string, host:NativeMembership, 
       targetRevision:hash([item.scope.sessionAnchor,item.scope.workspaceId,item.revision,role.operationId])});
   }
   async function commit(role:InstalledRoleReference, sessionId:string, runtime:DeviceRoleRuntime,
-    parent:AbortSignal, guard:()=>void, initialize:()=>void, archivedPermit?:string) {
+    parent:AbortSignal, guard:()=>void, archivedPermit?:string) {
     const session=host.sessions.get(sessionId);
     if(!session) throw new Error("未核实原版 DSH 会话");
     const signal=AbortSignal.any([lifetime,parent]);
@@ -94,37 +87,27 @@ export function nativeFixedRoleStore(profilePath:string, host:NativeMembership, 
       throw new Error("会话与当前工作区不匹配");
     }
     const captured=store.read({current,signal});
-    let configFailed=false;
     const result=await store.apply({operationId:role.operationId,expectedRevision:captured?.revision??0,selection:role},{
-      current,signal,beforeWrite:()=>{
-        guard();
-        // Persist a first-time session configuration only after selection and
-        // owner checks succeed, before the binding can become visible. Retry
-        // remains safe because initialization never overwrites an existing file.
-        try { initialize(); } catch(error) { configFailed=true; throw error; }
-        guard();
-      },checkEdition:async exact=>{
+      current,signal,beforeWrite:guard,checkEdition:async exact=>{
         const step=await runtime.beginStep(exact,signal);
         await runtime.assertStep(step);
         return true;
       },
     });
-    if(configFailed) throw new Error("未能持久保存会话初始配置，请重试。");
     if(result.status!=="bound-recorded" && result.status!=="already-recorded") {
       throw new Error("会话或配对已改变，未完成固定版本登记");
     }
     const final=read(session.id,archivedPermit);
     if(typeof final!=="object" || hash(final)!==hash(role)) throw new Error("固定版本登记需要从原会话重新核对");
   }
-  return Object.freeze({read,readForSession,commit,intended,summary,
+  return Object.freeze({read,commit,intended,summary,
     owns:(id:string)=>store.owns(profileKey,id)||reserved(id)!==undefined,scope,
     async reserve(id:string,workspaceId:string,operationId:string,signal:AbortSignal) {
-      if(lifetime.aborted || signal.aborted || !ownerCurrent() || ![id,workspaceId,operationId].every(x=>plainId.test(x)) ||
+      if(lifetime.aborted || signal.aborted || ![id,workspaceId,operationId].every(x=>plainId.test(x)) ||
         host.workspaceRegistry.list().filter(w=>w.id===workspaceId).length!==1) {
         throw new Error("无法在所选 DSH 工作区预留会话");
       }
       await store.reserve(pendingKey(id),{workspaceId,operationId});
       signal.throwIfAborted();
-      if(lifetime.aborted || !ownerCurrent()) throw new Error("固定角色所有者已变化");
     }});
 }

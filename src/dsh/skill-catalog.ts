@@ -2,7 +2,6 @@ import type { BindableSession } from "./inject.js";
 import { isInstalledRoleRecord, readInstalledRole, type InstalledRoleReference } from "./device-role-runtime.js";
 import { lastRoleRecord, parseConversationRole, type ConversationRole } from "./role.js";
 import type { ConfiguredSkill } from "./native-skills.js";
-import { FIXED_ROLE_UNAVAILABLE } from "./native-fixed-role-store.js";
 
 export const SKILL_CATALOG_ROUTE = "/api/starry.skills";
 export interface HostSkillSummary {
@@ -79,7 +78,6 @@ export async function serveSkillCatalog(request: Request, services: SkillCatalog
   const message = (error: unknown) => error instanceof Error ? error.message : String(error);
   const readSelected=services.readSelected??lastRoleRecord;
   const record = readSelected(session,id);
-  if(record===FIXED_ROLE_UNAVAILABLE) return reply({message:"会话固定版本不可用，请重新核对"},409);
   const selection = JSON.stringify(record);
   let role: ConversationRole | null = null, edition: InstalledRoleReference | null = null;
   try {
@@ -100,8 +98,7 @@ export async function serveSkillCatalog(request: Request, services: SkillCatalog
   catch (error) { warnings.push(`宿主 Skill：${message(error)}`); }
   request.signal.throwIfAborted();
   try {
-    const current=readSelected(session,id);
-    if (services.findSession(id) !== session || current===FIXED_ROLE_UNAVAILABLE || selection !== JSON.stringify(current)) {
+    if (services.findSession(id) !== session || selection !== JSON.stringify(readSelected(session,id))) {
       return reply({ message: "会话角色已变化，请刷新 Skill 列表" }, 409);
     }
   } catch (error) { return reply({ message: message(error) }, 409); }

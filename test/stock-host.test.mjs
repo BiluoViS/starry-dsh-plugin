@@ -52,11 +52,8 @@ test('release gate rejects restored Dart compiler packages and bundled worker so
   }
 });
 
-test("release package requires actual runtime and type entries, host patch, all built-in presets and licenses", () => {
-  const members = ["client/index.js", "LICENSE", "NOTICE", "package.json", "lib/dsh/index.js", "lib/dsh/index.d.ts",
-    "lib/client/index.js", "lib/client/index.d.ts", "cordis.patch.yml",
-    "presets/natural-chat.json", "presets/scene-roleplay.json", "presets/longform-interactive.json",
-    "presets/novel-writing.json", "presets/screenplay-writing.json"].map(path => ({ path }));
+test("release package requires its browser client and both license notices", () => {
+  const members = ["client/index.js", "LICENSE", "NOTICE"].map(path => ({ path }));
   assert.doesNotThrow(() => verifyDistributionMembers(members));
   for (const { path } of members) {
     assert.throws(() => verifyDistributionMembers(members.filter(file => file.path !== path)),

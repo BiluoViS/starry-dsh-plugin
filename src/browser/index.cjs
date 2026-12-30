@@ -49,7 +49,13 @@
     var SKILL_PANEL = "starry-skills";
     var SKILLS_CHANGED = "starry-skills-changed";
     var EDITIONS_CHANGED = "starry.device.editions-changed";
+    var ROLE_UPDATE_OFFER = "starry.role-update.offer";
+    var ROLE_UPDATE_LIVE = "starry.role-update.live";
+    var ROLE_OFFER_LIFETIME_MS = 120000;
+    var ROLE_ACCEPTED_LIFETIME_MS = 480000;
+    var roleUpdateTrust = null;
     var fixedDigest = /^[a-f0-9]{64}$/;
+    var roleUpdateId = /^[a-f0-9-]{36}$/;
     var lastEditionHint = -Infinity;
     var skillTarget = null;
     var skillTargetListeners = new Set();
@@ -139,7 +145,6 @@
       if (!response.ok || !result) {
         var error = new Error(result?.message || "DSH 角色服务不可用，请重试");
         error.code = result?.code;
-        if (result?.retryable === false) error.retryable = false;
         throw error;
       }
       return result;
@@ -206,65 +211,224 @@
       var reply = { type: "starry.role.open-in-dsh.result", version: 1,
         requestId: value.requestId, hostInstance: instance };
       var sendReply = function (result) { return send(Object.assign({}, reply, result)); };
-      var overlay = activeRoleOverlay, navigate = openRoleConversation;
-      if (!current() || !navigate || !overlay) return void (await sendReply({ ok: false, retryable: true, message: "DSH 会话导航尚未准备好，请返回角色详情重试" }));
+      if (!current() || !openRoleConversation) return void (await sendReply({ ok: false, retryable: true, message: "DSH 会话导航尚未准备好，请返回角色详情重试" }));
       var fingerprint = JSON.stringify([instance, value.accountId, value.editionId, value.requestKey]);
       var state = roleOpenRequests.get(value.requestId);
       if (state) {
         if (state.fingerprint !== fingerprint) return void (await sendReply({ ok: false, retryable: false, message: "同一打开请求不能更换角色" }));
-        if (!state.result) { state.waiting = [sendReply]; return; }
-        if (!state.result.retryable) return void (await sendReply(state.result));
-        // Retry only this exact request and fingerprint. Unknown receipt resubmits the idempotent journal key;
-        // a confirmed commit can only be inspected through status, never install again.
-        state.result = null; state.waiting = [];
-      } else {
-        state = { fingerprint: fingerprint, waiting: [], result: null, committed: false };
-        if (roleOpenRequests.size >= 64) {
-          for (var entry of roleOpenRequests) if (entry[1].result) { roleOpenRequests.delete(entry[0]); break; }
-          if (roleOpenRequests.size >= 64) return void (await sendReply({ ok: false, retryable: true, message: "角色准备繁忙，请稍后重试" }));
-        }
-        roleOpenRequests.set(value.requestId, state);
+        if (state.result) return void (await sendReply(state.result));
+        state.waiting = [sendReply];
+        return;
       }
+      state = { fingerprint: fingerprint, waiting: [], result: null };
+      if (roleOpenRequests.size >= 64) {
+        for (var entry of roleOpenRequests) if (entry[1].result) { roleOpenRequests.delete(entry[0]); break; }
+        if (roleOpenRequests.size >= 64) return void (await sendReply({ ok: false, retryable: true, message: "角色准备繁忙，请稍后重试" }));
+      }
+      roleOpenRequests.set(value.requestId, state);
       try {
         var lastStage;
-        var operation = state.committed ? { action: "status", requestId: value.requestId } :
-          { action: "install-and-open", requestId: value.requestId, accountId: value.accountId, editionId: value.editionId, requestKey: value.requestKey };
-        var result = await awaitRoleOperation(operation, async function (status) {
+        var result = await awaitRoleOperation({ action: "install-and-open", requestId: value.requestId,
+          accountId: value.accountId, editionId: value.editionId, requestKey: value.requestKey }, async function (status) {
           if (!current() || status.stage === lastStage || !["installing", "opening"].includes(status.stage)) return;
           lastStage = status.stage;
           try { await sendReply({ type: "starry.role.open-in-dsh.progress", stage: lastStage }); }
           catch { /* A lost progress notice must not abort the durable operation. */ }
         });
-        if (result.status !== "committed") throw new Error("角色会话状态无效");
-        state.committed = true;
-        // A committed acknowledgement alone is not navigation authority. Read the exact current local owner summary,
-        // and require the journal's original workspace and pairing, never a guessed session or an old projection.
-        if (typeof result.workspaceId !== "string" || !/^[a-zA-Z0-9][a-zA-Z0-9_-]{0,127}$/.test(result.workspaceId) ||
-            typeof result.pairingId !== "string" || !fixedDigest.test(result.pairingId) ||
-            !current() || overlay !== activeRoleOverlay ||
-            !await overlay.verifyCommitted(result, { workspaceId: result.workspaceId, editionId: value.editionId, pairingId: result.pairingId }))
-          throw new Error("无法核实已提交的角色会话，未打开任何会话；请重试或在 DSH 侧栏核对。");
-        if (!current() || !canOpenFrom(origin) || overlay !== activeRoleOverlay || navigate !== openRoleConversation) throw new Error("角色会话已创建，但当前页面已离开或导航不可用，请从 DSH 侧栏打开");
-        roleChanged(result.sessionId, true);
-        await navigate(result.sessionId);
+        if (result.status !== "committed" || typeof result.sessionId !== "string") throw new Error("角色会话状态无效");
+        roleChanged(result.sessionId);
+        if (!current() || !canOpenFrom(origin) || !openRoleConversation) throw new Error("角色会话已创建，但当前页面已离开或导航不可用，请从 DSH 侧栏打开");
+        await openRoleConversation(result.sessionId);
         state.result = { ok: true, sessionId: result.sessionId };
       } catch (error) {
         state.result = { ok: false, retryable: error.retryable !== false,
           ...(error.code ? { code: error.code } : {}), message: error.message || "无法在 DSH 中打开角色" };
       }
-      var outcome = state.result, waiting = state.waiting;
-      state.waiting = [];
-      for (var pending of waiting) {
-        if (state.result !== outcome) break;
-        try { await pending(outcome); } catch (error) {}
-      }
-      if (state.result === outcome) { try { await sendReply(outcome); } catch (error) {} }
+      for (var pending of state.waiting) { try { await pending(state.result); } catch (error) {} }
+      try { await sendReply(state.result); } catch (error) {}
     }
 
-    function hostHandshake(runtime, instanceId, origin) {
+    function hostHandshake(runtime, instanceId, roleUpdate, origin) {
       return { type: "starry.host.connect", version: 1,
         host: { id: "dsh", runtime: runtime, instanceId: instanceId,
-          ...(canOpenFrom(origin) ? { roleOpen: "install-v1" } : {}) } };
+          ...(canOpenFrom(origin) ? { roleOpen: "install-v1" } : {}),
+          ...(roleUpdate ? { roleUpdate: "binding-v1" } : {}) } };
+    }
+
+    function isRoleUpdateOffer(value, instance, now) {
+      var id = /^[a-zA-Z0-9][a-zA-Z0-9_-]{0,127}$/;
+      return value?.type === ROLE_UPDATE_OFFER && value.version === 1 && Object.keys(value).length === 8 &&
+        value.hostInstance === instance && typeof value.requestId === "string" && roleUpdateId.test(value.requestId) &&
+        typeof value.workspaceId === "string" && id.test(value.workspaceId) &&
+        typeof value.instanceId === "string" && id.test(value.instanceId) &&
+        typeof value.editionId === "string" && fixedDigest.test(value.editionId) &&
+        Number.isSafeInteger(value.expiresAt) && value.expiresAt > now && value.expiresAt <= now + ROLE_OFFER_LIFETIME_MS;
+    }
+
+    function canOfferRoleUpdate() {
+      return window.__DSH_REMOTE_ACCESS__?.owner === true && Boolean(window.crypto?.randomUUID);
+    }
+
+    function canTrustRoleUpdate(origin) {
+      var url = new URL(origin);
+      return canOfferRoleUpdate() && origin !== window.location?.origin &&
+        (url.protocol === "https:" || url.protocol === "http:" &&
+          ["127.0.0.1", "[::1]", "localhost"].includes(url.hostname));
+    }
+
+    function trustedRoleUpdate(origin, host) {
+      return canTrustRoleUpdate(origin) && roleUpdateTrust?.origin === origin && roleUpdateTrust.scope === host?.scope;
+    }
+
+    function captureRoleUpdate() {
+      var seen = new Map(), last = -Infinity, flow;
+      return function (value, instance, current, send, live, host) {
+        var now = Date.now();
+        if (flow && !flow.valid()) { flow.close(); flow = null; }
+        if (!host || !current() || !canOfferRoleUpdate()) return;
+        if (value.type !== ROLE_UPDATE_OFFER) {
+          if (flow && flow.matches(value)) return flow.advance(value);
+          return;
+        }
+        if (flow || !isRoleUpdateOffer(value, instance, now)) return;
+        for (var [id, expiry] of seen) if (now >= expiry) seen.delete(id);
+        if (seen.has(value.requestId) || seen.size >= 120 || now - last < 1000) return;
+        seen.set(value.requestId, value.expiresAt);
+        last = now;
+        function message(type, extra) {
+          return { type: type, version: 1, requestId: value.requestId, hostInstance: instance, ...extra };
+        }
+        var matches = input => input.version === 1 && input.requestId === value.requestId && input.hostInstance === instance;
+        var choices = new Map(), ids = host.sessions.getSnapshot().ids, offset = 0, pairingId;
+        var operation, preview, accepted = false, submitted = false, busy = false, closed = false, pageCursor, expiry;
+        var deadline = value.expiresAt + ROLE_ACCEPTED_LIFETIME_MS;
+        var valid = () => !closed && current() && canOfferRoleUpdate() &&
+          Date.now() < (accepted ? deadline : value.expiresAt);
+        async function checkDocument() {
+          if (!valid()) return false;
+          var nonce = window.crypto.randomUUID();
+          var result = await live(message("starry.role-update.check", { nonce: nonce }), ROLE_UPDATE_LIVE);
+          return valid() && result?.type === ROLE_UPDATE_LIVE && matches(result) &&
+            Object.keys(result).length === 5 && result.nonce === nonce;
+        }
+        function close() {
+          if (closed) return;
+          closed = true;
+          window.clearTimeout(expiry);
+          if (operation && !submitted) void roleOperation({ action: "cancel", requestId: operation.id }).catch(function () {});
+        }
+        function finish(status) {
+          if (valid()) send(message("starry.role-update.result", { status: status }));
+          close();
+        }
+        function choiceFor(id, sessions, isArchived) {
+          var session = sessions[id], role = appearance(session);
+          if (role?.kind !== "installed_role" || !fixedDigest.test(role.id) || role.pairingId !== pairingId ||
+              role.id === value.editionId || isArchived(id) ||
+              hasRoleUpdateDraft(id)) return null;
+          return { id: id, editionId: role.id, pairingId: role.pairingId, targetRevision: role.targetRevision,
+            title: roleSessionTitle(session).slice(0, 160) };
+        }
+        function sameChoice(choice) {
+          var selected = choiceFor(choice.id, host.sessions.getSnapshot().byId,
+            id => host.workspaces.getSnapshot().archivedSessionIds.includes(id));
+          return selected?.editionId === choice.editionId && selected.pairingId === choice.pairingId &&
+            selected.targetRevision === choice.targetRevision && selected.title === choice.title;
+        }
+        function showChoices() {
+          choices.clear();
+          var rows = [], sessions = host.sessions.getSnapshot().byId;
+          var archived = new Set(host.workspaces.getSnapshot().archivedSessionIds), end = Math.min(ids.length, offset + 400);
+          while (offset < end && rows.length < 40) {
+            var choice = choiceFor(ids[offset++], sessions, id => archived.has(id));
+            if (!choice) continue;
+            var token = window.crypto.randomUUID();
+            choices.set(token, choice);
+            rows.push({ choice: token, title: choice.title, versionLabel: choice.editionId.slice(0, 8), number: offset });
+          }
+          pageCursor = offset < ids.length ? window.crypto.randomUUID() : "";
+          send(message("starry.role-update.choices", { choices: rows, next: pageCursor }));
+        }
+        async function advance(input) {
+          var type = input.type;
+          if (type === "starry.role-update.cancel" && Object.keys(input).length === 4) {
+            finish(submitted ? "unavailable" : "cancelled");
+            return;
+          }
+          if (busy || !valid()) return;
+          var selected = type === "starry.role-update.select" && Object.keys(input).length === 5 && choices.get(input.choice);
+          var more = type === "starry.role-update.more" && Object.keys(input).length === 5 && pageCursor && input.next === pageCursor;
+          var confirm = type === "starry.role-update.confirm" && Object.keys(input).length === 5 && preview && preview === input.preview;
+          var retry = type === "starry.role-update.retry" && Object.keys(input).length === 5 && preview && preview === input.preview && submitted;
+          if (input !== value && !(selected && !operation || more && !operation || confirm && !submitted || retry)) return;
+          busy = true;
+          try {
+            if (!await checkDocument()) { finish("unavailable"); return; }
+            if (input === value) {
+              var matched = await roleOperation({ action: "installed-match", workspaceId: value.workspaceId, instanceId: value.instanceId });
+              if (!valid() || typeof matched.pairingId !== "string" || !fixedDigest.test(matched.pairingId)) {
+                finish("unavailable"); return;
+              }
+              accepted = true;
+              window.clearTimeout(expiry);
+              expiry = window.setTimeout(close, deadline - Date.now());
+              pairingId = matched.pairingId;
+              showChoices();
+              return;
+            }
+            if (more) { showChoices(); return; }
+            if (selected) {
+              if (!sameChoice(selected)) { finish("unavailable"); return; }
+              var id = window.crypto.randomUUID();
+              operation = { id: id, choice: selected };
+              var prepared = await awaitRoleOperation({ action: "start", kind: "update", requestId: id, sourceId: selected.id,
+                installed: { pairingId: selected.pairingId, editionId: value.editionId },
+                webUpdate: { workspaceId: value.workspaceId, instanceId: value.instanceId, priorEditionId: selected.editionId } }, function () {});
+              if (!valid() || !sameChoice(selected) || prepared.status !== "prepared" ||
+                  prepared.installed !== true || prepared.snapshotId !== value.editionId ||
+                  typeof prepared.titleAtSelection !== "string" || typeof prepared.priorTitle !== "string") {
+                finish("unavailable"); return;
+              }
+              preview = window.crypto.randomUUID();
+              send(message("starry.role-update.preview", { preview: preview, title: selected.title,
+                before: prepared.priorTitle.slice(0, 160), after: prepared.titleAtSelection.slice(0, 160),
+                oldVersion: selected.editionId.slice(0, 8), newVersion: value.editionId.slice(0, 8) }));
+              return;
+            }
+            if (!submitted && !sameChoice(operation.choice)) { finish("unavailable"); return; }
+            submitted = true;
+            var apply = () => awaitRoleOperation({ action: "apply", requestId: operation.id }, function () {});
+            var statusQuery = { action: "status", requestId: operation.id };
+            var inspect = () => roleOperation(statusQuery).catch(() => null);
+            var result;
+            if (!retry) result = await apply().catch(inspect);
+            else {
+              var prior = await inspect();
+              result = prior?.status === "committed" ? prior :
+                prior?.status === "preparing" ? await awaitRoleOperation(statusQuery, function () {}) : await apply();
+            }
+            if (!await activeRoleOverlay?.verifyCommitted(result, { sessionId: operation.choice.id,
+                editionId: value.editionId, pairingId: operation.choice.pairingId }) || !valid()) {
+              if (valid()) send(message("starry.role-update.pending", { preview: preview }));
+              return;
+            }
+            // The read just published the verified revision; notify profile UI without making it unknown again.
+            roleChanged(result.sessionId, true);
+            finish("committed");
+          } catch {
+            if (submitted && valid()) send(message("starry.role-update.pending", { preview: preview }));
+            else finish("unavailable");
+          } finally { busy = false; }
+        }
+        flow = { valid: valid, close: close, matches: matches, advance: advance };
+        expiry = window.setTimeout(close, value.expiresAt - now);
+        return advance(value);
+      };
+    }
+
+    function isRoleUpdateCommand(type) {
+      return [ROLE_UPDATE_OFFER, "starry.role-update.select", "starry.role-update.more",
+        "starry.role-update.confirm", "starry.role-update.retry", "starry.role-update.cancel"].includes(type);
     }
 
     function publishProfile(value) {
@@ -383,6 +547,8 @@
       var guestRef = react.useRef(null);
       var guestEvents = react.useRef(null);
       var guestDocument = react.useRef(0);
+      var roleHost = react.useRef(null);
+      roleHost.current = props.roleUpdate;
       var navigation = react.useRef(null);
       navigation.current = props.navigation;
       var navigateNow = react.useRef(null);
@@ -395,7 +561,9 @@
         var disposed = false, acquired = null, unsubscribe = null, timer = null;
         var polling = false, requestedAvatar = null;
         var origin = new URL(props.url).origin;
+        var captureUpdate = captureRoleUpdate();
         var loginEnabled = props.deviceControl && deviceAvailable(origin);
+        function roleEnabled() { return roleHost.current && trustedRoleUpdate(origin, roleHost.current); }
         function documentInstance() {
           return acquired ? acquired.lease + "-" + guestDocument.current.toString(36) : hostInstanceId;
         }
@@ -420,7 +588,7 @@
             + "box.avatar={type:'starry.avatar',version:1,accountId:event.data.accountId,avatarKey:event.data.avatarKey,avatar:event.data.avatar};"
             + "if(event.data.type==='starry.profile'&&box.avatar&&"
             + "(box.avatar.accountId!==event.data.accountId||box.avatar.avatarKey!==event.data.avatarKey))box.avatar=null;});}"
-            + "window.postMessage(" + JSON.stringify(hostHandshake("webview", documentInstance(), origin))
+            + "window.postMessage(" + JSON.stringify(hostHandshake("webview", documentInstance(), roleEnabled(), origin))
             + ",location.origin);"
             + "if(" + JSON.stringify(responseType) + "==='starry.avatar'&&box.avatar&&"
             + "box.avatar.accountId===" + JSON.stringify(message.accountId || "")
@@ -557,18 +725,32 @@
           try {
             var guest = guestRef.current;
             var documentId = guestDocument.current;
+            var host = roleHost.current;
             var route = navigation.current;
+            function isCurrent() {
+              return !disposed && active.current && host?.scope === roleHost.current?.scope && roleEnabled() &&
+                host.active() && !document.hidden && navigation.current === route && guestRef.current === guest &&
+                guestDocument.current === documentId && new URL(guest.getURL()).origin === origin;
+            }
             if (guest && new URL(guest.getURL()).origin === origin) {
               navigateNow.current?.();
               var roleScript = "(function(){if(location.origin!==" + JSON.stringify(origin) + ")return null;"
                 + "if(!window.__starryConversationMailbox){var box=window.__starryConversationMailbox={pending:[]};"
                 + "window.addEventListener('message',function(e){if(e.source!==window||e.origin!==location.origin"
                 + "||!e.data||e.data.version!==1||!['starry.conversation.start','starry.device.clear','starry.device.editions-changed',"
-                + "'starry.role.open-in-dsh'].includes(e.data.type))return;"
+                + "'starry.role.open-in-dsh','starry.role-update.offer','starry.role-update.select','starry.role-update.more','starry.role-update.confirm','starry.role-update.retry','starry.role-update.cancel'].includes(e.data.type))return;"
                 + "if(JSON.stringify(e.data).length<=150000&&box.pending.length<8)box.pending.push(e.data);});}"
                 + "return window.__starryConversationMailbox.pending.splice(0,8);})()";
               var intent = await guest.executeJavaScript(roleScript);
               if (Array.isArray(intent) && !disposed && new URL(guest.getURL()).origin === origin) intent.forEach(function (value) {
+                if (isRoleUpdateCommand(value.type) && acquired) {
+                  void captureUpdate(value, documentInstance(), isCurrent, function (reply) {
+                    if (!isCurrent()) return;
+                    void guest.executeJavaScript("if(location.origin===" + JSON.stringify(origin)
+                      + ")window.postMessage(" + JSON.stringify(reply) + ",location.origin)").catch(function () {});
+                  }, request, host);
+                  return;
+                }
                 if (value.type === EDITIONS_CHANGED) {
                   receiveEditionHint(value);
                   return;
@@ -806,6 +988,10 @@
       });
     }
 
+    function hasRoleUpdateDraft(sessionId) {
+      return Array.from(configDrafts.keys()).some(key => key.startsWith(sessionId + ":"));
+    }
+
     function renderInstalledUpdatePreview(props) {
       var h = react.createElement;
       return h("div", null,
@@ -833,6 +1019,7 @@
       var revision = reloadState[0], setRevision = reloadState[1];
       var frameRef = react.useRef(null);
       var frameDocument = react.useRef("");
+      var [, refreshRoleTrust] = react.useState(0);
       var active = react.useRef(true);
       active.current = props.active !== false;
       var deviceControl = react.useRef(null);
@@ -883,6 +1070,13 @@
       }, [props.path, props.active]);
       var nativePage = window.dshDesktop && window.dshDesktop.protocolVersion === 1 && window.dshDesktop.browser;
       var pageOrigin = new URL(url).origin;
+      var roleUpdateEnabled = Boolean(props.roleUpdate && trustedRoleUpdate(pageOrigin, props.roleUpdate));
+      function changeRoleTrust() {
+        if (!props.roleUpdate?.active() || !canTrustRoleUpdate(pageOrigin)) return;
+        roleUpdateTrust = trustedRoleUpdate(pageOrigin, props.roleUpdate) ? null :
+          { origin: pageOrigin, scope: props.roleUpdate.scope };
+        refreshRoleTrust(value => value + 1);
+      }
       var canUseOffline = nativePage && !props.focused && url === DEFAULT_WEB_URL;
       react.useEffect(function () {
         if (!canUseOffline) { offlineAvailable[1](false); offlinePreview[1](""); return; }
@@ -912,6 +1106,8 @@
 
       react.useEffect(function () {
         var origin = new URL(url).origin;
+        var captureUpdate = captureRoleUpdate();
+        var check = null;
         var current = null;
         var requestedAvatar = null;
         var requestedAt = 0;
@@ -941,8 +1137,25 @@
             void handleConversationRequest(value, send);
           } else if (value.type === EDITIONS_CHANGED) {
             receiveEditionHint(value);
+          } else if (value.type === ROLE_UPDATE_LIVE) {
+            if (check && check.current() && value.nonce === check.nonce) check.finish(value);
+          } else if (isRoleUpdateCommand(value.type)) {
+            var frame = frameRef.current, documentId = frameDocument.current;
+            function currentDocument() {
+              return !disposed && active.current && trustedRoleUpdate(origin, props.roleUpdate) && props.roleUpdate?.active() && !document.hidden &&
+                frame === frameRef.current && documentId === frameDocument.current;
+            }
+            void captureUpdate(value, documentId, currentDocument, send, function (message) {
+              if (check) check.finish(null);
+              return new Promise(function (resolve) {
+                var timeout = window.setTimeout(() => finish(null), 1500);
+                function finish(result) { window.clearTimeout(timeout); check = null; resolve(result); }
+                check = { current: currentDocument, nonce: message.nonce, finish: finish };
+                if (!send(message)) finish(null);
+              });
+            }, props.roleUpdate);
           } else if (value.type === "starry.profile.ready") {
-            send(hostHandshake("iframe", frameDocument.current || hostInstanceId, origin));
+            send(hostHandshake("iframe", frameDocument.current || hostInstanceId, trustedRoleUpdate(origin, props.roleUpdate), origin));
             send({ type: "starry.profile.connect", version: 1 });
           } else if (value.type === "starry.profile") {
             if (typeof value.accountId !== "string" || typeof value.avatarKey !== "string"
@@ -984,23 +1197,24 @@
         window.addEventListener("message", receive);
         var timer = window.setInterval(function () {
           if (!active.current) return;
-          send(hostHandshake("iframe", frameDocument.current || hostInstanceId, origin));
+          send(hostHandshake("iframe", frameDocument.current || hostInstanceId, trustedRoleUpdate(origin, props.roleUpdate), origin));
           var target = navigation.current;
           if (target && !target.completed && frameDocument.current) send({ type: "starry.host.navigate",
             version: 1, hostInstance: frameDocument.current, requestId: target.id, path: target.path });
           send({ type: "starry.profile.connect", version: 1 });
         }, 2000);
         if (active.current && frameDocument.current && navigation.current && !navigation.current.completed) {
-          send(hostHandshake("iframe", frameDocument.current, origin));
+          send(hostHandshake("iframe", frameDocument.current, trustedRoleUpdate(origin, props.roleUpdate), origin));
           send({ type: "starry.host.navigate", version: 1, hostInstance: frameDocument.current,
             requestId: navigation.current.id, path: navigation.current.path });
         }
         return function () {
           disposed = true;
+          if (check) check.finish(null);
           window.clearInterval(timer);
           window.removeEventListener("message", receive);
         };
-      }, [url, props.path, revision]);
+      }, [url, props.path, revision, roleUpdateEnabled, props.roleUpdate?.scope]);
 
       function saveUrl(event) {
         event.preventDefault();
@@ -1052,6 +1266,11 @@
                 onClick: function () { setEditing(!editing); },
                 children: "网页地址",
               }),
+              props.roleUpdate && canTrustRoleUpdate(pageOrigin) && reactJsxRuntime.jsx("button", {
+                type: "button", onClick: changeRoleTrust, "aria-pressed": roleUpdateEnabled,
+                title: `在此 DSH 窗口允许 ${pageOrigin} 显示会话标题，并在网页确认后更换选中会话的角色版本`,
+                children: roleUpdateEnabled ? "禁用网页会话选版" : "允许此站点选版及显示会话标题",
+              }),
             ],
           }),
           editing ? reactJsxRuntime.jsxs("form", {
@@ -1096,13 +1315,14 @@
               active: !offlinePreview[0] && props.active !== false,
               hidden: Boolean(canUseOffline && offlinePreview[0]),
               deviceControl: deviceControl, onDeviceState: deviceState[1],
+              roleUpdate: props.roleUpdate,
             }, guestUrl + ":" + revision) : reactJsxRuntime.jsx("iframe", {
              title: props.label || "Starry", src: guestUrl,
             ref: frameRef,
              onLoad: function () {
                frameDocument.current = window.crypto?.randomUUID?.() || hostInstanceId;
               frameRef.current.contentWindow.postMessage(
-                hostHandshake("iframe", frameDocument.current, pageOrigin), pageOrigin);
+                hostHandshake("iframe", frameDocument.current, trustedRoleUpdate(pageOrigin, props.roleUpdate), pageOrigin), pageOrigin);
                frameRef.current.contentWindow.postMessage(
                  { type: "starry.profile.connect", version: 1 }, new URL(url).origin);
             },
@@ -1133,7 +1353,7 @@
           className: "starry-role-page-seat starry-web-window-seat", hidden: !entry,
           inert: entry ? undefined : "",
           children: reactJsxRuntime.jsx(StarryWebPage, {
-            ...current, active: Boolean(entry),
+            ...current, active: Boolean(entry), roleUpdate: props.roleUpdate(current.id),
           }),
         }), frame[0]) : null,
       ] });
@@ -3350,6 +3570,7 @@
     };
 
     function apply(ctx) {
+      var webRoleStores = null;
       ctx.inject(["sessions", "workspaces"], function (summaryCtx) {
         summaryCtx.effect(function () {
           var source = summaryCtx.sessions.list, membership = new Map();
@@ -3402,6 +3623,10 @@
       });
       ctx.inject(["slots", "sessions", "uiWorkspace", "layout", "workspaces"], function (roleCtx) {
         var sessions = roleView(roleCtx.sessions.list);
+        webRoleStores = { sessions: sessions, workspaces: roleCtx.workspaces.list };
+        if (roleCtx.effect) roleCtx.effect(function () {
+          return function () { webRoleStores = null; };
+        });
         var selection = roleCtx.uiWorkspace.selection;
         var view = createRoleViewSeat();
         roleCtx.slots.inject("main", function () {
@@ -3673,6 +3898,7 @@
             });
           });
           remoteCtx.on("connection/reset", function () {
+            roleUpdateTrust = null;
             window.dispatchEvent(new CustomEvent(SKILLS_CHANGED, { detail: null }));
           });
         });
@@ -3686,6 +3912,12 @@
         { id: "starry-square", label: "广场", path: "/square", icon: panelIcon("square") },
         { id: "starry-me", label: "我的", path: "/me", icon: panelIcon("profile") },
         { id: "starry-profile", label: "个人中心", path: "/profile" }];
+      function webRoleUpdate(id) {
+        var stores = webRoleStores;
+        return stores && { ...stores, scope: stores, active: function () {
+          return stores === webRoleStores && ctx.layout.panelInfo.getSnapshot().activePanelId === id;
+        } };
+      }
       function registerWebPage(id) {
         ctx.slots.inject("main", function () {
           return ctx.slots.register({ name: "main", key: id }, function () {
@@ -3696,7 +3928,7 @@
       }
       ctx.slots.inject("shell.overlay", function () {
         return ctx.slots.register({ name: "shell.overlay", id: "starry-web-window",
-          inject: function () { return { entries: webEntries }; },
+          inject: function () { return { entries: webEntries, roleUpdate: webRoleUpdate }; },
         }, StarryWebWindow);
       });
       registerWebPage("starry");

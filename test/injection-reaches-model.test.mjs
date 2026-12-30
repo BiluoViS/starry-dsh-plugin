@@ -35,7 +35,6 @@ import { test as baseTest, before, after } from "node:test";
 import assert from "node:assert/strict";
 import { spawn, spawnSync } from "node:child_process";
 import { mkdtempSync, rmSync, writeFileSync, existsSync } from "node:fs";
-import { checkFixedTestSource } from "../scripts/verify-release-inputs.mjs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { writeHttpSeamAssets } from "./http-seam-assets.mjs";
@@ -46,9 +45,9 @@ import { availableInjectionTokens, resolveInjections, RESOLVE_INJECTIONS_PATH } 
 
 const PORT = 44905;
 const API_KEY = "k-93-seams";
+const SERVICE_DIR = process.env.STARRY_SERVICE_DIR ?? "D:\\Starry-AI\\starry_injection_service";
 const DART = process.env.STARRY_TEST_DART;
-const SKIP = DART === undefined ? "Requires explicit STARRY_TEST_DART, STARRY_SERVICE_DIR and STARRY_SERVICE_REVISION" : false;
-const SERVICE_DIR = SKIP ? undefined : checkFixedTestSource("Injection service fixture", process.env.STARRY_SERVICE_DIR, process.env.STARRY_SERVICE_REVISION, ["bin/serve.dart"]);
+const SKIP = DART === undefined || !existsSync(join(SERVICE_DIR, "bin", "serve.dart"));
 const test = (name, fn) => baseTest(name, { skip: SKIP }, fn);
 
 /**

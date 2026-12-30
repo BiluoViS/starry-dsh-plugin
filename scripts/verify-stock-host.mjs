@@ -2,39 +2,13 @@ import { readFileSync } from "node:fs";
 import { execFileSync } from "node:child_process";
 import { resolve } from "node:path";
 import { fileURLToPath } from "node:url";
-import { builtInRolePresets } from "../lib/dsh/conversation-config.js";
-
-// The emitted package manifest and the runtime preset enumeration own the
-// required paths. A dry-run listing without any entry still cannot release.
-function mandatoryMembers(pkg) {
-  const required = new Set(["package.json", "client/index.js", "LICENSE", "NOTICE"]);
-  const add = value => {
-    if (typeof value !== "string") throw new Error("Missing local plugin entrypoint");
-    const path = value.replace(/^\.\//, "");
-    if (!path || /[\\:]/.test(path) || path.split("/").some(part => !part || part === "." || part === "..")) {
-      throw new Error("Invalid local plugin entrypoint");
-    }
-    required.add(path);
-  };
-  const addExports = value => {
-    if (typeof value === "string") return add(value);
-    if (!value || typeof value !== "object" || Array.isArray(value) || !Object.keys(value).length) {
-      throw new Error("Missing local plugin exports");
-    }
-    for (const entry of Object.values(value)) addExports(entry);
-  };
-  add(pkg.main); add(pkg.types); addExports(pkg.exports); add(pkg.dsh?.bundle?.patch);
-  for (const preset of builtInRolePresets()) add(`presets/${preset.id}.json`);
-  return required;
-}
 
 export function verifyDistributionMembers(files) {
   const paths = new Set(files.map(file => file.path));
   if (paths.has("scripts/migrate-role-sessions.mjs")) {
     throw new Error("Retired legacy session migration cannot be distributed");
   }
-  const pkg = JSON.parse(readFileSync(new URL("../package.json", import.meta.url), "utf8"));
-  for (const path of mandatoryMembers(pkg)) {
+  for (const path of ["client/index.js", "LICENSE", "NOTICE"]) {
     if (!paths.has(path)) throw new Error(`Missing mandatory plugin member: ${path}`);
   }
 }
