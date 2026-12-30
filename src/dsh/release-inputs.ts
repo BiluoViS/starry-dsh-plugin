@@ -4,12 +4,12 @@ export const releaseInputs = {
   host: '0.3.0-rc.3',
   // Projection of starry/tools/release-sources-v1.json; regenerate from the App lock.
   sourceRevisions: {
-    starry_domain_entities: '20e201622eb978690c6db799036cde81c8b87876',
-    starry_character_card_codec: 'c3712e2ef19e1397fe247ce0b7deb6af7a4c51a5',
-    starry_injection_service: 'fac1bd0a640c04a70197dbfedcda052e8f1cfec8',
-    'starry-cli': '7df7bd07ae39c71cc09773119148b40a5cb9e2ce',
+    starry_domain_entities: 'd4c1ff2dca7245b8aeb7a13d7a1ecca592bb81bb',
+    starry_character_card_codec: '6386e27590034437b8921108c8b58d43d48136b6',
+    starry_injection_service: 'd5edb43b682275143004b4cc1f6d18d34db49a25',
+    'starry-cli': 'e352f5e61804475fd2b84109537b8d5be57c0024',
   },
-  compiler: '669ebd19cf5d6c082be3e2f3b8555ea3a08a03c6',
+  compiler: 'f52b5d276cf9cdde12690043ba0a12f06895590b',
   compilerBuild: '48aa71f432b80f0a',
   cli: 'v1.2.0',
   cliCommit: 'fa1cfc13f758b6fe3dc888ed9fac32c1ead59ae2',
